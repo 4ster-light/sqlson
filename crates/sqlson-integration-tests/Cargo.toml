@@ -1,0 +1,16 @@
+[package]
+name = "sqlson-integration-tests"
+description = "End-to-end query tests against generated CSV fixtures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+sqlson.workspace = true
+sqlson-types.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

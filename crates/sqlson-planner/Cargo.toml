@@ -1,0 +1,15 @@
+[package]
+name = "sqlson-planner"
+description = "Logical and physical query planning with pushdown for sqlson"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sqlson-types.workspace = true
+sqlson-parser.workspace = true
+
+[lints]
+workspace = true

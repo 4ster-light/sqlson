@@ -1,0 +1,607 @@
+//! Recursive-descent SQL parser for sqlson.
+//!
+//! The grammar is the v1 surface: one `SELECT` statement with optional
+//! `WHERE`, `JOIN ... ON`, `GROUP BY`, `ORDER BY` and `LIMIT`. Subqueries and
+//! set operations are rejected by the parser, which keeps the AST and the
+//! planner free of recursion through query blocks.
+
+#![deny(missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod ast;
+
+pub use ast::{
+    BinaryOp, ColumnRef, Expr, Join, JoinType, Literal, OrderBy, Select, SelectItem, SortDirection,
+    TableRef, UnaryOp,
+};
+
+use sqlson_lexer::{Keyword, Token, TokenKind, tokenize};
+use sqlson_types::{Error, Location, Result};
+
+/// Parses one SQL statement.
+///
+/// Trailing whitespace, comments and a semicolon are accepted.
+///
+/// ```
+/// use sqlson_parser::parse_sql;
+///
+/// let select = parse_sql("SELECT region, sum(amount) FROM sales GROUP BY region").unwrap();
+/// assert_eq!(select.from.name, "sales");
+/// assert_eq!(select.projection.len(), 2);
+/// ```
+pub fn parse_sql(input: &str) -> Result<Select> {
+    let tokens = tokenize(input)?;
+    Parser::new(tokens).parse_select()
+}
+
+/// Fallback used only if a `Parser` is constructed from an empty token vector.
+/// `tokenize` always emits an EOF token, so this is never returned in practice.
+const EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    location: Location::new(1, 1),
+};
+
+struct Parser {
+    tokens: Vec<Token>,
+    index: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, index: 0 }
+    }
+
+    fn current(&self) -> &Token {
+        self.tokens
+            .get(self.index)
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&EOF_TOKEN)
+    }
+
+    fn advance(&mut self) -> &Token {
+        let index = self.index;
+        if self.index + 1 < self.tokens.len() {
+            self.index += 1;
+        }
+        self.tokens
+            .get(index)
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&EOF_TOKEN)
+    }
+
+    fn at_keyword(&self, keyword: Keyword) -> bool {
+        self.current().is_keyword(keyword)
+    }
+
+    fn consume_keyword(&mut self, keyword: Keyword) -> bool {
+        if self.at_keyword(keyword) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_keyword(&mut self, keyword: Keyword) -> Result<()> {
+        if self.consume_keyword(keyword) {
+            Ok(())
+        } else {
+            Err(self.unexpected(&format!("keyword {}", keyword.as_str())))
+        }
+    }
+
+    fn at_punct(&self, want: &TokenKind) -> bool {
+        &self.current().kind == want
+    }
+
+    fn consume_punct(&mut self, want: &TokenKind) -> bool {
+        if self.at_punct(want) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_punct(&mut self, want: &TokenKind, description: &str) -> Result<()> {
+        if self.consume_punct(want) {
+            Ok(())
+        } else {
+            Err(self.unexpected(description))
+        }
+    }
+
+    fn unexpected(&self, expected: &str) -> Error {
+        Error::syntax(
+            format!(
+                "expected {expected}, found {}",
+                self.current().kind.describe()
+            ),
+            self.current().location,
+        )
+    }
+
+    fn parse_name(&mut self, what: &str) -> Result<String> {
+        match &self.current().kind {
+            TokenKind::Ident(name) | TokenKind::QuotedIdent(name) => {
+                let name = name.clone();
+                self.advance();
+                Ok(name)
+            }
+            _ => Err(self.unexpected(what)),
+        }
+    }
+
+    fn is_name(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
+        )
+    }
+
+    fn parse_select(&mut self) -> Result<Select> {
+        self.expect_keyword(Keyword::Select)?;
+        let distinct = self.consume_keyword(Keyword::Distinct);
+
+        let mut projection = Vec::new();
+        loop {
+            projection.push(self.parse_select_item()?);
+            if !self.consume_punct(&TokenKind::Comma) {
+                break;
+            }
+        }
+
+        self.expect_keyword(Keyword::From)?;
+        let from = self.parse_table_ref()?;
+
+        let mut joins = Vec::new();
+        loop {
+            if self.at_keyword(Keyword::Right) || self.at_keyword(Keyword::Full) {
+                return Err(Error::Unsupported(
+                    "RIGHT and FULL OUTER joins are not implemented; use INNER or LEFT JOIN"
+                        .to_string(),
+                ));
+            }
+            if self.at_keyword(Keyword::Join)
+                || self.at_keyword(Keyword::Inner)
+                || self.at_keyword(Keyword::Left)
+            {
+                joins.push(self.parse_join()?);
+            } else {
+                break;
+            }
+        }
+
+        let selection = if self.consume_keyword(Keyword::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut group_by = Vec::new();
+        if self.consume_keyword(Keyword::Group) {
+            self.expect_keyword(Keyword::By)?;
+            loop {
+                group_by.push(self.parse_expr()?);
+                if !self.consume_punct(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let mut order_by = Vec::new();
+        if self.consume_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            loop {
+                let expr = self.parse_expr()?;
+                let direction = if self.consume_keyword(Keyword::Desc) {
+                    SortDirection::Desc
+                } else {
+                    self.consume_keyword(Keyword::Asc);
+                    SortDirection::Asc
+                };
+                order_by.push(OrderBy { expr, direction });
+                if !self.consume_punct(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let limit = if self.consume_keyword(Keyword::Limit) {
+            Some(self.parse_limit()?)
+        } else {
+            None
+        };
+
+        self.consume_punct(&TokenKind::Semicolon);
+        if !matches!(self.current().kind, TokenKind::Eof) {
+            return Err(self.unexpected("end of statement"));
+        }
+
+        Ok(Select {
+            distinct,
+            projection,
+            from,
+            joins,
+            selection,
+            group_by,
+            order_by,
+            limit,
+        })
+    }
+
+    fn parse_limit(&mut self) -> Result<u64> {
+        let location = self.current().location;
+        match &self.current().kind {
+            TokenKind::Number(text) => match text.parse::<u64>() {
+                Ok(value) => {
+                    self.advance();
+                    Ok(value)
+                }
+                Err(_) => Err(Error::syntax(
+                    "LIMIT expects a non-negative integer",
+                    location,
+                )),
+            },
+            _ => Err(self.unexpected("a non-negative integer after LIMIT")),
+        }
+    }
+
+    fn parse_select_item(&mut self) -> Result<SelectItem> {
+        if self.at_punct(&TokenKind::Star) {
+            self.advance();
+            return Ok(SelectItem {
+                expr: Expr::Wildcard,
+                alias: None,
+            });
+        }
+
+        let expr = self.parse_expr()?;
+        let alias = if self.consume_keyword(Keyword::As) {
+            Some(self.parse_name("an alias after AS")?)
+        } else if self.is_name() {
+            Some(self.parse_name("an alias")?)
+        } else {
+            None
+        };
+        Ok(SelectItem { expr, alias })
+    }
+
+    fn parse_table_ref(&mut self) -> Result<TableRef> {
+        let name = self.parse_name("a table name")?;
+        let alias = if self.consume_keyword(Keyword::As) {
+            Some(self.parse_name("an alias after AS")?)
+        } else if self.is_name() {
+            Some(self.parse_name("a table alias")?)
+        } else {
+            None
+        };
+        Ok(TableRef { name, alias })
+    }
+
+    fn parse_join(&mut self) -> Result<Join> {
+        let join_type = if self.consume_keyword(Keyword::Inner) {
+            self.expect_keyword(Keyword::Join)?;
+            JoinType::Inner
+        } else if self.consume_keyword(Keyword::Left) {
+            self.consume_keyword(Keyword::Outer);
+            self.expect_keyword(Keyword::Join)?;
+            JoinType::Left
+        } else {
+            self.expect_keyword(Keyword::Join)?;
+            JoinType::Inner
+        };
+        let table = self.parse_table_ref()?;
+        self.expect_keyword(Keyword::On)?;
+        let on = self.parse_expr()?;
+        Ok(Join {
+            join_type,
+            table,
+            on,
+        })
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_and()?;
+        while self.consume_keyword(Keyword::Or) {
+            let right = self.parse_and()?;
+            expr = binary(BinaryOp::Or, expr, right);
+        }
+        Ok(expr)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_not()?;
+        while self.consume_keyword(Keyword::And) {
+            let right = self.parse_not()?;
+            expr = binary(BinaryOp::And, expr, right);
+        }
+        Ok(expr)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr> {
+        if self.consume_keyword(Keyword::Not) {
+            let expr = self.parse_not()?;
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr),
+            });
+        }
+        self.parse_comparison()
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_additive()?;
+        loop {
+            let op = match self.current().kind {
+                TokenKind::Eq => Some(BinaryOp::Eq),
+                TokenKind::NotEq => Some(BinaryOp::NotEq),
+                TokenKind::Lt => Some(BinaryOp::Lt),
+                TokenKind::LtEq => Some(BinaryOp::LtEq),
+                TokenKind::Gt => Some(BinaryOp::Gt),
+                TokenKind::GtEq => Some(BinaryOp::GtEq),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                let right = self.parse_additive()?;
+                expr = binary(op, expr, right);
+            } else if self.consume_keyword(Keyword::Is) {
+                let negated = self.consume_keyword(Keyword::Not);
+                self.expect_keyword(Keyword::Null)?;
+                expr = Expr::IsNull {
+                    expr: Box::new(expr),
+                    negated,
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_multiplicative()?;
+        loop {
+            let op = if self.consume_punct(&TokenKind::Plus) {
+                Some(BinaryOp::Add)
+            } else if self.consume_punct(&TokenKind::Minus) {
+                Some(BinaryOp::Subtract)
+            } else {
+                None
+            };
+            let Some(op) = op else { break };
+            let right = self.parse_multiplicative()?;
+            expr = binary(op, expr, right);
+        }
+        Ok(expr)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_unary()?;
+        loop {
+            let op = if self.consume_punct(&TokenKind::Star) {
+                Some(BinaryOp::Multiply)
+            } else if self.consume_punct(&TokenKind::Slash) {
+                Some(BinaryOp::Divide)
+            } else if self.consume_punct(&TokenKind::Percent) {
+                Some(BinaryOp::Modulo)
+            } else {
+                None
+            };
+            let Some(op) = op else { break };
+            let right = self.parse_unary()?;
+            expr = binary(op, expr, right);
+        }
+        Ok(expr)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr> {
+        let op = if self.consume_punct(&TokenKind::Minus) {
+            Some(UnaryOp::Negate)
+        } else if self.consume_punct(&TokenKind::Plus) {
+            Some(UnaryOp::Plus)
+        } else {
+            None
+        };
+        if let Some(op) = op {
+            let expr = self.parse_unary()?;
+            return Ok(Expr::Unary {
+                op,
+                expr: Box::new(expr),
+            });
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr> {
+        let location = self.current().location;
+        match self.current().kind.clone() {
+            TokenKind::Number(text) => {
+                self.advance();
+                if text.contains(['.', 'e', 'E']) {
+                    text.parse::<f64>()
+                        .map(|value| Expr::Literal(Literal::Float64(value)))
+                        .map_err(|_| Error::syntax("malformed numeric literal", location))
+                } else {
+                    text.parse::<i64>()
+                        .map(|value| Expr::Literal(Literal::Int64(value)))
+                        .map_err(|_| Error::syntax("integer literal is out of range", location))
+                }
+            }
+            TokenKind::String(text) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Utf8(text)))
+            }
+            TokenKind::Keyword(Keyword::Null) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Null))
+            }
+            TokenKind::Keyword(Keyword::True) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Boolean(true)))
+            }
+            TokenKind::Keyword(Keyword::False) => {
+                self.advance();
+                Ok(Expr::Literal(Literal::Boolean(false)))
+            }
+            TokenKind::Star => {
+                self.advance();
+                Ok(Expr::Wildcard)
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                self.expect_punct(&TokenKind::RParen, "')'")?;
+                Ok(expr)
+            }
+            TokenKind::Ident(_) | TokenKind::QuotedIdent(_) => self.parse_name_or_function(),
+            _ => Err(self.unexpected("an expression")),
+        }
+    }
+
+    fn parse_name_or_function(&mut self) -> Result<Expr> {
+        let name = self.parse_name("a column or function name")?;
+        if self.consume_punct(&TokenKind::LParen) {
+            let mut args = Vec::new();
+            if self.consume_punct(&TokenKind::Star) {
+                args.push(Expr::Wildcard);
+                self.expect_punct(&TokenKind::RParen, "')'")?;
+            } else if self.consume_punct(&TokenKind::RParen) {
+                // no arguments
+            } else {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.consume_punct(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_punct(&TokenKind::RParen, "')'")?;
+            }
+            return Ok(Expr::Function { name, args });
+        }
+
+        if self.consume_punct(&TokenKind::Dot) {
+            let column = self.parse_name("a column name after '.'")?;
+            return Ok(Expr::Column(ColumnRef {
+                relation: Some(name),
+                name: column,
+            }));
+        }
+
+        Ok(Expr::Column(ColumnRef {
+            relation: None,
+            name,
+        }))
+    }
+}
+
+fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+    Expr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn parses_a_full_query() {
+        let select = parse_sql(
+            "SELECT region, SUM(amount) AS total FROM sales s \
+             WHERE s.amount > 10 GROUP BY region ORDER BY total DESC LIMIT 5;",
+        )
+        .unwrap();
+
+        assert_eq!(select.from.name, "sales");
+        assert_eq!(select.from.alias.as_deref(), Some("s"));
+        assert_eq!(select.projection.len(), 2);
+        assert_eq!(select.projection[1].alias.as_deref(), Some("total"));
+        assert!(select.selection.is_some());
+        assert_eq!(select.group_by.len(), 1);
+        assert_eq!(select.order_by.len(), 1);
+        assert_eq!(select.order_by[0].direction, SortDirection::Desc);
+        assert_eq!(select.limit, Some(5));
+    }
+
+    #[test]
+    fn boolean_precedence_is_and_before_or() {
+        let select = parse_sql("SELECT a FROM t WHERE x OR y AND z").unwrap();
+        let selection = select.selection.unwrap();
+        match selection {
+            Expr::Binary { op, right, .. } => {
+                assert_eq!(op, BinaryOp::Or);
+                assert!(matches!(
+                    *right,
+                    Expr::Binary {
+                        op: BinaryOp::And,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("unexpected selection {other}"),
+        }
+    }
+
+    #[test]
+    fn not_binds_looser_than_comparison() {
+        let select = parse_sql("SELECT a FROM t WHERE NOT x = 1").unwrap();
+        assert!(matches!(
+            select.selection,
+            Some(Expr::Unary {
+                op: UnaryOp::Not,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_count_star_and_join() {
+        let select = parse_sql(
+            "SELECT count(*), r.name FROM sales s LEFT JOIN regions r ON s.region = r.code",
+        )
+        .unwrap();
+        assert_eq!(select.joins.len(), 1);
+        assert_eq!(select.joins[0].join_type, JoinType::Left);
+        assert!(matches!(
+            select.projection[0].expr,
+            Expr::Function { ref args, .. } if args == &vec![Expr::Wildcard]
+        ));
+    }
+
+    #[test]
+    fn parses_star_projection() {
+        let select = parse_sql("SELECT * FROM sales").unwrap();
+        assert_eq!(select.projection[0].expr, Expr::Wildcard);
+    }
+
+    #[test]
+    fn reports_missing_from() {
+        let error = parse_sql("SELECT 1").unwrap_err();
+        assert!(
+            error.to_string().contains("expected keyword FROM"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_second_statement() {
+        let error = parse_sql("SELECT a FROM t; SELECT b FROM t").unwrap_err();
+        assert!(error.to_string().contains("end of statement"), "{error}");
+    }
+
+    #[test]
+    fn rejects_right_join_with_a_clear_error() {
+        let error = parse_sql("SELECT a FROM t RIGHT JOIN u ON t.a = u.a").unwrap_err();
+        assert!(error.to_string().contains("not implemented"), "{error}");
+    }
+}

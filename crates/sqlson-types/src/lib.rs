@@ -1,0 +1,21 @@
+//! Shared vocabulary for sqlson.
+//!
+//! This crate is the bottom of the dependency graph: it defines values,
+//! schemas, errors, columnar batches and the [`Catalog`] trait through which
+//! storage provides tables to the planner and executor. It depends on no
+//! other sqlson crate.
+
+#![deny(missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod batch;
+pub mod catalog;
+pub mod error;
+pub mod schema;
+pub mod value;
+
+pub use batch::{Array, ArrayBuilder, BATCH_SIZE, Batch, BatchBuilder};
+pub use catalog::{BatchStream, Catalog};
+pub use error::{Error, Location, Result};
+pub use schema::{Field, Schema};
+pub use value::{DataType, Key, Value};

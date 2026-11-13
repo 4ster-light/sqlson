@@ -1,0 +1,9 @@
+sale_id,region,product,amount,units,closed
+1,north,widget,10.5,2,false
+2,south,gizmo,7.0,1,true
+3,north,widget,3.5,1,false
+4,east,gizmo,22.0,4,true
+5,south,widget,15.25,3,false
+6,north,gizmo,8.0,2,true
+7,west,widget,4.75,1,false
+8,east,widget,31.0,5,true

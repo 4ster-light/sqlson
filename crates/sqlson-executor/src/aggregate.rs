@@ -1,0 +1,337 @@
+//! Hash aggregation over batches.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sqlson_planner::{AggregateFunction, AggregateSpec, ScalarExpr};
+use sqlson_types::{
+    BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Error, Key, Result, Schema, Value,
+};
+
+use crate::eval::evaluate;
+
+/// Groups its input and emits one row per group.
+///
+/// Group output order is unspecified; use `ORDER BY` for deterministic output.
+#[derive(Debug)]
+pub(crate) struct HashAggregateStream {
+    groups: Vec<GroupEntry>,
+    schema: Arc<Schema>,
+    emitted: usize,
+}
+
+#[derive(Debug)]
+struct GroupEntry {
+    key_values: Vec<Value>,
+    accumulators: Vec<Accumulator>,
+}
+
+impl HashAggregateStream {
+    pub(crate) fn new(
+        input: Box<dyn BatchStream>,
+        group_exprs: &[ScalarExpr],
+        specs: &[AggregateSpec],
+        schema: Arc<Schema>,
+    ) -> Result<Self> {
+        let mut groups: Vec<GroupEntry> = Vec::new();
+        let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
+
+        for batch in input {
+            let batch = batch?;
+            let mut group_arrays = Vec::with_capacity(group_exprs.len());
+            for expr in group_exprs {
+                group_arrays.push(evaluate(expr, &batch)?);
+            }
+            let mut argument_arrays = Vec::with_capacity(specs.len());
+            for spec in specs {
+                argument_arrays.push(match &spec.argument {
+                    Some(argument) => Some(evaluate(argument, &batch)?),
+                    None => None,
+                });
+            }
+
+            for row in 0..batch.num_rows() {
+                let key_values: Vec<Value> = group_arrays
+                    .iter()
+                    .map(|array| array.value(row).unwrap_or(Value::Null))
+                    .collect();
+                let key = Key::from_values(&key_values);
+                let slot = match index.get(&key) {
+                    Some(slot) => *slot,
+                    None => {
+                        let slot = groups.len();
+                        index.insert(key, slot);
+                        groups.push(GroupEntry {
+                            key_values,
+                            accumulators: specs
+                                .iter()
+                                .map(Accumulator::new)
+                                .collect::<Result<Vec<_>>>()?,
+                        });
+                        slot
+                    }
+                };
+                let entry = groups.get_mut(slot).ok_or_else(|| {
+                    Error::Internal("group slot is missing from the aggregate state".to_string())
+                })?;
+                for (accumulator, array) in entry.accumulators.iter_mut().zip(&argument_arrays) {
+                    let value = array
+                        .as_ref()
+                        .map(|array| array.value(row).unwrap_or(Value::Null));
+                    accumulator.update(value.as_ref())?;
+                }
+            }
+        }
+
+        // An aggregate without GROUP BY over an empty input still produces one
+        // row, with count 0 and other aggregates null.
+        if group_exprs.is_empty() && groups.is_empty() {
+            groups.push(GroupEntry {
+                key_values: Vec::new(),
+                accumulators: specs
+                    .iter()
+                    .map(Accumulator::new)
+                    .collect::<Result<Vec<_>>>()?,
+            });
+        }
+
+        Ok(Self {
+            groups,
+            schema,
+            emitted: 0,
+        })
+    }
+}
+
+impl Iterator for HashAggregateStream {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.emitted >= self.groups.len() {
+            return None;
+        }
+        let end = (self.emitted + BATCH_SIZE).min(self.groups.len());
+        let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
+        for entry in &self.groups[self.emitted..end] {
+            let mut values = entry.key_values.clone();
+            for accumulator in &entry.accumulators {
+                values.push(accumulator.finish());
+            }
+            if let Err(error) = builder.push_row(&values) {
+                return Some(Err(error));
+            }
+        }
+        self.emitted = end;
+        Some(builder.finish())
+    }
+}
+
+#[derive(Debug)]
+enum Accumulator {
+    Count { count: i64, count_rows: bool },
+    SumInt { sum: Option<i64> },
+    SumFloat { sum: Option<f64> },
+    Avg { sum: f64, count: i64 },
+    Min(Option<Value>),
+    Max(Option<Value>),
+}
+
+impl Accumulator {
+    fn new(spec: &AggregateSpec) -> Result<Self> {
+        match spec.function {
+            AggregateFunction::Count => Ok(Self::Count {
+                count: 0,
+                count_rows: spec.argument.is_none(),
+            }),
+            AggregateFunction::Sum => match spec.data_type {
+                DataType::Int64 => Ok(Self::SumInt { sum: None }),
+                DataType::Float64 => Ok(Self::SumFloat { sum: None }),
+                other => Err(Error::type_error(format!(
+                    "sum cannot produce a {other} value"
+                ))),
+            },
+            AggregateFunction::Avg => Ok(Self::Avg { sum: 0.0, count: 0 }),
+            AggregateFunction::Min => Ok(Self::Min(None)),
+            AggregateFunction::Max => Ok(Self::Max(None)),
+        }
+    }
+
+    fn update(&mut self, value: Option<&Value>) -> Result<()> {
+        if let Self::Count { count, count_rows } = self {
+            if *count_rows {
+                *count += 1;
+                return Ok(());
+            }
+        }
+        let Some(value) = value else {
+            return Ok(());
+        };
+        if value.is_null() {
+            return Ok(());
+        }
+        match self {
+            Self::Count { count, .. } => *count += 1,
+            Self::SumInt { sum } => match value {
+                Value::Int64(number) => {
+                    let current = sum.unwrap_or_default();
+                    *sum = Some(
+                        current
+                            .checked_add(*number)
+                            .ok_or_else(|| Error::type_error("integer overflow in sum"))?,
+                    );
+                }
+                other => {
+                    return Err(Error::type_error(format!(
+                        "sum expects an int64 argument, found {}",
+                        other.data_type()
+                    )));
+                }
+            },
+            Self::SumFloat { sum } => match value {
+                Value::Float64(number) => *sum = Some(sum.unwrap_or_default() + number),
+                Value::Int64(number) => *sum = Some(sum.unwrap_or_default() + *number as f64),
+                other => {
+                    return Err(Error::type_error(format!(
+                        "sum expects a numeric argument, found {}",
+                        other.data_type()
+                    )));
+                }
+            },
+            Self::Avg { sum, count } => match value {
+                Value::Float64(number) => {
+                    *sum += number;
+                    *count += 1;
+                }
+                Value::Int64(number) => {
+                    *sum += *number as f64;
+                    *count += 1;
+                }
+                other => {
+                    return Err(Error::type_error(format!(
+                        "avg expects a numeric argument, found {}",
+                        other.data_type()
+                    )));
+                }
+            },
+            Self::Min(slot) => update_extreme(slot, value, false)?,
+            Self::Max(slot) => update_extreme(slot, value, true)?,
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Value {
+        match self {
+            Self::Count { count, .. } => Value::Int64(*count),
+            Self::SumInt { sum } => sum.map_or(Value::Null, Value::Int64),
+            Self::SumFloat { sum } => sum.map_or(Value::Null, Value::Float64),
+            Self::Avg { sum, count } => {
+                if *count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float64(*sum / *count as f64)
+                }
+            }
+            Self::Min(value) | Self::Max(value) => value.clone().unwrap_or(Value::Null),
+        }
+    }
+}
+
+fn update_extreme(slot: &mut Option<Value>, value: &Value, maximum: bool) -> Result<()> {
+    let Some(current) = slot else {
+        *slot = Some(value.clone());
+        return Ok(());
+    };
+    let Some(ordering) = value.compare(current) else {
+        return Err(Error::type_error(format!(
+            "cannot compare {} with {}",
+            value.data_type(),
+            current.data_type()
+        )));
+    };
+    let replace = if maximum {
+        ordering == std::cmp::Ordering::Greater
+    } else {
+        ordering == std::cmp::Ordering::Less
+    };
+    if replace {
+        *slot = Some(value.clone());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use sqlson_types::{Array, Field};
+
+    fn stream(batches: Vec<Batch>) -> Box<dyn BatchStream> {
+        Box::new(batches.into_iter().map(Ok))
+    }
+
+    fn column(values: Vec<Option<i64>>) -> Batch {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        Batch::try_new(schema, vec![Array::Int64(values)]).unwrap()
+    }
+
+    #[test]
+    fn counts_sums_and_averages_across_batches() {
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("__agg_0", DataType::Int64, true),
+            Field::new("__agg_1", DataType::Int64, true),
+            Field::new("__agg_2", DataType::Float64, true),
+        ]));
+        let argument = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Int64,
+            name: "v".to_string(),
+        };
+        let specs = vec![
+            AggregateSpec {
+                function: AggregateFunction::Count,
+                argument: None,
+                data_type: DataType::Int64,
+            },
+            AggregateSpec {
+                function: AggregateFunction::Sum,
+                argument: Some(argument.clone()),
+                data_type: DataType::Int64,
+            },
+            AggregateSpec {
+                function: AggregateFunction::Avg,
+                argument: Some(argument),
+                data_type: DataType::Float64,
+            },
+        ];
+        let input = stream(vec![
+            column(vec![Some(1), Some(2), None]),
+            column(vec![Some(3), Some(4)]),
+        ]);
+        let mut aggregate = HashAggregateStream::new(input, &[], &specs, output_schema).unwrap();
+        let batch = aggregate.next().unwrap().unwrap();
+        assert_eq!(
+            batch.row(0).unwrap(),
+            vec![Value::Int64(5), Value::Int64(10), Value::Float64(2.5)]
+        );
+        assert!(aggregate.next().is_none());
+    }
+
+    #[test]
+    fn empty_input_without_group_keys_still_emits_a_row() {
+        let output_schema = Arc::new(Schema::new(vec![Field::new(
+            "__agg_0",
+            DataType::Int64,
+            true,
+        )]));
+        let specs = vec![AggregateSpec {
+            function: AggregateFunction::Count,
+            argument: None,
+            data_type: DataType::Int64,
+        }];
+        let mut aggregate =
+            HashAggregateStream::new(stream(Vec::new()), &[], &specs, output_schema).unwrap();
+        let batch = aggregate.next().unwrap().unwrap();
+        assert_eq!(batch.row(0).unwrap(), vec![Value::Int64(0)]);
+    }
+}

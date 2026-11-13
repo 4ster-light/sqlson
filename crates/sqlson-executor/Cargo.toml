@@ -1,0 +1,15 @@
+[package]
+name = "sqlson-executor"
+description = "Vectorized batch execution engine for sqlson"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sqlson-types.workspace = true
+sqlson-planner.workspace = true
+
+[lints]
+workspace = true

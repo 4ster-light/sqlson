@@ -1,0 +1,227 @@
+//! Command line interface for sqlson.
+//!
+//! The binary is a thin wrapper around [`run`]; the real work happens in the
+//! `sqlson` facade. `run_with` exists so tests can drive the CLI with captured
+//! input and output.
+
+#![deny(missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod output;
+mod repl;
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+use sqlson::{CsvOptions, Engine};
+
+pub use crate::output::OutputFormat;
+
+/// Query directories of CSV files with SQL.
+#[derive(Debug, clap::Parser)]
+#[command(
+    name = "sqlson",
+    version,
+    about = "Query directories of CSV files with SQL",
+    long_about = "Runs SQL SELECT statements directly over the .csv files in a directory. \
+                  There is no server and no loading step: point it at a directory and query \
+                  the files as tables named after the file stems."
+)]
+pub struct Cli {
+    /// Directory containing the CSV files.
+    #[arg(value_name = "DIRECTORY", default_value = ".")]
+    pub directory: PathBuf,
+
+    /// Run one query and exit instead of starting the REPL.
+    #[arg(short, long, value_name = "SQL")]
+    pub query: Option<String>,
+
+    /// Result format for one-shot queries and the REPL.
+    #[arg(short, long, value_enum, default_value = "table")]
+    pub format: OutputFormat,
+
+    /// Override a column type, for example --type sales.amount=float64.
+    #[arg(long = "type", value_name = "TABLE.COLUMN=TYPE")]
+    pub types: Vec<String>,
+
+    /// Field delimiter used by the CSV files.
+    #[arg(long, value_name = "CHAR")]
+    pub delimiter: Option<String>,
+
+    /// Number of rows sampled when inferring column types.
+    #[arg(long, value_name = "ROWS")]
+    pub sample_rows: Option<usize>,
+
+    /// Print the physical plan instead of running the query.
+    #[arg(long)]
+    pub explain: bool,
+}
+
+/// Runs the CLI against the process standard streams.
+pub fn run(cli: Cli) -> anyhow::Result<()> {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let stderr = std::io::stderr();
+    let mut err = stderr.lock();
+    run_with(cli, &mut out, &mut err, &mut input)
+}
+
+/// Runs the CLI with explicit streams.
+pub fn run_with(
+    cli: Cli,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    input: &mut dyn BufRead,
+) -> anyhow::Result<()> {
+    let options = build_options(&cli)?;
+    let engine = Engine::open_with(&cli.directory, options)
+        .with_context(|| format!("failed to open {}", cli.directory.display()))?;
+
+    if let Some(query) = &cli.query {
+        if cli.explain {
+            let plan = engine.explain(query)?;
+            writeln!(out, "{plan}")?;
+        } else {
+            let result = engine.query(query)?;
+            output::write_result(out, &result, cli.format)?;
+        }
+        return Ok(());
+    }
+
+    repl::run(&engine, cli.format, out, err, input)
+}
+
+fn build_options(cli: &Cli) -> anyhow::Result<CsvOptions> {
+    let mut options = CsvOptions::default();
+    if let Some(delimiter) = &cli.delimiter {
+        match delimiter.as_bytes() {
+            [byte] => options.delimiter = *byte,
+            _ => anyhow::bail!("--delimiter must be a single ASCII character"),
+        }
+    }
+    if let Some(rows) = cli.sample_rows {
+        options.sample_rows = rows.max(1);
+    }
+    for spec in &cli.types {
+        options.overrides.insert_spec(spec)?;
+    }
+    Ok(options)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use clap::Parser;
+    use std::io::Cursor;
+
+    fn fixture() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("sales.csv"),
+            "region,amount\nnorth,10.5\nsouth,7\neast,22\n",
+        )
+        .unwrap();
+        directory
+    }
+
+    fn run_cli(args: &[&str]) -> (String, String) {
+        let cli = Cli::parse_from(std::iter::once("sqlson").chain(args.iter().copied()));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+        run_with(cli, &mut out, &mut err, &mut input).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn runs_a_query_with_csv_output() {
+        let directory = fixture();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region, amount FROM sales ORDER BY amount",
+            "-f",
+            "csv",
+        ]);
+        assert_eq!(out, "region,amount\nsouth,7.0\nnorth,10.5\neast,22.0\n");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn runs_a_query_with_json_output() {
+        let directory = fixture();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT count(*) AS n FROM sales",
+            "-f",
+            "json",
+        ]);
+        assert!(out.contains("\"n\": 3"), "{out}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn prints_an_aligned_table() {
+        let directory = fixture();
+        let (out, _) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region FROM sales ORDER BY region",
+        ]);
+        assert!(out.contains("region"), "{out}");
+        assert!(out.contains("east"), "{out}");
+        assert!(out.contains("south"), "{out}");
+    }
+
+    #[test]
+    fn explains_a_query() {
+        let directory = fixture();
+        let (out, _) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region FROM sales WHERE amount > 1",
+            "--explain",
+        ]);
+        assert!(out.contains("Scan sales"), "{out}");
+        assert!(out.contains("filter"), "{out}");
+    }
+
+    #[test]
+    fn reports_query_errors() {
+        let directory = fixture();
+        let cli = Cli::parse_from([
+            "sqlson",
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT nope FROM sales",
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+        assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    }
+
+    #[test]
+    fn reads_statements_from_the_repl_input() {
+        let directory = fixture();
+        let cli = Cli::parse_from(["sqlson", directory.path().to_str().unwrap(), "-f", "csv"]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input =
+            Cursor::new(b"SELECT region FROM sales ORDER BY region;\n.tables\n.quit\n".to_vec());
+        run_with(cli, &mut out, &mut err, &mut input).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("east"), "{out}");
+        assert!(out.contains("sales"), "{out}");
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    }
+}

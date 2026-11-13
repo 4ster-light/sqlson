@@ -1,0 +1,474 @@
+//! Columnar batches: the unit of data that moves between operators.
+
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::schema::Schema;
+use crate::value::{DataType, Value};
+
+/// Target number of rows in a batch.
+///
+/// Batches are independent of this constant, but operators and storage aim for
+/// it so that per-batch overhead stays amortised.
+pub const BATCH_SIZE: usize = 1024;
+
+/// A typed, nullable column of values.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Array {
+    /// Boolean column.
+    Boolean(Vec<Option<bool>>),
+    /// Integer column.
+    Int64(Vec<Option<i64>>),
+    /// Floating point column.
+    Float64(Vec<Option<f64>>),
+    /// Text column.
+    Utf8(Vec<Option<String>>),
+    /// A column that is null in every row.
+    Null(usize),
+}
+
+impl Array {
+    /// Number of rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Boolean(values) => values.len(),
+            Self::Int64(values) => values.len(),
+            Self::Float64(values) => values.len(),
+            Self::Utf8(values) => values.len(),
+            Self::Null(len) => *len,
+        }
+    }
+
+    /// True when the column has no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The type of the values in this array.
+    #[must_use]
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::Boolean(_) => DataType::Boolean,
+            Self::Int64(_) => DataType::Int64,
+            Self::Float64(_) => DataType::Float64,
+            Self::Utf8(_) => DataType::Utf8,
+            Self::Null(_) => DataType::Null,
+        }
+    }
+
+    /// Value at `index`, or `None` when the index is out of bounds.
+    #[must_use]
+    pub fn value(&self, index: usize) -> Option<Value> {
+        match self {
+            Self::Boolean(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Boolean(*value),
+                None => Value::Null,
+            }),
+            Self::Int64(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Int64(*value),
+                None => Value::Null,
+            }),
+            Self::Float64(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Float64(*value),
+                None => Value::Null,
+            }),
+            Self::Utf8(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Utf8(value.clone()),
+                None => Value::Null,
+            }),
+            Self::Null(len) => (*len > index).then_some(Value::Null),
+        }
+    }
+
+    /// True when `index` is in bounds and null.
+    #[must_use]
+    pub fn is_null(&self, index: usize) -> bool {
+        self.value(index).is_none_or(|value| value.is_null())
+    }
+
+    /// Gathers the rows at `indices` into a new array.
+    ///
+    /// Out of bounds indices produce nulls; callers keep indices in range.
+    #[must_use]
+    pub fn take(&self, indices: &[usize]) -> Self {
+        match self {
+            Self::Boolean(values) => Self::Boolean(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).copied().flatten())
+                    .collect(),
+            ),
+            Self::Int64(values) => Self::Int64(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).copied().flatten())
+                    .collect(),
+            ),
+            Self::Float64(values) => Self::Float64(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).copied().flatten())
+                    .collect(),
+            ),
+            Self::Utf8(values) => Self::Utf8(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).cloned().flatten())
+                    .collect(),
+            ),
+            Self::Null(_) => Self::Null(indices.len()),
+        }
+    }
+
+    /// Builds an array from values, inferring the type from the first
+    /// non-null value.
+    pub fn from_values(values: impl IntoIterator<Item = Value>) -> Result<Self> {
+        let values: Vec<Value> = values.into_iter().collect();
+        let data_type = values
+            .iter()
+            .find(|value| !value.is_null())
+            .map_or(DataType::Null, Value::data_type);
+        let mut builder = ArrayBuilder::new(data_type);
+        for value in &values {
+            builder.push(value)?;
+        }
+        Ok(builder.finish())
+    }
+}
+
+/// Incrementally builds an [`Array`].
+#[derive(Debug)]
+pub enum ArrayBuilder {
+    /// Builds a boolean column.
+    Boolean(Vec<Option<bool>>),
+    /// Builds an integer column.
+    Int64(Vec<Option<i64>>),
+    /// Builds a floating point column.
+    Float64(Vec<Option<f64>>),
+    /// Builds a text column.
+    Utf8(Vec<Option<String>>),
+    /// Builds an all-null column.
+    Null(usize),
+}
+
+impl ArrayBuilder {
+    /// Creates a builder for `data_type` with default capacity.
+    #[must_use]
+    pub fn new(data_type: DataType) -> Self {
+        Self::with_capacity(data_type, BATCH_SIZE)
+    }
+
+    /// Creates a builder for `data_type` with room for `capacity` values.
+    #[must_use]
+    pub fn with_capacity(data_type: DataType, capacity: usize) -> Self {
+        match data_type {
+            DataType::Boolean => Self::Boolean(Vec::with_capacity(capacity)),
+            DataType::Int64 => Self::Int64(Vec::with_capacity(capacity)),
+            DataType::Float64 => Self::Float64(Vec::with_capacity(capacity)),
+            DataType::Utf8 => Self::Utf8(Vec::with_capacity(capacity)),
+            DataType::Null => Self::Null(0),
+        }
+    }
+
+    /// The type produced by this builder.
+    #[must_use]
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::Boolean(_) => DataType::Boolean,
+            Self::Int64(_) => DataType::Int64,
+            Self::Float64(_) => DataType::Float64,
+            Self::Utf8(_) => DataType::Utf8,
+            Self::Null(_) => DataType::Null,
+        }
+    }
+
+    /// Appends one value, widening an integer into a float column when needed.
+    pub fn push(&mut self, value: &Value) -> Result<()> {
+        match (self, value) {
+            (Self::Boolean(values), Value::Boolean(value)) => values.push(Some(*value)),
+            (Self::Boolean(values), Value::Null) => values.push(None),
+            (Self::Int64(values), Value::Int64(value)) => values.push(Some(*value)),
+            (Self::Int64(values), Value::Null) => values.push(None),
+            (Self::Float64(values), Value::Float64(value)) => values.push(Some(*value)),
+            (Self::Float64(values), Value::Int64(value)) => values.push(Some(*value as f64)),
+            (Self::Float64(values), Value::Null) => values.push(None),
+            (Self::Utf8(values), Value::Utf8(value)) => values.push(Some(value.clone())),
+            (Self::Utf8(values), Value::Null) => values.push(None),
+            (Self::Null(len), Value::Null) => *len += 1,
+            (builder, value) => {
+                return Err(Error::type_error(format!(
+                    "cannot store a {} value in a {} column",
+                    value.data_type(),
+                    builder.data_type()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends a null.
+    pub fn push_null(&mut self) {
+        match self {
+            Self::Boolean(values) => values.push(None),
+            Self::Int64(values) => values.push(None),
+            Self::Float64(values) => values.push(None),
+            Self::Utf8(values) => values.push(None),
+            Self::Null(len) => *len += 1,
+        }
+    }
+
+    /// Number of values appended so far.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Boolean(values) => values.len(),
+            Self::Int64(values) => values.len(),
+            Self::Float64(values) => values.len(),
+            Self::Utf8(values) => values.len(),
+            Self::Null(len) => *len,
+        }
+    }
+
+    /// True when no values have been appended.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Finishes the column.
+    #[must_use]
+    pub fn finish(self) -> Array {
+        match self {
+            Self::Boolean(values) => Array::Boolean(values),
+            Self::Int64(values) => Array::Int64(values),
+            Self::Float64(values) => Array::Float64(values),
+            Self::Utf8(values) => Array::Utf8(values),
+            Self::Null(len) => Array::Null(len),
+        }
+    }
+}
+
+/// A block of rows stored column by column.
+#[derive(Debug, Clone)]
+pub struct Batch {
+    schema: Arc<Schema>,
+    columns: Vec<Array>,
+}
+
+impl Batch {
+    /// Builds a batch, checking that the columns match the schema.
+    pub fn try_new(schema: Arc<Schema>, columns: Vec<Array>) -> Result<Self> {
+        if columns.len() != schema.len() {
+            return Err(Error::Internal(format!(
+                "batch has {} columns but its schema has {} fields",
+                columns.len(),
+                schema.len()
+            )));
+        }
+        let mut row_count: Option<usize> = None;
+        for (index, column) in columns.iter().enumerate() {
+            if let Some(expected) = row_count {
+                if column.len() != expected {
+                    return Err(Error::Internal(format!(
+                        "batch column {index} has {} rows, expected {expected}",
+                        column.len()
+                    )));
+                }
+            } else {
+                row_count = Some(column.len());
+            }
+            if let Some(field) = schema.field(index) {
+                if column.data_type() != DataType::Null && column.data_type() != field.data_type {
+                    return Err(Error::Internal(format!(
+                        "batch column {index} has type {} but field '{}' has type {}",
+                        column.data_type(),
+                        field.name,
+                        field.data_type
+                    )));
+                }
+            }
+        }
+        Ok(Self { schema, columns })
+    }
+
+    /// An empty batch with the given schema.
+    pub fn empty(schema: Arc<Schema>) -> Self {
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| ArrayBuilder::new(field.data_type).finish())
+            .collect();
+        Self { schema, columns }
+    }
+
+    /// Schema of the batch.
+    #[must_use]
+    pub fn schema(&self) -> &Arc<Schema> {
+        &self.schema
+    }
+
+    /// Number of rows.
+    #[must_use]
+    pub fn num_rows(&self) -> usize {
+        self.columns.first().map_or(0, Array::len)
+    }
+
+    /// Number of columns.
+    #[must_use]
+    pub fn num_columns(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// True when there are no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.num_rows() == 0
+    }
+
+    /// Column at `index`.
+    pub fn column(&self, index: usize) -> Result<&Array> {
+        self.columns.get(index).ok_or_else(|| {
+            Error::Internal(format!(
+                "column index {index} is out of bounds for a batch with {} columns",
+                self.columns.len()
+            ))
+        })
+    }
+
+    /// Values of row `index`.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<Vec<Value>> {
+        (index < self.num_rows()).then(|| {
+            self.columns
+                .iter()
+                .map(|column| column.value(index).unwrap_or(Value::Null))
+                .collect()
+        })
+    }
+
+    /// Iterates over rows as owned values.
+    pub fn rows(&self) -> impl Iterator<Item = Vec<Value>> + '_ {
+        (0..self.num_rows()).map(move |index| {
+            self.columns
+                .iter()
+                .map(|column| column.value(index).unwrap_or(Value::Null))
+                .collect()
+        })
+    }
+}
+
+/// Builds a [`Batch`] row by row.
+#[derive(Debug)]
+pub struct BatchBuilder {
+    schema: Arc<Schema>,
+    builders: Vec<ArrayBuilder>,
+    rows: usize,
+}
+
+impl BatchBuilder {
+    /// Creates a builder for `schema`.
+    #[must_use]
+    pub fn new(schema: Arc<Schema>) -> Self {
+        let builders = schema
+            .fields()
+            .iter()
+            .map(|field| ArrayBuilder::with_capacity(field.data_type, BATCH_SIZE))
+            .collect();
+        Self {
+            schema,
+            builders,
+            rows: 0,
+        }
+    }
+
+    /// Appends one row of values in schema order.
+    pub fn push_row(&mut self, values: &[Value]) -> Result<()> {
+        if values.len() != self.builders.len() {
+            return Err(Error::Internal(format!(
+                "row has {} values but the batch schema has {} fields",
+                values.len(),
+                self.builders.len()
+            )));
+        }
+        for (builder, value) in self.builders.iter_mut().zip(values) {
+            builder.push(value)?;
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Number of rows collected so far.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows
+    }
+
+    /// True when no rows have been pushed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    /// True once the batch has reached [`BATCH_SIZE`].
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.rows >= BATCH_SIZE
+    }
+
+    /// Finishes the batch.
+    pub fn finish(self) -> Result<Batch> {
+        let columns = self
+            .builders
+            .into_iter()
+            .map(ArrayBuilder::finish)
+            .collect();
+        Batch::try_new(self.schema, columns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::schema::Field;
+
+    fn schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]))
+    }
+
+    #[test]
+    fn builds_and_reads_rows() {
+        let mut builder = BatchBuilder::new(schema());
+        builder
+            .push_row(&[Value::Int64(1), Value::Utf8("a".into())])
+            .unwrap();
+        builder.push_row(&[Value::Int64(2), Value::Null]).unwrap();
+        let batch = builder.finish().unwrap();
+
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.row(1).unwrap(), vec![Value::Int64(2), Value::Null]);
+        assert_eq!(batch.rows().count(), 2);
+    }
+
+    #[test]
+    fn selection_keeps_requested_rows() {
+        let array = Array::Int64(vec![Some(10), None, Some(30)]);
+        assert_eq!(array.take(&[2, 0]), Array::Int64(vec![Some(30), Some(10)]));
+    }
+
+    #[test]
+    fn rejects_wrong_types() {
+        let mut builder = BatchBuilder::new(schema());
+        assert!(
+            builder
+                .push_row(&[Value::Utf8("nope".into()), Value::Null])
+                .is_err()
+        );
+    }
+}

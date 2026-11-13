@@ -1,0 +1,304 @@
+//! Abstract syntax tree produced by the parser.
+//!
+//! The AST is deliberately close to SQL text: it holds no types or resolved
+//! column positions. The planner performs name resolution and typing.
+
+use std::fmt;
+
+/// A complete `SELECT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    /// `SELECT DISTINCT` was requested. Accepted by the parser, rejected by
+    /// the planner in v1.
+    pub distinct: bool,
+    /// Projected expressions, in order.
+    pub projection: Vec<SelectItem>,
+    /// The table in the `FROM` clause.
+    pub from: TableRef,
+    /// Explicit joins, left to right.
+    pub joins: Vec<Join>,
+    /// Optional `WHERE` predicate.
+    pub selection: Option<Expr>,
+    /// `GROUP BY` expressions.
+    pub group_by: Vec<Expr>,
+    /// `ORDER BY` keys.
+    pub order_by: Vec<OrderBy>,
+    /// Optional row limit.
+    pub limit: Option<u64>,
+}
+
+/// One projected expression with an optional alias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectItem {
+    /// The projected expression, possibly [`Expr::Wildcard`].
+    pub expr: Expr,
+    /// Column alias from `AS alias` or an implicit trailing identifier.
+    pub alias: Option<String>,
+}
+
+/// A table reference with an optional alias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRef {
+    /// Table name, matching a CSV file stem.
+    pub name: String,
+    /// Relation name used for qualification; defaults to the table name.
+    pub alias: Option<String>,
+}
+
+/// Supported join types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    /// Rows must match on both sides.
+    Inner,
+    /// Left rows survive unmatched, with nulls on the right.
+    Left,
+}
+
+impl JoinType {
+    /// SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inner => "INNER",
+            Self::Left => "LEFT",
+        }
+    }
+}
+
+/// An explicit join clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    /// Kind of join.
+    pub join_type: JoinType,
+    /// Right hand table.
+    pub table: TableRef,
+    /// Join condition.
+    pub on: Expr,
+}
+
+/// Sort direction of one `ORDER BY` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    /// Ascending order, the default.
+    Asc,
+    /// Descending order.
+    Desc,
+}
+
+/// One `ORDER BY` key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderBy {
+    /// Key expression, or a one-based output ordinal.
+    pub expr: Expr,
+    /// Direction.
+    pub direction: SortDirection,
+}
+
+/// A column reference, optionally qualified by a relation name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnRef {
+    /// Table name or alias, when written as `relation.column`.
+    pub relation: Option<String>,
+    /// Column name.
+    pub name: String,
+}
+
+impl fmt::Display for ColumnRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.relation {
+            Some(relation) => write!(f, "{relation}.{}", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// A literal value as written in the query.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    /// `NULL`
+    Null,
+    /// `TRUE` or `FALSE`
+    Boolean(bool),
+    /// Integer literal.
+    Int64(i64),
+    /// Floating point literal.
+    Float64(f64),
+    /// String literal.
+    Utf8(String),
+}
+
+impl fmt::Display for Literal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("NULL"),
+            Self::Boolean(value) => write!(f, "{value}"),
+            Self::Int64(value) => write!(f, "{value}"),
+            Self::Float64(value) => write!(f, "{value}"),
+            Self::Utf8(value) => write!(f, "'{}'", value.replace('\'', "''")),
+        }
+    }
+}
+
+/// Unary operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// `-x`
+    Negate,
+    /// `+x`
+    Plus,
+    /// `NOT x`
+    Not,
+}
+
+impl UnaryOp {
+    /// SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Negate => "-",
+            Self::Plus => "+",
+            Self::Not => "NOT ",
+        }
+    }
+}
+
+/// Binary operators, including boolean connectives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Subtract,
+    /// `*`
+    Multiply,
+    /// `/`
+    Divide,
+    /// `%`
+    Modulo,
+    /// `=`
+    Eq,
+    /// `<>`
+    NotEq,
+    /// `<`
+    Lt,
+    /// `<=`
+    LtEq,
+    /// `>`
+    Gt,
+    /// `>=`
+    GtEq,
+    /// `AND`
+    And,
+    /// `OR`
+    Or,
+}
+
+impl BinaryOp {
+    /// SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+            Self::Divide => "/",
+            Self::Modulo => "%",
+            Self::Eq => "=",
+            Self::NotEq => "<>",
+            Self::Lt => "<",
+            Self::LtEq => "<=",
+            Self::Gt => ">",
+            Self::GtEq => ">=",
+            Self::And => "AND",
+            Self::Or => "OR",
+        }
+    }
+
+    /// True for comparison operators, which produce booleans.
+    #[must_use]
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::NotEq | Self::Lt | Self::LtEq | Self::Gt | Self::GtEq
+        )
+    }
+}
+
+/// An expression node.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// Literal value.
+    Literal(Literal),
+    /// Column reference.
+    Column(ColumnRef),
+    /// `*`, only valid as a projection item or inside `count(*)`.
+    Wildcard,
+    /// Unary operation.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        expr: Box<Expr>,
+    },
+    /// Binary operation.
+    Binary {
+        /// Operator.
+        op: BinaryOp,
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+    },
+    /// `expr IS [NOT] NULL`.
+    IsNull {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// True for `IS NOT NULL`.
+        negated: bool,
+    },
+    /// Function call. Aggregate names (`count`, `sum`, `avg`, `min`, `max`)
+    /// are resolved by the planner.
+    Function {
+        /// Function name as written.
+        name: String,
+        /// Arguments, with [`Expr::Wildcard`] representing `*`.
+        args: Vec<Expr>,
+    },
+}
+
+impl Expr {
+    /// Default output column name when no alias is given.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Column(column) => column.name.clone(),
+            Self::Wildcard => "*".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(literal) => write!(f, "{literal}"),
+            Self::Column(column) => write!(f, "{column}"),
+            Self::Wildcard => f.write_str("*"),
+            Self::Unary { op, expr } => write!(f, "{}{expr}", op.as_str()),
+            Self::Binary { op, left, right } => write!(f, "({left} {} {right})", op.as_str()),
+            Self::IsNull { expr, negated } => {
+                write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
+            }
+            Self::Function { name, args } => {
+                write!(f, "{name}(")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
