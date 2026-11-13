@@ -7,6 +7,8 @@
       src = craneLib.cleanCargoSource (craneLib.path ../.);
       commonArgs = {
         inherit src;
+        pname = "sqlson";
+        version = "0.1.0";
         strictDeps = true;
         nativeBuildInputs = [ ];
       };
