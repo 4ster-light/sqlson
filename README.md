@@ -1,8 +1,40 @@
+<div align="center">
+
 # sqlson
 
 Query a directory of CSV files with SQL. No server, no import step, no schema
-definitions: point sqlson at a directory and every `.csv` file in it becomes a
-table named after the file stem.
+definitions.
+
+[![CI](https://img.shields.io/github/actions/workflow/status/4ster-light/sqlson/ci.yml?branch=main&event=push&style=flat-square)](https://github.com/4ster-light/sqlson/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
+[![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
+
+[![SQL over CSV](https://img.shields.io/badge/sql-over%20CSV-2f6f4e?style=flat-square)](#sql-surface)
+[![Read-only](https://img.shields.io/badge/mode-read--only-555?style=flat-square)](#csv-conventions-and-limits)
+[![Embeddable](https://img.shields.io/badge/embeddable-Engine%20API-6f42c1?style=flat-square)](#embedding)
+[![Tests](https://img.shields.io/badge/tests-unit%20%2B%20end--to--end-2f6f4e?style=flat-square)](#development)
+
+</div>
+
+## Table of Contents
+
+- [Quick start](#quick-start)
+- [Install and run](#install-and-run)
+- [Embedding](#embedding)
+- [SQL surface](#sql-surface)
+- [How it works](#how-it-works)
+- [Layout](#layout)
+- [Development](#development)
+- [CSV conventions and limits](#csv-conventions-and-limits)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+## Quick start
+
+Point sqlson at a directory and every `.csv` file in it becomes a table named
+after the file stem. `examples/sales` is a two-file directory (`sales.csv`,
+`regions.csv`):
 
 ```console
 $ sqlson examples/sales -q "
@@ -18,8 +50,7 @@ north  | 3     | 22.0
 west   | 1     | 4.75
 ```
 
-`examples/sales` is a two-file directory (`sales.csv`, `regions.csv`). Joins
-work the same way:
+Joins work the same way:
 
 ```console
 $ sqlson examples/sales -q "
@@ -202,3 +233,7 @@ both Nix and rustup.
 9. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
 10. CLI quality of life: history, completion, `.mode`, writing results to files.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
