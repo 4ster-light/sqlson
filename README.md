@@ -1,21 +1,11 @@
-<div align="center">
-
 # sqlson
 
-Query a directory of CSV files with SQL. No server, no import step, no schema
-definitions.
-
-[![CI](https://img.shields.io/github/actions/workflow/status/4ster-light/sqlson/ci.yml?branch=main&event=push&style=flat-square)](https://github.com/4ster-light/sqlson/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/4ster-light/sqlson/ci.yml?branch=main&event=push&style=flat-square&label=Checks)](https://github.com/4ster-light/sqlson/actions/workflows/ci.yml)
+[![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue?style=flat-square)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
 
-[![SQL over CSV](https://img.shields.io/badge/sql-over%20CSV-2f6f4e?style=flat-square)](#sql-surface)
-[![Read-only](https://img.shields.io/badge/mode-read--only-555?style=flat-square)](#csv-conventions-and-limits)
-[![Embeddable](https://img.shields.io/badge/embeddable-Engine%20API-6f42c1?style=flat-square)](#embedding)
-[![Tests](https://img.shields.io/badge/tests-unit%20%2B%20end--to--end-2f6f4e?style=flat-square)](#development)
-
-</div>
+Query a directory of CSV files with SQL. No server, no import step, no schema definitions.
 
 ## Table of Contents
 
@@ -69,9 +59,9 @@ west   | edsger  | 4.75
 ## Install and run
 
 ```console
-$ nix build              # result/bin/sqlson
-$ nix run . -- examples/sales -q "SELECT count(*) FROM sales"
-$ cargo run -p sqlson-cli -- examples/sales -q "SELECT count(*) FROM sales"
+nix build              # result/bin/sqlson
+nix run . -- examples/sales -q "SELECT count(*) FROM sales"
+cargo run -p sqlson-cli -- examples/sales -q "SELECT count(*) FROM sales"
 ```
 
 Without `-q`, the CLI starts a shell:
@@ -110,8 +100,8 @@ Column types are inferred from the first 1000 rows. Override one when the data
 is ambiguous:
 
 ```console
-$ sqlson examples/sales --type sales.units=float64 -q "SELECT sum(units) FROM sales"
-$ sqlson examples/sales --delimiter ';' -q "SELECT * FROM sales"
+sqlson examples/sales --type sales.units=float64 -q "SELECT sum(units) FROM sales"
+sqlson examples/sales --delimiter ';' -q "SELECT * FROM sales"
 ```
 
 ## Embedding
@@ -149,15 +139,29 @@ statement. The parser and planner reject these with a clear message.
 
 ## How it works
 
-```
-sqlson-cli ──> sqlson (facade) ──> sqlson-executor
-                    │                    │
-                    ├──> sqlson-planner ──┘
-                    │         │
-                    │         └──> sqlson-parser ──> sqlson-lexer
-                    └──> sqlson-storage
-                              │
-                        sqlson-types
+```mermaid
+graph TD
+    cli["sqlson-cli<br/>clap CLI, REPL, output formats"]
+    facade["sqlson<br/>Engine and QueryResult"]
+    executor["sqlson-executor<br/>vectorized batch operators"]
+    planner["sqlson-planner<br/>logical to physical, pushdown, pruning"]
+    parser["sqlson-parser<br/>AST and recursive descent"]
+    lexer["sqlson-lexer<br/>SQL tokens"]
+    storage["sqlson-storage<br/>mmap CSV, inference, overrides"]
+    types["sqlson-types<br/>values, schema, batches, Catalog trait"]
+
+    cli --> facade
+    facade --> executor
+    facade --> planner
+    facade --> storage
+    executor --> planner
+    executor --> types
+    planner --> parser
+    planner --> types
+    parser --> lexer
+    parser --> types
+    lexer --> types
+    storage --> types
 ```
 
 `sqlson-types` defines the shared vocabulary: values, schemas, errors, columnar
@@ -177,17 +181,17 @@ A query goes through four stages:
 
 ## Layout
 
-| Crate | Responsibility | Depends on |
-|---|---|---|
-| `sqlson-types` | Values, schema, errors, batches, `Catalog` | nothing internal |
-| `sqlson-lexer` | SQL tokens | types |
-| `sqlson-parser` | AST and recursive-descent parser | lexer, types |
-| `sqlson-storage` | mmap CSV catalog, inference, overrides | types |
-| `sqlson-planner` | Logical/physical plans, pushdown, pruning | parser, types |
-| `sqlson-executor` | Vectorized operators | planner, types |
-| `sqlson` | Embedding facade (`Engine`, `QueryResult`) | storage, planner, executor, parser, types |
-| `sqlson-cli` | clap CLI, REPL, output formats | sqlson |
-| `sqlson-integration-tests` | End-to-end tests over generated CSV fixtures | sqlson |
+| Crate                      | Responsibility                               | Depends on                                |
+|----------------------------|----------------------------------------------|-------------------------------------------|
+| `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
+| `sqlson-lexer`             | SQL tokens                                   | types                                     |
+| `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
+| `sqlson-storage`           | mmap CSV catalog, inference, overrides       | types                                     |
+| `sqlson-planner`           | Logical/physical plans, pushdown, pruning    | parser, types                             |
+| `sqlson-executor`          | Vectorized operators                         | planner, types                            |
+| `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, planner, executor, parser, types |
+| `sqlson-cli`               | clap CLI, REPL, output formats               | sqlson                                    |
+| `sqlson-integration-tests` | End-to-end tests over generated CSV fixtures | sqlson                                    |
 
 Only the facade and CLI depend on more than one layer; the dependency graph is
 acyclic and shallow. Storage and executor have no path to the CLI.
@@ -195,11 +199,11 @@ acyclic and shallow. Storage and executor have no path to the CLI.
 ## Development
 
 ```console
-$ nix develop
-$ cargo test --workspace
-$ cargo clippy --workspace --all-targets --all-features -- -D warnings
-$ cargo fmt --all --check
-$ nix flake check      # fmt, clippy and test checks in the Nix sandbox
+nix develop
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all --check
+nix flake check      # fmt, clippy and test checks in the Nix sandbox
 ```
 
 The flake uses flake-parts modules (one per concern under `nix/`), crane for
@@ -236,4 +240,4 @@ both Nix and rustup.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+sqlson is distributed under the GNU General Public License, version 3 or later. See [LICENSE](LICENSE).
