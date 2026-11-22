@@ -3,6 +3,7 @@
 {
   perSystem =
     {
+      self',
       craneLib,
       cargoArtifacts,
       commonArgs,
@@ -27,6 +28,10 @@
             cargoTestExtraArgs = "--workspace";
           }
         );
+
+        # Building the CLI package here makes `nix flake check` cover the
+        # install path as well as the test suite.
+        package = self'.packages.default;
       };
     };
 }
