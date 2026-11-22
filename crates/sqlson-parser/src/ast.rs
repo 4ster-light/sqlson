@@ -23,6 +23,8 @@ pub struct Select {
     pub group_by: Vec<Expr>,
     /// `ORDER BY` keys.
     pub order_by: Vec<OrderBy>,
+    /// Optional `HAVING` predicate over grouped rows.
+    pub having: Option<Expr>,
     /// Optional row limit.
     pub limit: Option<u64>,
 }
@@ -52,6 +54,10 @@ pub enum JoinType {
     Inner,
     /// Left rows survive unmatched, with nulls on the right.
     Left,
+    /// Right rows survive unmatched, with nulls on the left.
+    Right,
+    /// Rows from either side survive unmatched, with nulls on the other side.
+    Full,
 }
 
 impl JoinType {
@@ -61,6 +67,8 @@ impl JoinType {
         match self {
             Self::Inner => "INNER",
             Self::Left => "LEFT",
+            Self::Right => "RIGHT",
+            Self::Full => "FULL",
         }
     }
 }
@@ -74,6 +82,61 @@ pub struct Join {
     pub table: TableRef,
     /// Join condition.
     pub on: Expr,
+}
+
+/// Target type of a `CAST` expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastTarget {
+    /// `int64`
+    Int64,
+    /// `float64`
+    Float64,
+    /// `utf8`
+    Utf8,
+    /// `boolean`
+    Boolean,
+}
+
+impl CastTarget {
+    /// Parses a type name, accepting a few common aliases.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "int" | "int64" | "integer" | "bigint" | "long" => Some(Self::Int64),
+            "float" | "float64" | "double" | "real" => Some(Self::Float64),
+            "text" | "utf8" | "string" | "varchar" => Some(Self::Utf8),
+            "bool" | "boolean" => Some(Self::Boolean),
+            _ => None,
+        }
+    }
+
+    /// Canonical name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Int64 => "int64",
+            Self::Float64 => "float64",
+            Self::Utf8 => "utf8",
+            Self::Boolean => "boolean",
+        }
+    }
+
+    /// The value type this target produces.
+    #[must_use]
+    pub fn data_type(self) -> sqlson_types::DataType {
+        match self {
+            Self::Int64 => sqlson_types::DataType::Int64,
+            Self::Float64 => sqlson_types::DataType::Float64,
+            Self::Utf8 => sqlson_types::DataType::Utf8,
+            Self::Boolean => sqlson_types::DataType::Boolean,
+        }
+    }
+}
+
+impl fmt::Display for CastTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Sort direction of one `ORDER BY` key.
@@ -256,6 +319,13 @@ pub enum Expr {
         /// True for `IS NOT NULL`.
         negated: bool,
     },
+    /// `CAST(expr AS type)`.
+    Cast {
+        /// Expression to convert.
+        expr: Box<Expr>,
+        /// Requested type.
+        target: CastTarget,
+    },
     /// Function call. Aggregate names (`count`, `sum`, `avg`, `min`, `max`)
     /// are resolved by the planner.
     Function {
@@ -286,6 +356,7 @@ impl fmt::Display for Expr {
             Self::Wildcard => f.write_str("*"),
             Self::Unary { op, expr } => write!(f, "{}{expr}", op.as_str()),
             Self::Binary { op, left, right } => write!(f, "({left} {} {right})", op.as_str()),
+            Self::Cast { expr, target } => write!(f, "CAST({expr} AS {target})"),
             Self::IsNull { expr, negated } => {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
             }

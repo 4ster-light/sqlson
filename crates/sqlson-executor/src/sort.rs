@@ -17,6 +17,7 @@ use crate::operators::row_values;
 pub(crate) struct SortStream {
     rows: Vec<Vec<Value>>,
     schema: Arc<Schema>,
+    dropped: usize,
     emitted: usize,
 }
 
@@ -24,6 +25,7 @@ impl SortStream {
     pub(crate) fn new(
         input: Box<dyn BatchStream>,
         keys: &[PhysicalSortKey],
+        dropped: usize,
         schema: Arc<Schema>,
     ) -> Result<Self> {
         let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -66,6 +68,7 @@ impl SortStream {
         Ok(Self {
             rows: sorted,
             schema,
+            dropped,
             emitted: 0,
         })
     }
@@ -79,9 +82,16 @@ impl Iterator for SortStream {
             return None;
         }
         let end = (self.emitted + BATCH_SIZE).min(self.rows.len());
+        let visible = self
+            .rows
+            .first()
+            .map_or(self.schema.len(), Vec::len)
+            .saturating_sub(self.dropped);
         let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
         for row in &self.rows[self.emitted..end] {
-            if let Err(error) = builder.push_row(row) {
+            let mut values = row.clone();
+            values.truncate(visible);
+            if let Err(error) = builder.push_row(&values) {
                 return Some(Err(error));
             }
         }
@@ -176,7 +186,7 @@ mod tests {
             key(0, DataType::Int64, SortDirection::Asc),
             key(1, DataType::Utf8, SortDirection::Asc),
         ];
-        let mut sort = SortStream::new(input, &keys, schema()).unwrap();
+        let mut sort = SortStream::new(input, &keys, 0, schema()).unwrap();
         let batch = sort.next().unwrap().unwrap();
         assert_eq!(
             batch.rows().collect::<Vec<_>>(),
@@ -185,6 +195,31 @@ mod tests {
                 vec![Value::Int64(2), Value::Utf8("a".to_string())],
                 vec![Value::Int64(2), Value::Utf8("b".to_string())],
                 vec![Value::Null, Value::Utf8("c".to_string())],
+            ]
+        );
+    }
+
+    #[test]
+    fn hidden_sort_columns_are_dropped_from_the_output() {
+        let input = stream(vec![batch(
+            vec![Some(3), Some(1), Some(2)],
+            vec![
+                Some("c".to_string()),
+                Some("a".to_string()),
+                Some("b".to_string()),
+            ],
+        )]);
+        let keys = vec![key(0, DataType::Int64, SortDirection::Asc)];
+        let output = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let mut sort = SortStream::new(input, &keys, 1, output).unwrap();
+        let batch = sort.next().unwrap().unwrap();
+        assert_eq!(batch.num_columns(), 1);
+        assert_eq!(
+            batch.rows().collect::<Vec<_>>(),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
             ]
         );
     }
@@ -200,7 +235,7 @@ mod tests {
             ],
         )]);
         let keys = vec![key(0, DataType::Int64, SortDirection::Desc)];
-        let mut sort = SortStream::new(input, &keys, schema()).unwrap();
+        let mut sort = SortStream::new(input, &keys, 0, schema()).unwrap();
         let batch = sort.next().unwrap().unwrap();
         let ids: Vec<Value> = batch.rows().map(|row| row[0].clone()).collect();
         assert_eq!(ids, vec![Value::Null, Value::Int64(2), Value::Int64(1)]);

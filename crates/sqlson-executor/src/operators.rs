@@ -1,9 +1,10 @@
 //! Streaming operators that transform batches one at a time.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sqlson_planner::ScalarExpr;
-use sqlson_types::{Batch, BatchStream, Result, Schema, Value};
+use sqlson_types::{Batch, BatchStream, Key, Result, Schema, Value};
 
 use crate::eval::evaluate;
 
@@ -151,4 +152,47 @@ pub(crate) fn row_values(batch: &Batch, row: usize) -> Result<Vec<Value>> {
     batch.row(row).ok_or_else(|| {
         sqlson_types::Error::Internal(format!("row {row} is out of bounds for the batch"))
     })
+}
+
+/// Deduplicates rows over all columns, remembering rows seen in earlier
+/// batches.
+pub(crate) struct DistinctStream {
+    input: Box<dyn BatchStream>,
+    seen: HashSet<Vec<Key>>,
+}
+
+impl DistinctStream {
+    pub(crate) fn new(input: Box<dyn BatchStream>) -> Self {
+        Self {
+            input,
+            seen: HashSet::new(),
+        }
+    }
+}
+
+impl Iterator for DistinctStream {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let batch = match self.input.next() {
+                None => return None,
+                Some(Err(error)) => return Some(Err(error)),
+                Some(Ok(batch)) => batch,
+            };
+            if batch.num_rows() == 0 {
+                return Some(Ok(batch));
+            }
+            let mut selection = Vec::new();
+            for (row, values) in batch.rows().enumerate() {
+                if self.seen.insert(Key::from_values(&values)) {
+                    selection.push(row);
+                }
+            }
+            if selection.is_empty() {
+                continue;
+            }
+            return Some(take_rows(&batch, &selection));
+        }
+    }
 }

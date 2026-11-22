@@ -86,6 +86,7 @@ impl Executor {
                 join_type,
                 left_keys,
                 right_keys,
+                filter,
                 schema,
             } => {
                 let left_stream = self.build(left)?;
@@ -96,6 +97,7 @@ impl Executor {
                     *join_type,
                     left_keys.clone(),
                     right_keys.clone(),
+                    filter.clone(),
                     Arc::clone(schema),
                     right_width,
                 )?))
@@ -103,12 +105,17 @@ impl Executor {
             PhysicalPlan::Sort {
                 input,
                 keys,
+                dropped,
                 schema,
             } => Ok(Box::new(sort::SortStream::new(
                 self.build(input)?,
                 keys,
+                *dropped,
                 Arc::clone(schema),
             )?)),
+            PhysicalPlan::Distinct { input, .. } => {
+                Ok(Box::new(operators::DistinctStream::new(self.build(input)?)))
+            }
             PhysicalPlan::Limit { input, limit, .. } => Ok(Box::new(operators::LimitStream::new(
                 self.build(input)?,
                 *limit,

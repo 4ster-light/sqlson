@@ -2,8 +2,8 @@
 
 use std::cmp::Ordering;
 
-use sqlson_planner::{BinaryOp, ScalarExpr, UnaryOp};
-use sqlson_types::{Array, Batch, DataType, Error, Result, Value};
+use sqlson_planner::{BinaryOp, CastTarget, ScalarExpr, ScalarFunction, UnaryOp};
+use sqlson_types::{Array, ArrayBuilder, Batch, DataType, Error, Result, Value};
 
 /// Evaluates `expr` against `batch`, producing one array with the same number
 /// of rows as the batch.
@@ -28,10 +28,189 @@ pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch) -> Result<Array> {
             }
             Ok(Array::Boolean(values))
         }
+        ScalarExpr::Cast { expr, target } => {
+            let input = evaluate(expr, batch)?;
+            cast_array(&input, *target)
+        }
+        ScalarExpr::Function { function, args } => {
+            let mut columns = Vec::with_capacity(args.len());
+            for arg in args {
+                columns.push(evaluate(arg, batch)?);
+            }
+            call_function(*function, &columns)
+        }
     }
 }
 
-fn constant_array(value: &Value, rows: usize) -> Array {
+/// Casts every value of `array` to `target`.
+fn cast_array(array: &Array, target: CastTarget) -> Result<Array> {
+    let rows = array.len();
+    let mut values = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let value = array.value(row).unwrap_or(Value::Null);
+        values.push(cast_value(&value, target)?);
+    }
+    Array::from_values(values)
+}
+
+fn cast_value(value: &Value, target: CastTarget) -> Result<Value> {
+    match (value, target) {
+        (Value::Null, _) => Ok(Value::Null),
+        (Value::Boolean(inner), CastTarget::Boolean) => Ok(Value::Boolean(*inner)),
+        (Value::Boolean(inner), CastTarget::Utf8) => Ok(Value::Utf8(inner.to_string())),
+        (Value::Boolean(_), _) => Err(Error::type_error(
+            "cannot cast a boolean to a number".to_string(),
+        )),
+        (Value::Int64(inner), CastTarget::Int64) => Ok(Value::Int64(*inner)),
+        (Value::Int64(inner), CastTarget::Float64) => Ok(Value::Float64(*inner as f64)),
+        (Value::Int64(inner), CastTarget::Utf8) => Ok(Value::Utf8(inner.to_string())),
+        (Value::Int64(_), CastTarget::Boolean) => Err(Error::type_error(
+            "cannot cast a number to a boolean".to_string(),
+        )),
+        (Value::Float64(inner), CastTarget::Float64) => Ok(Value::Float64(*inner)),
+        (Value::Float64(inner), CastTarget::Int64) => {
+            let truncated = inner.trunc();
+            // Exactly -2^63 stays valid because it is i64::MIN; anything
+            // beyond the i64 range on either side is rejected.
+            let limit = 2f64.powi(63);
+            if truncated.is_nan() || truncated >= limit || truncated < -limit {
+                return Err(Error::type_error(
+                    "float value is out of range for int64".to_string(),
+                ));
+            }
+            Ok(Value::Int64(truncated as i64))
+        }
+        (Value::Float64(inner), CastTarget::Utf8) => Ok(Value::Utf8(inner.to_string())),
+        (Value::Float64(_), CastTarget::Boolean) => Err(Error::type_error(
+            "cannot cast a number to a boolean".to_string(),
+        )),
+        (Value::Utf8(text), CastTarget::Utf8) => Ok(Value::Utf8(text.clone())),
+        (Value::Utf8(text), other) => Value::parse_scalar(text, other.data_type()),
+    }
+}
+
+/// Applies a scalar function to whole columns.
+fn call_function(function: ScalarFunction, columns: &[Array]) -> Result<Array> {
+    let rows = columns.first().map_or(0, Array::len);
+    match function {
+        ScalarFunction::Lower => text_map(columns, str::to_lowercase),
+        ScalarFunction::Upper => text_map(columns, str::to_uppercase),
+        ScalarFunction::Length => text_length(columns),
+        ScalarFunction::Abs => numeric_abs(columns),
+        ScalarFunction::Round => numeric_transform(columns, f64::round),
+        ScalarFunction::Floor => numeric_transform(columns, f64::floor),
+        ScalarFunction::Ceil => numeric_transform(columns, f64::ceil),
+        ScalarFunction::Coalesce => {
+            // Build the array with the declared result type instead of
+            // inferring it from the first non-null value, so an integer
+            // argument widened to a float column keeps its declared type.
+            let data_type =
+                function.result_type(&columns.iter().map(Array::data_type).collect::<Vec<_>>())?;
+            let mut builder = ArrayBuilder::new(data_type);
+            for row in 0..rows {
+                let mut picked = Value::Null;
+                for column in columns {
+                    if let Some(value) = column.value(row) {
+                        if !value.is_null() {
+                            picked = value;
+                            break;
+                        }
+                    }
+                }
+                builder.push(&picked)?;
+            }
+            Ok(builder.finish())
+        }
+    }
+}
+
+fn text_map(columns: &[Array], transform: fn(&str) -> String) -> Result<Array> {
+    let column = columns
+        .first()
+        .ok_or_else(|| Error::Internal("text function is missing its argument".to_string()))?;
+    match column {
+        Array::Utf8(values) => Ok(Array::Utf8(
+            values
+                .iter()
+                .map(|value| value.as_deref().map(transform))
+                .collect(),
+        )),
+        Array::Null(rows) => Ok(Array::Utf8(vec![None; *rows])),
+        other => Err(Error::type_error(format!(
+            "expected text, found {}",
+            other.data_type()
+        ))),
+    }
+}
+
+fn text_length(columns: &[Array]) -> Result<Array> {
+    let column = columns
+        .first()
+        .ok_or_else(|| Error::Internal("length is missing its argument".to_string()))?;
+    match column {
+        Array::Utf8(values) => Ok(Array::Int64(
+            values
+                .iter()
+                .map(|value| value.as_ref().map(|text| text.chars().count() as i64))
+                .collect(),
+        )),
+        Array::Null(rows) => Ok(Array::Int64(vec![None; *rows])),
+        other => Err(Error::type_error(format!(
+            "expected text, found {}",
+            other.data_type()
+        ))),
+    }
+}
+
+fn numeric_abs(columns: &[Array]) -> Result<Array> {
+    let column = columns
+        .first()
+        .ok_or_else(|| Error::Internal("abs is missing its argument".to_string()))?;
+    match column {
+        Array::Int64(values) => {
+            let mut output = Vec::with_capacity(values.len());
+            for value in values {
+                match value {
+                    Some(value) => output.push(Some(
+                        value
+                            .checked_abs()
+                            .ok_or_else(|| Error::type_error("integer overflow in abs"))?,
+                    )),
+                    None => output.push(None),
+                }
+            }
+            Ok(Array::Int64(output))
+        }
+        Array::Float64(values) => Ok(Array::Float64(
+            values.iter().map(|value| value.map(f64::abs)).collect(),
+        )),
+        Array::Null(rows) => Ok(Array::Null(*rows)),
+        other => Err(Error::type_error(format!(
+            "expected a numeric value, found {}",
+            other.data_type()
+        ))),
+    }
+}
+
+fn numeric_transform(columns: &[Array], transform: fn(f64) -> f64) -> Result<Array> {
+    let column = columns
+        .first()
+        .ok_or_else(|| Error::Internal("numeric function is missing its argument".to_string()))?;
+    match column {
+        Array::Int64(values) => Ok(Array::Int64(values.clone())),
+        Array::Float64(values) => Ok(Array::Float64(
+            values.iter().map(|value| value.map(transform)).collect(),
+        )),
+        Array::Null(rows) => Ok(Array::Null(*rows)),
+        other => Err(Error::type_error(format!(
+            "expected a numeric value, found {}",
+            other.data_type()
+        ))),
+    }
+}
+
+/// An array holding one constant value repeated `rows` times.
+pub(crate) fn constant_array(value: &Value, rows: usize) -> Array {
     match value {
         Value::Null => Array::Null(rows),
         Value::Boolean(value) => Array::Boolean(vec![Some(*value); rows]),
@@ -372,6 +551,82 @@ mod tests {
         };
         let error = evaluate(&expr, &batch).unwrap_err();
         assert!(error.to_string().contains("division by zero"), "{error}");
+    }
+
+    #[test]
+    fn casts_text_and_numbers() {
+        let batch = batch();
+        let text = ScalarExpr::Cast {
+            expr: Box::new(column(0)),
+            target: CastTarget::Utf8,
+        };
+        assert_eq!(
+            evaluate(&text, &batch).unwrap(),
+            Array::Utf8(vec![Some("1".to_string()), Some("2".to_string()), None])
+        );
+        let truncated = ScalarExpr::Cast {
+            expr: Box::new(column(1)),
+            target: CastTarget::Int64,
+        };
+        assert_eq!(
+            evaluate(&truncated, &batch).unwrap(),
+            Array::Int64(vec![Some(1), None, Some(3)])
+        );
+    }
+
+    #[test]
+    fn applies_scalar_functions() {
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)]));
+        let batch = Batch::try_new(
+            schema,
+            vec![Array::Utf8(vec![
+                Some("North".to_string()),
+                None,
+                Some("west".to_string()),
+            ])],
+        )
+        .unwrap();
+        let name = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Utf8,
+            name: "name".to_string(),
+        };
+        let upper = ScalarExpr::Function {
+            function: ScalarFunction::Upper,
+            args: vec![name.clone()],
+        };
+        assert_eq!(
+            evaluate(&upper, &batch).unwrap(),
+            Array::Utf8(vec![
+                Some("NORTH".to_string()),
+                None,
+                Some("WEST".to_string())
+            ])
+        );
+        let length = ScalarExpr::Function {
+            function: ScalarFunction::Length,
+            args: vec![name],
+        };
+        assert_eq!(
+            evaluate(&length, &batch).unwrap(),
+            Array::Int64(vec![Some(5), None, Some(4)])
+        );
+    }
+
+    #[test]
+    fn coalesce_picks_the_first_non_null() {
+        let batch = batch();
+        let expr = ScalarExpr::Function {
+            function: ScalarFunction::Coalesce,
+            args: vec![
+                ScalarExpr::Literal(Value::Null),
+                ScalarExpr::Literal(Value::Int64(7)),
+            ],
+        };
+        assert_eq!(
+            evaluate(&expr, &batch).unwrap(),
+            Array::Int64(vec![Some(7), Some(7), Some(7)])
+        );
     }
 
     #[test]

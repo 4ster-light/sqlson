@@ -160,8 +160,8 @@ fn write_help(out: &mut dyn Write) -> Result<()> {
          .explain SQL         print the physical plan\n  \
          .quit                leave the shell\n\
          \n\
-         SQL: SELECT ... FROM ... [INNER|LEFT JOIN ... ON equality] [WHERE ...]\n\
-         \x20    [GROUP BY ...] [ORDER BY ...] [LIMIT n]"
+         SQL: SELECT [DISTINCT] ... FROM ... [INNER|LEFT|RIGHT|FULL JOIN ... ON ...]\n\
+         \x20    [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n]"
     )?;
     Ok(())
 }

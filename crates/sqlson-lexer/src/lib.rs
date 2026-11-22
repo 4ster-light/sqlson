@@ -68,6 +68,10 @@ pub enum Keyword {
     On,
     /// `IS`
     Is,
+    /// `CAST`
+    Cast,
+    /// `HAVING`
+    Having,
 }
 
 impl Keyword {
@@ -100,6 +104,8 @@ impl Keyword {
             "OUTER" => Self::Outer,
             "ON" => Self::On,
             "IS" => Self::Is,
+            "CAST" => Self::Cast,
+            "HAVING" => Self::Having,
             _ => return None,
         };
         Some(keyword)
@@ -134,6 +140,8 @@ impl Keyword {
             Self::Outer => "OUTER",
             Self::On => "ON",
             Self::Is => "IS",
+            Self::Cast => "CAST",
+            Self::Having => "HAVING",
         }
     }
 }

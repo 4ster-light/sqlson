@@ -20,10 +20,10 @@ mod rules;
 #[cfg(test)]
 mod test_catalog;
 
-pub use expr::{AggregateFunction, ScalarExpr};
+pub use expr::{AggregateFunction, ScalarExpr, ScalarFunction};
 pub use logical::{AggregateCall, LogicalPlan, OrderKey, ProjectionItem, SortKey};
 pub use physical::{AggregateSpec, PhysicalPlan, PhysicalSortKey};
-pub use sqlson_parser::{BinaryOp, JoinType, SortDirection, UnaryOp};
+pub use sqlson_parser::{BinaryOp, CastTarget, JoinType, SortDirection, UnaryOp};
 
 use sqlson_parser::Select;
 use sqlson_types::{Catalog, Result};

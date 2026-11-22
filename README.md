@@ -124,18 +124,22 @@ batches for consumers that do not want to materialize the whole result.
 
 ## SQL surface
 
-Supported in v1:
+Supported:
 
-- `SELECT` expressions, aliases and `*`
-- `FROM` one table, `INNER JOIN` and `LEFT JOIN` with equality conditions
-- `WHERE` with `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL` and arithmetic
+- `SELECT [DISTINCT]` expressions, aliases and `*`
+- `FROM` one table with `INNER`, `LEFT`, `RIGHT` or `FULL JOIN`
+- `ON` conditions mixing equality keys with any other predicates
+- `WHERE` and `HAVING` with `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`
+  and arithmetic
 - `GROUP BY` with `count`, `sum`, `avg`, `min`, `max`
-- `ORDER BY` output columns, output aliases or one-based ordinals, `ASC`/`DESC`
+- `ORDER BY` output columns, output aliases, one-based ordinals or any
+  expression over the query inputs, `ASC`/`DESC`
 - `LIMIT`
+- `CAST` and the scalar functions `lower`, `upper`, `length`, `abs`, `round`,
+  `floor`, `ceil`, `coalesce`
 
-Not implemented: `DISTINCT`, `HAVING`, subqueries, `UNION`, scalar functions,
-`CAST`, `RIGHT`/`FULL` joins, non-equality join conditions, and any write
-statement. The parser and planner reject these with a clear message.
+Not implemented: subqueries, `UNION` and any write statement. The parser and
+planner reject these with a clear message.
 
 ## How it works
 
@@ -177,7 +181,7 @@ A query goes through four stages:
    pruning so filters run in the scan and only referenced columns are decoded.
 3. **Bind** expressions to column positions, producing a physical plan.
 4. **Execute** in batches of 1024 rows: mmap'd CSV scan, filter, projection,
-   hash join, hash aggregate, sort, limit.
+   hash join, hash aggregate, distinct, sort, limit.
 
 ## Layout
 
@@ -219,24 +223,21 @@ both Nix and rustup.
 - Files must be UTF-8, comma separated by default, and directly inside the
   directory (subdirectories are ignored).
 - `mmap` assumes the files are not truncated while a query is running.
-- `ORDER BY` may reference output columns, aliases or ordinals, but not input
-  columns that are absent from the select list.
-- Join conditions must be conjunctions of equalities between the two sides.
+- With `SELECT DISTINCT`, `ORDER BY` must reference selected columns.
+- Join keys must be comparable; integer keys widen to float when the other
+  side is a float.
 
 ## Roadmap
 
-1. Scalar functions, `CAST`, `HAVING`, `DISTINCT`.
-2. `ORDER BY` on arbitrary input columns via hidden sort columns.
-3. Non-equality join filters, `RIGHT`/`FULL` joins, join-order selection.
-4. Full type coercion for join keys, plus a decimal type.
-5. Parquet backend behind `Catalog`; gzip CSV, multi-file tables, null markers,
+1. Join-order selection, plus a decimal type with full type coercion.
+2. Parquet backend behind `Catalog`; gzip CSV, multi-file tables, null markers,
    headerless option.
-6. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
-7. WAL and a buffer pool for write mode, with read snapshots.
-8. CTEs and subqueries, then correlated subqueries.
-9. Execution performance: selection vectors and late materialization, string
+3. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
+4. WAL and a buffer pool for write mode, with read snapshots.
+5. CTEs and subqueries, then correlated subqueries.
+6. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
-10. CLI quality of life: history, completion, `.mode`, writing results to files.
+7. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## License
 

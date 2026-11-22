@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use sqlson_parser::{BinaryOp, Expr, Literal, UnaryOp};
+use sqlson_parser::{BinaryOp, CastTarget, Expr, Literal, UnaryOp};
 use sqlson_types::{DataType, Error, Result, Schema, Value};
 
 /// Aggregate functions understood by the planner and executor.
@@ -78,6 +78,117 @@ pub fn is_aggregate_name(name: &str) -> bool {
     AggregateFunction::parse(name).is_some()
 }
 
+/// Scalar functions evaluated row by row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunction {
+    /// Lowercase text.
+    Lower,
+    /// Uppercase text.
+    Upper,
+    /// Number of characters in text.
+    Length,
+    /// Absolute value of a number.
+    Abs,
+    /// Rounds half away from zero.
+    Round,
+    /// Largest integer not greater than the value.
+    Floor,
+    /// Smallest integer not less than the value.
+    Ceil,
+    /// First non-null argument.
+    Coalesce,
+}
+
+impl ScalarFunction {
+    /// Parses a function name, ignoring ASCII case.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "lower" => Some(Self::Lower),
+            "upper" => Some(Self::Upper),
+            "length" => Some(Self::Length),
+            "abs" => Some(Self::Abs),
+            "round" => Some(Self::Round),
+            "floor" => Some(Self::Floor),
+            "ceil" | "ceiling" => Some(Self::Ceil),
+            "coalesce" => Some(Self::Coalesce),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lower => "lower",
+            Self::Upper => "upper",
+            Self::Length => "length",
+            Self::Abs => "abs",
+            Self::Round => "round",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Coalesce => "coalesce",
+        }
+    }
+
+    /// The type produced when the arguments have the given types, also
+    /// validating the argument count and kinds.
+    pub fn result_type(self, arguments: &[DataType]) -> Result<DataType> {
+        let name = self.as_str();
+        if !matches!(self, Self::Coalesce) && arguments.len() != 1 {
+            return Err(Error::type_error(format!(
+                "{name} expects exactly one argument, found {}",
+                arguments.len()
+            )));
+        }
+        if matches!(self, Self::Coalesce) && arguments.is_empty() {
+            return Err(Error::type_error(
+                "coalesce expects at least one argument".to_string(),
+            ));
+        }
+        let argument = arguments.first().copied().unwrap_or(DataType::Null);
+        match self {
+            Self::Lower | Self::Upper => match argument {
+                DataType::Utf8 | DataType::Null => Ok(DataType::Utf8),
+                other => Err(Error::type_error(format!(
+                    "{name} expects text, found {other}"
+                ))),
+            },
+            Self::Length => match argument {
+                DataType::Utf8 | DataType::Null => Ok(DataType::Int64),
+                other => Err(Error::type_error(format!(
+                    "{name} expects text, found {other}"
+                ))),
+            },
+            Self::Abs | Self::Round | Self::Floor | Self::Ceil => match argument {
+                DataType::Int64 => Ok(DataType::Int64),
+                DataType::Float64 => Ok(DataType::Float64),
+                DataType::Null => Ok(DataType::Null),
+                other => Err(Error::type_error(format!(
+                    "{name} expects a numeric argument, found {other}"
+                ))),
+            },
+            Self::Coalesce => {
+                let mut resolved = DataType::Null;
+                for argument in arguments {
+                    resolved = DataType::common(resolved, *argument).ok_or_else(|| {
+                        Error::type_error(format!(
+                            "coalesce arguments have incompatible types {resolved} and {argument}"
+                        ))
+                    })?;
+                }
+                Ok(resolved)
+            }
+        }
+    }
+}
+
+/// The set of scalar functions available in queries.
+#[must_use]
+pub fn scalar_function_names() -> &'static str {
+    "lower, upper, length, abs, round, floor, ceil, coalesce"
+}
+
 /// An expression with every column reference resolved to a position.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarExpr {
@@ -115,6 +226,20 @@ pub enum ScalarExpr {
         /// True for `IS NOT NULL`.
         negated: bool,
     },
+    /// Type conversion.
+    Cast {
+        /// Expression to convert.
+        expr: Box<ScalarExpr>,
+        /// Requested type.
+        target: CastTarget,
+    },
+    /// Scalar function call.
+    Function {
+        /// Function to apply.
+        function: ScalarFunction,
+        /// Bound arguments.
+        args: Vec<ScalarExpr>,
+    },
 }
 
 impl ScalarExpr {
@@ -136,6 +261,10 @@ impl ScalarExpr {
                 }
             }
             Self::IsNull { .. } => DataType::Boolean,
+            Self::Cast { target, .. } => target.data_type(),
+            Self::Function { function, args } => function
+                .result_type(&args.iter().map(ScalarExpr::data_type).collect::<Vec<_>>())
+                .unwrap_or(DataType::Null),
         }
     }
 
@@ -157,6 +286,17 @@ impl fmt::Display for ScalarExpr {
             }
             Self::IsNull { expr, negated } => {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
+            }
+            Self::Cast { expr, target } => write!(f, "CAST({expr} AS {target})"),
+            Self::Function { function, args } => {
+                write!(f, "{}(", function.as_str())?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
             }
         }
     }
@@ -206,18 +346,50 @@ pub fn bind(expr: &Expr, schema: &Schema) -> Result<ScalarExpr> {
             expr: Box::new(bind(expr, schema)?),
             negated: *negated,
         }),
-        Expr::Function { name, .. } => {
+        Expr::Cast { expr, target } => {
+            let inner = bind(expr, schema)?;
+            match (inner.data_type(), *target) {
+                (DataType::Boolean, CastTarget::Int64 | CastTarget::Float64) => {
+                    return Err(Error::type_error(
+                        "cannot cast a boolean to a number; use CAST(... AS utf8) first if the value is text",
+                    ));
+                }
+                (DataType::Int64 | DataType::Float64, CastTarget::Boolean) => {
+                    return Err(Error::type_error(
+                        "cannot cast a number to a boolean; compare with 0 instead",
+                    ));
+                }
+                _ => {}
+            }
+            Ok(ScalarExpr::Cast {
+                expr: Box::new(inner),
+                target: *target,
+            })
+        }
+        Expr::Function { name, args } => {
             if is_aggregate_name(name) {
-                Err(Error::semantic(format!(
+                return Err(Error::semantic(format!(
                     "aggregate function '{}' is not allowed in this position",
                     name.to_ascii_lowercase()
-                )))
-            } else {
-                Err(Error::unsupported(format!(
-                    "scalar function '{}' is not implemented; available aggregates are count, sum, avg, min, max",
-                    name.to_ascii_lowercase()
-                )))
+                )));
             }
+            let Some(function) = ScalarFunction::parse(name) else {
+                return Err(Error::unsupported(format!(
+                    "function '{}' is not implemented; scalar functions: {}; aggregates: count, sum, avg, min, max",
+                    name.to_ascii_lowercase(),
+                    scalar_function_names()
+                )));
+            };
+            let mut bound = Vec::with_capacity(args.len());
+            for arg in args {
+                bound.push(bind(arg, schema)?);
+            }
+            let types: Vec<DataType> = bound.iter().map(ScalarExpr::data_type).collect();
+            function.result_type(&types)?;
+            Ok(ScalarExpr::Function {
+                function,
+                args: bound,
+            })
         }
     }
 }
@@ -298,6 +470,7 @@ mod tests {
         Schema::new(vec![
             Field::qualified("t", "region", DataType::Utf8, false),
             Field::qualified("t", "amount", DataType::Float64, true),
+            Field::qualified("t", "closed", DataType::Boolean, true),
         ])
     }
 
@@ -322,5 +495,41 @@ mod tests {
         let select = parse_sql("SELECT region FROM t WHERE amount").unwrap();
         let bound = bind(&select.selection.unwrap(), &schema()).unwrap();
         assert_eq!(bound.data_type(), DataType::Float64);
+    }
+
+    #[test]
+    fn binds_cast_and_scalar_functions() {
+        let select = parse_sql("SELECT CAST(amount AS int64), upper(region) FROM t").unwrap();
+        let cast = bind(&select.projection[0].expr, &schema()).unwrap();
+        assert_eq!(cast.data_type(), DataType::Int64);
+        let upper = bind(&select.projection[1].expr, &schema()).unwrap();
+        assert_eq!(upper.data_type(), DataType::Utf8);
+    }
+
+    #[test]
+    fn rejects_text_arguments_to_numeric_functions() {
+        let select = parse_sql("SELECT abs(region) FROM t").unwrap();
+        let error = bind(&select.projection[0].expr, &schema()).unwrap_err();
+        assert!(
+            error.to_string().contains("abs expects a numeric argument"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn coalesce_takes_the_common_type() {
+        let select = parse_sql("SELECT coalesce(amount, 0) FROM t").unwrap();
+        let bound = bind(&select.projection[0].expr, &schema()).unwrap();
+        assert_eq!(bound.data_type(), DataType::Float64);
+    }
+
+    #[test]
+    fn rejects_casting_booleans_to_numbers() {
+        let select = parse_sql("SELECT CAST(closed AS int64) FROM t").unwrap();
+        let error = bind(&select.projection[0].expr, &schema()).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot cast a boolean"),
+            "{error}"
+        );
     }
 }

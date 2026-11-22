@@ -46,16 +46,26 @@ fn push_filters(node: LogicalPlan, catalog: &dyn Catalog) -> Result<LogicalPlan>
             join_type,
             left_keys,
             right_keys,
+            filters,
         } => Ok(LogicalPlan::Join {
             left: Box::new(push_filters(*left, catalog)?),
             right: Box::new(push_filters(*right, catalog)?),
             join_type,
             left_keys,
             right_keys,
+            filters,
         }),
-        LogicalPlan::Sort { input, keys } => Ok(LogicalPlan::Sort {
+        LogicalPlan::Sort {
+            input,
+            keys,
+            dropped,
+        } => Ok(LogicalPlan::Sort {
             input: Box::new(push_filters(*input, catalog)?),
             keys,
+            dropped,
+        }),
+        LogicalPlan::Distinct { input } => Ok(LogicalPlan::Distinct {
+            input: Box::new(push_filters(*input, catalog)?),
         }),
         LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
             input: Box::new(push_filters(*input, catalog)?),
@@ -87,6 +97,7 @@ fn push_into(node: LogicalPlan, pending: Vec<Expr>, catalog: &dyn Catalog) -> Re
             join_type,
             left_keys,
             right_keys,
+            filters,
         } => {
             let left_schema = left.schema(catalog)?;
             let right_schema = right.schema(catalog)?;
@@ -117,6 +128,20 @@ fn push_into(node: LogicalPlan, pending: Vec<Expr>, catalog: &dyn Catalog) -> Re
                     kept.extend(residuals);
                     (push_into(*left, left_predicates, catalog)?, *right, kept)
                 }
+                JoinType::Right => {
+                    // Mirror image of the LEFT case: only the preserved right
+                    // side may absorb its predicates.
+                    let mut kept = left_predicates;
+                    kept.extend(residuals);
+                    (*left, push_into(*right, right_predicates, catalog)?, kept)
+                }
+                // Both sides supply nulls, so nothing can be pushed through.
+                JoinType::Full => {
+                    let mut kept = left_predicates;
+                    kept.extend(right_predicates);
+                    kept.extend(residuals);
+                    (*left, *right, kept)
+                }
             };
 
             let join = LogicalPlan::Join {
@@ -125,6 +150,7 @@ fn push_into(node: LogicalPlan, pending: Vec<Expr>, catalog: &dyn Catalog) -> Re
                 join_type,
                 left_keys,
                 right_keys,
+                filters,
             };
             Ok(match and_all(residuals) {
                 Some(predicate) => LogicalPlan::Filter {
@@ -245,6 +271,7 @@ fn prune(
             join_type,
             left_keys,
             right_keys,
+            filters,
         } => {
             let left_schema = left.schema(catalog)?;
             let right_schema = right.schema(catalog)?;
@@ -263,15 +290,31 @@ fn prune(
             for key in &right_keys {
                 right_required.extend(collect_column_ids(key, &right_schema)?);
             }
+            // Residual ON predicates read from both sides.
+            let combined = left_schema.concat(&right_schema);
+            for filter in &filters {
+                for id in collect_column_ids(filter, &combined)? {
+                    if schema_has(&left_schema, &id) {
+                        left_required.insert(id);
+                    } else if schema_has(&right_schema, &id) {
+                        right_required.insert(id);
+                    }
+                }
+            }
             Ok(LogicalPlan::Join {
                 left: Box::new(prune(*left, &left_required, catalog)?),
                 right: Box::new(prune(*right, &right_required, catalog)?),
                 join_type,
                 left_keys,
                 right_keys,
+                filters,
             })
         }
-        LogicalPlan::Sort { input, keys } => {
+        LogicalPlan::Sort {
+            input,
+            keys,
+            dropped,
+        } => {
             let input_schema = input.schema(catalog)?;
             let mut child_required = required.clone();
             for key in &keys {
@@ -282,8 +325,12 @@ fn prune(
             Ok(LogicalPlan::Sort {
                 input: Box::new(prune(*input, &child_required, catalog)?),
                 keys,
+                dropped,
             })
         }
+        LogicalPlan::Distinct { input } => Ok(LogicalPlan::Distinct {
+            input: Box::new(prune(*input, required, catalog)?),
+        }),
         LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
             input: Box::new(prune(*input, required, catalog)?),
             limit,

@@ -3,10 +3,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sqlson_parser::{JoinType, SortDirection};
+use sqlson_parser::{BinaryOp, CastTarget, JoinType, SortDirection};
 use sqlson_types::{Catalog, DataType, Error, Field, Result, Schema};
 
-use crate::expr::{AggregateFunction, ScalarExpr, bind, comparable, require_boolean};
+use crate::expr::{AggregateFunction, ScalarExpr, bind, require_boolean};
 use crate::logical::{LogicalPlan, OrderKey, scan_schema};
 
 /// One aggregate computed by a [`PhysicalPlan::HashAggregate`] node.
@@ -95,15 +95,26 @@ pub enum PhysicalPlan {
         left_keys: Vec<ScalarExpr>,
         /// Keys evaluated against the right input.
         right_keys: Vec<ScalarExpr>,
+        /// Residual ON conjuncts, combined with AND.
+        filter: Option<ScalarExpr>,
         /// Output schema.
         schema: Arc<Schema>,
     },
-    /// Sort all input rows.
+    /// Sort all input rows, then drop hidden sort columns.
     Sort {
         /// Input plan.
         input: Box<PhysicalPlan>,
-        /// Bound sort keys.
+        /// Bound sort keys, evaluated against the input schema.
         keys: Vec<PhysicalSortKey>,
+        /// Hidden sort columns appended to the input, dropped from the output.
+        dropped: usize,
+        /// Output schema, the input schema without the hidden columns.
+        schema: Arc<Schema>,
+    },
+    /// Deduplicate rows over all output columns.
+    Distinct {
+        /// Input plan.
+        input: Box<PhysicalPlan>,
         /// Output schema, identical to the input.
         schema: Arc<Schema>,
     },
@@ -129,6 +140,7 @@ impl PhysicalPlan {
             | Self::HashAggregate { schema, .. }
             | Self::HashJoin { schema, .. }
             | Self::Sort { schema, .. }
+            | Self::Distinct { schema, .. }
             | Self::Limit { schema, .. } => schema,
         }
     }
@@ -143,6 +155,7 @@ impl PhysicalPlan {
             Self::HashAggregate { .. } => "HashAggregate",
             Self::HashJoin { .. } => "HashJoin",
             Self::Sort { .. } => "Sort",
+            Self::Distinct { .. } => "Distinct",
             Self::Limit { .. } => "Limit",
         }
     }
@@ -156,6 +169,7 @@ impl PhysicalPlan {
             | Self::Project { input, .. }
             | Self::HashAggregate { input, .. }
             | Self::Sort { input, .. }
+            | Self::Distinct { input, .. }
             | Self::Limit { input, .. } => vec![input],
             Self::HashJoin { left, right, .. } => vec![left, right],
         }
@@ -243,6 +257,7 @@ impl PhysicalPlan {
                     .join(", ");
                 writeln!(f, "{indent}Sort [{keys}]")?;
             }
+            Self::Distinct { .. } => writeln!(f, "{indent}Distinct")?,
             Self::Limit { limit, .. } => writeln!(f, "{indent}Limit {limit}")?,
         }
         for child in self.children() {
@@ -351,6 +366,7 @@ pub(crate) fn plan_node(node: &LogicalPlan, catalog: &dyn Catalog) -> Result<Phy
             join_type,
             left_keys,
             right_keys,
+            filters,
         } => {
             let left = plan_node(left, catalog)?;
             let right = plan_node(right, catalog)?;
@@ -361,37 +377,53 @@ pub(crate) fn plan_node(node: &LogicalPlan, catalog: &dyn Catalog) -> Result<Phy
             for (left_key, right_key) in left_keys.iter().zip(right_keys) {
                 let left_expr = bind(left_key, &left_schema)?;
                 let right_expr = bind(right_key, &right_schema)?;
-                if !comparable(left_expr.data_type(), right_expr.data_type()) {
-                    return Err(Error::type_error(format!(
-                        "join keys have incomparable types {} and {}",
-                        left_expr.data_type(),
-                        right_expr.data_type()
-                    )));
-                }
+                let (left_expr, right_expr) = coerce_join_keys(left_expr, right_expr)?;
                 bound_left.push(left_expr);
                 bound_right.push(right_expr);
             }
             let schema = Arc::new(match join_type {
                 JoinType::Inner => left_schema.concat(&right_schema),
                 JoinType::Left => left_schema.concat(&right_schema.nullable_all()),
+                JoinType::Right => left_schema.nullable_all().concat(&right_schema),
+                JoinType::Full => left_schema
+                    .nullable_all()
+                    .concat(&right_schema.nullable_all()),
             });
+            let mut filter = None;
+            for residual in filters {
+                let bound = bind(residual, &schema)?;
+                require_boolean(&bound, "JOIN ON")?;
+                filter = Some(match filter {
+                    None => bound,
+                    Some(existing) => ScalarExpr::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(existing),
+                        right: Box::new(bound),
+                    },
+                });
+            }
             Ok(PhysicalPlan::HashJoin {
                 left: Box::new(left),
                 right: Box::new(right),
                 join_type: *join_type,
                 left_keys: bound_left,
                 right_keys: bound_right,
+                filter,
                 schema,
             })
         }
-        LogicalPlan::Sort { input, keys } => {
+        LogicalPlan::Sort {
+            input,
+            keys,
+            dropped,
+        } => {
             let input = plan_node(input, catalog)?;
-            let schema = Arc::clone(input.schema());
+            let input_schema = Arc::clone(input.schema());
             let mut bound_keys = Vec::with_capacity(keys.len());
             for key in keys {
                 let expr = match &key.key {
                     OrderKey::Ordinal(index) => {
-                        let field = schema.field(*index).ok_or_else(|| {
+                        let field = input_schema.field(*index).ok_or_else(|| {
                             Error::semantic(format!(
                                 "ORDER BY position {} is out of range",
                                 index + 1
@@ -403,16 +435,28 @@ pub(crate) fn plan_node(node: &LogicalPlan, catalog: &dyn Catalog) -> Result<Phy
                             name: field.name.clone(),
                         }
                     }
-                    OrderKey::Expression(expr) => bind(expr, &schema)?,
+                    OrderKey::Expression(expr) => bind(expr, &input_schema)?,
                 };
                 bound_keys.push(PhysicalSortKey {
                     expr,
                     direction: key.direction,
                 });
             }
+            let visible = input_schema.len().saturating_sub(*dropped);
+            let indices: Vec<usize> = (0..visible).collect();
+            let schema = Arc::new(input_schema.project(&indices)?);
             Ok(PhysicalPlan::Sort {
                 input: Box::new(input),
                 keys: bound_keys,
+                dropped: *dropped,
+                schema,
+            })
+        }
+        LogicalPlan::Distinct { input } => {
+            let input = plan_node(input, catalog)?;
+            let schema = Arc::clone(input.schema());
+            Ok(PhysicalPlan::Distinct {
+                input: Box::new(input),
                 schema,
             })
         }
@@ -426,4 +470,34 @@ pub(crate) fn plan_node(node: &LogicalPlan, catalog: &dyn Catalog) -> Result<Phy
             })
         }
     }
+}
+
+/// Widens an integer join key to float when the other key is a float, so
+/// `1` and `1.0` hash to the same key.
+fn coerce_join_keys(left: ScalarExpr, right: ScalarExpr) -> Result<(ScalarExpr, ScalarExpr)> {
+    let (left_type, right_type) = (left.data_type(), right.data_type());
+    if left_type == right_type || left_type == DataType::Null || right_type == DataType::Null {
+        return Ok((left, right));
+    }
+    if left_type == DataType::Int64 && right_type == DataType::Float64 {
+        return Ok((
+            ScalarExpr::Cast {
+                expr: Box::new(left),
+                target: CastTarget::Float64,
+            },
+            right,
+        ));
+    }
+    if left_type == DataType::Float64 && right_type == DataType::Int64 {
+        return Ok((
+            left,
+            ScalarExpr::Cast {
+                expr: Box::new(right),
+                target: CastTarget::Float64,
+            },
+        ));
+    }
+    Err(Error::type_error(format!(
+        "join keys have incomparable types {left_type} and {right_type}"
+    )))
 }

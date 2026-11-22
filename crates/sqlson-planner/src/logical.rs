@@ -146,13 +146,22 @@ pub enum LogicalPlan {
         left_keys: Vec<Expr>,
         /// Keys evaluated against the right input.
         right_keys: Vec<Expr>,
+        /// Residual `ON` conjuncts evaluated over each joined pair.
+        filters: Vec<Expr>,
     },
-    /// Sort all rows.
+    /// Sort all rows, then drop trailing hidden sort columns.
     Sort {
         /// Input plan.
         input: Box<LogicalPlan>,
         /// Sort keys.
         keys: Vec<SortKey>,
+        /// Hidden sort columns appended to the input, dropped from the output.
+        dropped: usize,
+    },
+    /// Deduplicate rows over all output columns.
+    Distinct {
+        /// Input plan.
+        input: Box<LogicalPlan>,
     },
     /// Keep at most `limit` rows.
     Limit {
@@ -176,12 +185,7 @@ impl LogicalPlan {
             Self::Filter { input, .. } => input.schema(catalog),
             Self::Project { input, items } => {
                 let input_schema = input.schema(catalog)?;
-                let mut fields = Vec::with_capacity(items.len());
-                for item in items {
-                    let bound = bind(&item.expr, &input_schema)?;
-                    fields.push(Field::new(item.name.clone(), bound.data_type(), true));
-                }
-                Ok(Arc::new(Schema::new(fields)))
+                project_schema(&input_schema, items)
             }
             Self::Aggregate {
                 input,
@@ -202,9 +206,20 @@ impl LogicalPlan {
                 Ok(Arc::new(match join_type {
                     JoinType::Inner => left.concat(&right),
                     JoinType::Left => left.concat(&right.nullable_all()),
+                    JoinType::Right => left.nullable_all().concat(&right),
+                    JoinType::Full => left.nullable_all().concat(&right.nullable_all()),
                 }))
             }
-            Self::Sort { input, .. } | Self::Limit { input, .. } => input.schema(catalog),
+            Self::Sort { input, dropped, .. } => {
+                let input = input.schema(catalog)?;
+                if *dropped == 0 {
+                    return Ok(input);
+                }
+                let visible = input.len().saturating_sub(*dropped);
+                let indices: Vec<usize> = (0..visible).collect();
+                Ok(Arc::new(input.project(&indices)?))
+            }
+            Self::Limit { input, .. } | Self::Distinct { input } => input.schema(catalog),
         }
     }
 
@@ -216,6 +231,7 @@ impl LogicalPlan {
             Self::Filter { input, .. }
             | Self::Project { input, .. }
             | Self::Aggregate { input, .. }
+            | Self::Distinct { input }
             | Self::Sort { input, .. }
             | Self::Limit { input, .. } => vec![input],
             Self::Join { left, right, .. } => vec![left, right],
@@ -282,6 +298,7 @@ impl LogicalPlan {
                 join_type,
                 left_keys,
                 right_keys,
+                filters,
                 ..
             } => {
                 let keys = left_keys
@@ -291,8 +308,11 @@ impl LogicalPlan {
                     .collect::<Vec<_>>()
                     .join(" AND ");
                 writeln!(f, "{indent}Join ({}) on {keys}", join_type.as_str())?;
+                for filter in filters {
+                    writeln!(f, "{indent}  filter: {filter}")?;
+                }
             }
-            Self::Sort { keys, .. } => {
+            Self::Sort { keys, dropped, .. } => {
                 let keys = keys
                     .iter()
                     .map(|key| {
@@ -310,8 +330,14 @@ impl LogicalPlan {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                writeln!(f, "{indent}Sort [{keys}]")?;
+                let dropped = if *dropped > 0 {
+                    format!(" drop {dropped}")
+                } else {
+                    String::new()
+                };
+                writeln!(f, "{indent}Sort [{keys}]{dropped}")?;
             }
+            Self::Distinct { .. } => writeln!(f, "{indent}Distinct")?,
             Self::Limit { limit, .. } => writeln!(f, "{indent}Limit {limit}")?,
         }
         for child in self.children() {
@@ -372,13 +398,17 @@ fn aggregate_schema(
 }
 
 /// Builds the logical plan for a parsed statement.
-pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
-    if select.distinct {
-        return Err(Error::unsupported(
-            "SELECT DISTINCT is not implemented; use GROUP BY over the selected columns",
-        ));
+/// Schema produced by projecting `items` over `input_schema`.
+fn project_schema(input_schema: &Schema, items: &[ProjectionItem]) -> Result<Arc<Schema>> {
+    let mut fields = Vec::with_capacity(items.len());
+    for item in items {
+        let bound = bind(&item.expr, input_schema)?;
+        fields.push(Field::new(item.name.clone(), bound.data_type(), true));
     }
+    Ok(Arc::new(Schema::new(fields)))
+}
 
+pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
     let (mut plan, scope) = build_from(select, catalog)?;
 
     if let Some(selection) = &select.selection {
@@ -397,9 +427,32 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
 
     let items = expand_projection(&select.projection, &scope)?;
     let ordinal_items = items.clone();
-    let has_aggregates = items.iter().any(|item| contains_aggregate(&item.expr));
 
-    if has_aggregates || !select.group_by.is_empty() {
+    let has_aggregates = !select.group_by.is_empty()
+        || select.having.is_some()
+        || items.iter().any(|item| contains_aggregate(&item.expr))
+        || select
+            .order_by
+            .iter()
+            .any(|order_by| contains_aggregate(&order_by.expr));
+
+    if select.having.is_some()
+        && select.group_by.is_empty()
+        && !select.having.as_ref().is_some_and(contains_aggregate)
+        && !items.iter().any(|item| contains_aggregate(&item.expr))
+        && !select
+            .order_by
+            .iter()
+            .any(|order_by| contains_aggregate(&order_by.expr))
+    {
+        return Err(Error::semantic(
+            "HAVING requires GROUP BY or an aggregate function".to_string(),
+        ));
+    }
+
+    // Build the input of the projection and remember the schema that hidden
+    // ORDER BY keys resolve against.
+    let (input_plan, hidden_context, visible_items) = if has_aggregates {
         for key in &select.group_by {
             if contains_aggregate(key) {
                 return Err(Error::semantic(
@@ -408,11 +461,21 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
             }
             bind(key, &scope)?;
         }
+
+        // Aggregates may be referenced from the select list, HAVING or
+        // ORDER BY; collect them all before rewriting.
         let mut aggregates = Vec::new();
         for item in &items {
             collect_aggregates(&item.expr, &mut aggregates)?;
         }
+        if let Some(having) = &select.having {
+            collect_aggregates(having, &mut aggregates)?;
+        }
+        for order_by in &select.order_by {
+            collect_aggregates(&order_by.expr, &mut aggregates)?;
+        }
         let aggregate_schema = aggregate_schema(&scope, &select.group_by, &aggregates)?;
+
         let mut rewritten = Vec::with_capacity(items.len());
         for item in items {
             let expr = rewrite_aggregate_expr(&item.expr, &select.group_by, &aggregates)?;
@@ -422,38 +485,95 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
                 name: item.name,
             });
         }
+
         let aggregate = LogicalPlan::Aggregate {
             input: Box::new(plan),
             group_by: select.group_by.clone(),
-            aggregates,
+            aggregates: aggregates.clone(),
         };
-        plan = LogicalPlan::Project {
-            input: Box::new(aggregate),
-            items: rewritten,
+        let aggregate_plan = match &select.having {
+            Some(having) => {
+                let predicate = rewrite_aggregate_expr(having, &select.group_by, &aggregates)?;
+                let bound = bind(&predicate, &aggregate_schema)?;
+                if bound.data_type() != DataType::Boolean {
+                    return Err(Error::type_error(format!(
+                        "HAVING expects a boolean predicate, found {}",
+                        bound.data_type()
+                    )));
+                }
+                LogicalPlan::Filter {
+                    input: Box::new(aggregate),
+                    predicate,
+                }
+            }
+            None => aggregate,
         };
+
+        (
+            aggregate_plan,
+            HiddenContext::Aggregate {
+                group_by: select.group_by.clone(),
+                aggregates,
+                schema: aggregate_schema,
+            },
+            rewritten,
+        )
     } else {
         for item in &items {
             bind(&item.expr, &scope)?;
         }
-        plan = LogicalPlan::Project {
+        (plan, HiddenContext::Scope(Arc::clone(&scope)), items)
+    };
+
+    // Resolve ORDER BY. Keys that need columns outside the select list become
+    // hidden projection items that the sort drops again.
+    let visible_schema = project_schema(hidden_context.input_schema(), &visible_items)?;
+    let mut all_items = visible_items;
+    let mut keys = Vec::with_capacity(select.order_by.len());
+    let mut hidden_count = 0usize;
+    for order_by in &select.order_by {
+        let resolved = resolve_order_key(
+            order_by,
+            &ordinal_items,
+            &visible_schema,
+            &hidden_context,
+            select.distinct,
+        )?;
+        let key = match resolved {
+            ResolvedKey::Ordinal(index) => OrderKey::Ordinal(index),
+            ResolvedKey::Expression(expr) => OrderKey::Expression(expr),
+            ResolvedKey::Hidden(expr) => {
+                let index = all_items.len();
+                all_items.push(ProjectionItem {
+                    expr,
+                    name: format!("__sort_{hidden_count}"),
+                });
+                hidden_count += 1;
+                OrderKey::Ordinal(index)
+            }
+        };
+        keys.push(SortKey {
+            key,
+            direction: order_by.direction,
+        });
+    }
+
+    let mut plan = LogicalPlan::Project {
+        input: Box::new(input_plan),
+        items: all_items,
+    };
+
+    if select.distinct {
+        plan = LogicalPlan::Distinct {
             input: Box::new(plan),
-            items,
         };
     }
 
-    if !select.order_by.is_empty() {
-        let project_schema = plan.schema(catalog)?;
-        let mut keys = Vec::with_capacity(select.order_by.len());
-        for order_by in &select.order_by {
-            keys.push(resolve_order_key(
-                order_by,
-                &ordinal_items,
-                &project_schema,
-            )?);
-        }
+    if !keys.is_empty() {
         plan = LogicalPlan::Sort {
             input: Box::new(plan),
             keys,
+            dropped: hidden_count,
         };
     }
 
@@ -493,10 +613,12 @@ fn build_from(select: &Select, catalog: &dyn Catalog) -> Result<(LogicalPlan, Ar
             filters: Vec::new(),
         };
         let right_schema = right.schema(catalog)?;
-        let (left_keys, right_keys) = extract_join_keys(&join.on, &schema, &right_schema)?;
+        let (left_keys, right_keys, filters) = extract_join_keys(&join.on, &schema, &right_schema)?;
         let combined = match join.join_type {
             JoinType::Inner => schema.concat(&right_schema),
             JoinType::Left => schema.concat(&right_schema.nullable_all()),
+            JoinType::Right => schema.nullable_all().concat(&right_schema),
+            JoinType::Full => schema.nullable_all().concat(&right_schema.nullable_all()),
         };
         plan = LogicalPlan::Join {
             left: Box::new(plan),
@@ -504,6 +626,7 @@ fn build_from(select: &Select, catalog: &dyn Catalog) -> Result<(LogicalPlan, Ar
             join_type: join.join_type,
             left_keys,
             right_keys,
+            filters,
         };
         schema = Arc::new(combined);
     }
@@ -544,85 +667,132 @@ fn expand_projection(
     Ok(expanded)
 }
 
+/// How a resolved `ORDER BY` key addresses the rows being sorted.
+enum ResolvedKey {
+    /// Position in the select list, zero based.
+    Ordinal(usize),
+    /// Expression over output columns.
+    Expression(Expr),
+    /// Expression over input columns, materialized as a hidden sort column.
+    Hidden(Expr),
+}
+
+/// The schema hidden `ORDER BY` keys resolve against.
+enum HiddenContext {
+    /// Plain query: keys bind against the FROM scope.
+    Scope(Arc<Schema>),
+    /// Grouped query: keys are rewritten against the aggregate schema first.
+    Aggregate {
+        /// Grouping expressions.
+        group_by: Vec<Expr>,
+        /// Aggregate calls collected from the whole query.
+        aggregates: Vec<AggregateCall>,
+        /// Output schema of the aggregate node.
+        schema: Arc<Schema>,
+    },
+}
+
+impl HiddenContext {
+    fn input_schema(&self) -> &Schema {
+        match self {
+            Self::Scope(schema) => schema,
+            Self::Aggregate { schema, .. } => schema,
+        }
+    }
+}
+
 fn resolve_order_key(
     order_by: &OrderBy,
     items: &[ProjectionItem],
-    project_schema: &Schema,
-) -> Result<SortKey> {
+    visible_schema: &Schema,
+    hidden: &HiddenContext,
+    distinct: bool,
+) -> Result<ResolvedKey> {
     if let Expr::Literal(sqlson_parser::Literal::Int64(ordinal)) = &order_by.expr {
         let index = usize::try_from(*ordinal)
             .ok()
             .and_then(|value| value.checked_sub(1))
-            .filter(|index| *index < project_schema.len())
+            .filter(|index| *index < visible_schema.len())
             .ok_or_else(|| {
                 Error::semantic(format!(
                     "ORDER BY position {ordinal} is out of range; the result has {} columns",
-                    project_schema.len()
+                    visible_schema.len()
                 ))
             })?;
-        return Ok(SortKey {
-            key: OrderKey::Ordinal(index),
-            direction: order_by.direction,
-        });
+        return Ok(ResolvedKey::Ordinal(index));
     }
 
     if let Some(index) = items.iter().position(|item| item.expr == order_by.expr) {
-        return Ok(SortKey {
-            key: OrderKey::Ordinal(index),
-            direction: order_by.direction,
-        });
+        return Ok(ResolvedKey::Ordinal(index));
     }
 
-    bind(&order_by.expr, project_schema).map_err(|error| {
+    if bind(&order_by.expr, visible_schema).is_ok() {
+        return Ok(ResolvedKey::Expression(order_by.expr.clone()));
+    }
+
+    if distinct {
+        return Err(Error::semantic(
+            "ORDER BY expressions must appear in the select list when using SELECT DISTINCT"
+                .to_string(),
+        ));
+    }
+
+    let expr = match hidden {
+        HiddenContext::Scope(_) => order_by.expr.clone(),
+        HiddenContext::Aggregate {
+            group_by,
+            aggregates,
+            ..
+        } => rewrite_aggregate_expr(&order_by.expr, group_by, aggregates)?,
+    };
+    bind(&expr, hidden.input_schema()).map_err(|error| {
         Error::unsupported(format!(
-            "ORDER BY must reference an output column, an output alias or an ordinal: {error}"
+            "ORDER BY must reference an output column, an output alias, an ordinal, \
+             or an expression over the query inputs: {error}"
         ))
     })?;
-    Ok(SortKey {
-        key: OrderKey::Expression(order_by.expr.clone()),
-        direction: order_by.direction,
-    })
+    Ok(ResolvedKey::Hidden(expr))
 }
 
-fn extract_join_keys(on: &Expr, left: &Schema, right: &Schema) -> Result<(Vec<Expr>, Vec<Expr>)> {
+fn extract_join_keys(
+    on: &Expr,
+    left: &Schema,
+    right: &Schema,
+) -> Result<(Vec<Expr>, Vec<Expr>, Vec<Expr>)> {
     let combined = left.concat(&right.nullable_all());
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
+    let mut filters = Vec::new();
+
     for conjunct in split_conjuncts(on) {
-        let Expr::Binary {
+        if let Expr::Binary {
             op: BinaryOp::Eq,
             left: left_expr,
             right: right_expr,
         } = &conjunct
-        else {
-            return Err(Error::unsupported(
-                "only equality join conditions are supported; combine them with AND",
-            ));
-        };
-        match (
-            side_use(left_expr, left, right, &combined)?,
-            side_use(right_expr, left, right, &combined)?,
-        ) {
-            (Side::Left, Side::Right) => {
-                left_keys.push((**left_expr).clone());
-                right_keys.push((**right_expr).clone());
-            }
-            (Side::Right, Side::Left) => {
-                left_keys.push((**right_expr).clone());
-                right_keys.push((**left_expr).clone());
-            }
-            _ => {
-                return Err(Error::unsupported(
-                    "each join condition must compare one left-side expression with one right-side expression",
-                ));
+        {
+            match (
+                side_use(left_expr, left, right, &combined)?,
+                side_use(right_expr, left, right, &combined)?,
+            ) {
+                (Side::Left, Side::Right) => {
+                    left_keys.push((**left_expr).clone());
+                    right_keys.push((**right_expr).clone());
+                    continue;
+                }
+                (Side::Right, Side::Left) => {
+                    left_keys.push((**right_expr).clone());
+                    right_keys.push((**left_expr).clone());
+                    continue;
+                }
+                _ => {}
             }
         }
+        // Anything that is not a cross-side equality, including equalities
+        // that stay within one side, filters each joined pair instead.
+        filters.push(conjunct);
     }
-    if left_keys.is_empty() {
-        return Err(Error::semantic(
-            "join condition must contain at least one equality",
-        ));
-    }
+
     for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
         let left_type = bind(left_key, left)?.data_type();
         let right_type = bind(right_key, right)?.data_type();
@@ -632,7 +802,8 @@ fn extract_join_keys(on: &Expr, left: &Schema, right: &Schema) -> Result<(Vec<Ex
             )));
         }
     }
-    Ok((left_keys, right_keys))
+
+    Ok((left_keys, right_keys, filters))
 }
 
 /// Which input of a join an expression refers to.
@@ -698,6 +869,7 @@ fn collect_columns_into<'a>(expr: &'a Expr, columns: &mut Vec<&'a ColumnRef>) {
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => {
             collect_columns_into(expr, columns);
         }
+        Expr::Cast { expr, .. } => collect_columns_into(expr, columns),
         Expr::Binary { left, right, .. } => {
             collect_columns_into(left, columns);
             collect_columns_into(right, columns);
@@ -715,7 +887,9 @@ fn contains_aggregate(expr: &Expr) -> bool {
         Expr::Function { name, args } => {
             is_aggregate_name(name) || args.iter().any(contains_aggregate)
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => contains_aggregate(expr),
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            contains_aggregate(expr)
+        }
         Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
         Expr::Literal(_) | Expr::Column(_) | Expr::Wildcard => false,
     }
@@ -736,7 +910,7 @@ fn collect_aggregates(expr: &Expr, aggregates: &mut Vec<AggregateCall>) -> Resul
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
             collect_aggregates(expr, aggregates)
         }
         Expr::Binary { left, right, .. } => {
@@ -777,6 +951,10 @@ fn rewrite_aggregate_expr(
             "'*' is not allowed in a grouped select list".to_string(),
         )),
         Expr::Literal(_) => Ok(expr.clone()),
+        Expr::Cast { expr, target } => Ok(Expr::Cast {
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates)?),
+            target: *target,
+        }),
         Expr::Unary { op, expr } => Ok(Expr::Unary {
             op: *op,
             expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates)?),
@@ -923,11 +1101,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_order_by_input_columns() {
+    fn order_by_inputs_become_hidden_sort_columns() {
         let catalog = TestCatalog::sales();
-        let select = parse_sql("SELECT region FROM sales ORDER BY amount").unwrap();
+        let select = parse_sql("SELECT region FROM sales ORDER BY amount DESC").unwrap();
+        let plan = build(&select, &catalog).unwrap();
+        let LogicalPlan::Sort { dropped, .. } = &plan else {
+            panic!("expected sort");
+        };
+        assert_eq!(*dropped, 1);
+    }
+
+    #[test]
+    fn distinct_deduplicates_the_projection() {
+        let catalog = TestCatalog::sales();
+        let select = parse_sql("SELECT DISTINCT region FROM sales").unwrap();
+        let plan = build(&select, &catalog).unwrap();
+        let rendered = format!("{plan}");
+        assert!(rendered.contains("Distinct"), "{rendered}");
+    }
+
+    #[test]
+    fn distinct_rejects_order_by_over_hidden_columns() {
+        let catalog = TestCatalog::sales();
+        let select = parse_sql("SELECT DISTINCT region FROM sales ORDER BY amount").unwrap();
         let error = build(&select, &catalog).unwrap_err();
-        assert!(error.to_string().contains("ORDER BY"), "{error}");
+        assert!(error.to_string().contains("SELECT DISTINCT"), "{error}");
+    }
+
+    #[test]
+    fn having_filters_groups() {
+        let catalog = TestCatalog::sales();
+        let select = parse_sql(
+            "SELECT region, count(*) AS n FROM sales GROUP BY region HAVING count(*) > 2",
+        )
+        .unwrap();
+        let plan = build(&select, &catalog).unwrap();
+        let rendered = format!("{plan}");
+        assert!(rendered.contains("Filter"), "{rendered}");
+    }
+
+    #[test]
+    fn rejects_having_without_grouping_or_aggregates() {
+        let catalog = TestCatalog::sales();
+        let select = parse_sql("SELECT region FROM sales HAVING region = 'north'").unwrap();
+        let error = build(&select, &catalog).unwrap_err();
+        assert!(error.to_string().contains("HAVING requires"), "{error}");
     }
 
     #[test]

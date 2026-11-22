@@ -11,8 +11,8 @@
 pub mod ast;
 
 pub use ast::{
-    BinaryOp, ColumnRef, Expr, Join, JoinType, Literal, OrderBy, Select, SelectItem, SortDirection,
-    TableRef, UnaryOp,
+    BinaryOp, CastTarget, ColumnRef, Expr, Join, JoinType, Literal, OrderBy, Select, SelectItem,
+    SortDirection, TableRef, UnaryOp,
 };
 
 use sqlson_lexer::{Keyword, Token, TokenKind, tokenize};
@@ -156,15 +156,11 @@ impl Parser {
 
         let mut joins = Vec::new();
         loop {
-            if self.at_keyword(Keyword::Right) || self.at_keyword(Keyword::Full) {
-                return Err(Error::Unsupported(
-                    "RIGHT and FULL OUTER joins are not implemented; use INNER or LEFT JOIN"
-                        .to_string(),
-                ));
-            }
             if self.at_keyword(Keyword::Join)
                 || self.at_keyword(Keyword::Inner)
                 || self.at_keyword(Keyword::Left)
+                || self.at_keyword(Keyword::Right)
+                || self.at_keyword(Keyword::Full)
             {
                 joins.push(self.parse_join()?);
             } else {
@@ -188,6 +184,12 @@ impl Parser {
                 }
             }
         }
+
+        let having = if self.consume_keyword(Keyword::Having) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
 
         let mut order_by = Vec::new();
         if self.consume_keyword(Keyword::Order) {
@@ -226,6 +228,7 @@ impl Parser {
             selection,
             group_by,
             order_by,
+            having,
             limit,
         })
     }
@@ -287,6 +290,14 @@ impl Parser {
             self.consume_keyword(Keyword::Outer);
             self.expect_keyword(Keyword::Join)?;
             JoinType::Left
+        } else if self.consume_keyword(Keyword::Right) {
+            self.consume_keyword(Keyword::Outer);
+            self.expect_keyword(Keyword::Join)?;
+            JoinType::Right
+        } else if self.consume_keyword(Keyword::Full) {
+            self.consume_keyword(Keyword::Outer);
+            self.expect_keyword(Keyword::Join)?;
+            JoinType::Full
         } else {
             self.expect_keyword(Keyword::Join)?;
             JoinType::Inner
@@ -459,6 +470,26 @@ impl Parser {
                 self.expect_punct(&TokenKind::RParen, "')'")?;
                 Ok(expr)
             }
+            TokenKind::Keyword(Keyword::Cast) => {
+                self.advance();
+                self.expect_punct(&TokenKind::LParen, "'(' after CAST")?;
+                let expr = self.parse_expr()?;
+                self.expect_keyword(Keyword::As)?;
+                let name = self.parse_name("a type name after AS")?;
+                let target = CastTarget::parse(&name).ok_or_else(|| {
+                    Error::syntax(
+                        format!(
+                            "unknown type '{name}' in CAST; use int64, float64, utf8 or boolean"
+                        ),
+                        location,
+                    )
+                })?;
+                self.expect_punct(&TokenKind::RParen, "')'")?;
+                Ok(Expr::Cast {
+                    expr: Box::new(expr),
+                    target,
+                })
+            }
             TokenKind::Ident(_) | TokenKind::QuotedIdent(_) => self.parse_name_or_function(),
             _ => Err(self.unexpected("an expression")),
         }
@@ -600,8 +631,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_right_join_with_a_clear_error() {
-        let error = parse_sql("SELECT a FROM t RIGHT JOIN u ON t.a = u.a").unwrap_err();
-        assert!(error.to_string().contains("not implemented"), "{error}");
+    fn parses_right_and_full_outer_joins() {
+        let select = parse_sql("SELECT a FROM t RIGHT OUTER JOIN u ON t.a = u.a").unwrap();
+        assert_eq!(select.joins[0].join_type, JoinType::Right);
+        let select = parse_sql("SELECT a FROM t FULL JOIN u ON t.a = u.a").unwrap();
+        assert_eq!(select.joins[0].join_type, JoinType::Full);
+    }
+
+    #[test]
+    fn parses_cast_and_having() {
+        let select = parse_sql(
+            "SELECT CAST(amount AS int64) FROM sales GROUP BY region \
+             HAVING sum(amount) > 5 ORDER BY 1 LIMIT 2",
+        )
+        .unwrap();
+        assert_eq!(
+            select.projection[0].expr,
+            Expr::Cast {
+                expr: Box::new(Expr::Column(ColumnRef {
+                    relation: None,
+                    name: "amount".to_string()
+                })),
+                target: CastTarget::Int64,
+            }
+        );
+        assert!(select.having.is_some());
+    }
+
+    #[test]
+    fn rejects_unknown_cast_types() {
+        let error = parse_sql("SELECT CAST(a AS uuid) FROM t").unwrap_err();
+        assert!(error.to_string().contains("unknown type 'uuid'"), "{error}");
     }
 }
