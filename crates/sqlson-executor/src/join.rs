@@ -490,4 +490,138 @@ mod tests {
         assert_eq!(rows[3][0], Value::Null);
         assert_eq!(rows[3][2], Value::Utf8("west".to_string()));
     }
+
+    fn mixed_left_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("l_id", DataType::Int64, true),
+            Field::new("l_tag", DataType::Utf8, true),
+        ]))
+    }
+
+    fn mixed_right_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("r_id", DataType::Float64, true),
+            Field::new("r_tag", DataType::Utf8, true),
+        ]))
+    }
+
+    fn mixed_left_batch() -> Batch {
+        Batch::try_new(
+            mixed_left_schema(),
+            vec![
+                Array::Int64(vec![
+                    Some(9_007_199_254_740_992),
+                    Some(9_007_199_254_740_993),
+                    Some(9_007_199_254_740_994),
+                    Some(i64::MIN),
+                    Some(i64::MAX),
+                    None,
+                ]),
+                Array::Utf8(vec![
+                    Some("two53".to_string()),
+                    Some("two53_plus_one".to_string()),
+                    Some("even".to_string()),
+                    Some("min".to_string()),
+                    Some("max".to_string()),
+                    Some("null".to_string()),
+                ]),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn mixed_right_batch() -> Batch {
+        Batch::try_new(
+            mixed_right_schema(),
+            vec![
+                Array::Float64(vec![
+                    Some(9_007_199_254_740_992.0),
+                    Some(9_007_199_254_740_994.0),
+                    Some(-9_223_372_036_854_775_808.0),
+                    Some(9_223_372_036_854_775_808.0),
+                    Some(f64::NAN),
+                ]),
+                Array::Utf8(vec![
+                    Some("f_two53".to_string()),
+                    Some("f_even".to_string()),
+                    Some("f_min".to_string()),
+                    Some("f_two63".to_string()),
+                    Some("f_nan".to_string()),
+                ]),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn run_mixed_numeric_join(residual: bool) -> Vec<Vec<Value>> {
+        let schema = Arc::new(mixed_left_schema().concat(&mixed_right_schema()));
+        let left_key = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Int64,
+            name: "l_id".to_string(),
+        };
+        let right_key = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Float64,
+            name: "r_id".to_string(),
+        };
+        let (left_keys, right_keys, filter) = if residual {
+            (
+                Vec::new(),
+                Vec::new(),
+                Some(ScalarExpr::Binary {
+                    op: BinaryOp::Eq,
+                    left: Box::new(left_key),
+                    right: Box::new(ScalarExpr::Column {
+                        index: 2,
+                        data_type: DataType::Float64,
+                        name: "r_id".to_string(),
+                    }),
+                }),
+            )
+        } else {
+            (vec![left_key], vec![right_key], None)
+        };
+        let join = HashJoinStream::new(
+            stream(vec![mixed_left_batch()]),
+            stream(vec![mixed_right_batch()]),
+            JoinType::Inner,
+            left_keys,
+            right_keys,
+            filter,
+            schema,
+            2,
+        )
+        .unwrap();
+        join.flat_map(|batch| batch.unwrap().rows().collect::<Vec<_>>())
+            .collect()
+    }
+
+    #[test]
+    fn mixed_numeric_join_keys_match_compare_values_exactly() {
+        let keyed = run_mixed_numeric_join(false);
+        let residual = run_mixed_numeric_join(true);
+        assert_eq!(keyed, residual);
+        let pairs: Vec<(Value, Value)> = keyed
+            .iter()
+            .map(|row| (row[1].clone(), row[3].clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    Value::Utf8("two53".to_string()),
+                    Value::Utf8("f_two53".to_string()),
+                ),
+                (
+                    Value::Utf8("even".to_string()),
+                    Value::Utf8("f_even".to_string()),
+                ),
+                (
+                    Value::Utf8("min".to_string()),
+                    Value::Utf8("f_min".to_string()),
+                ),
+            ]
+        );
+    }
 }
