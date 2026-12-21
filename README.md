@@ -5,7 +5,7 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
 
-Query a directory of CSV files with SQL. No server, no import step, no schema definitions.
+Query a directory of CSV files with SQL. No server, no import step, no schema definitions. Plain and gzip-compressed CSV files and multi-file table directories are supported.
 
 ## Table of Contents
 
@@ -23,9 +23,10 @@ Query a directory of CSV files with SQL. No server, no import step, no schema de
 
 ## Quick start
 
-Point sqlson at a directory and every `.csv` file in it becomes a table named
-after the file stem. `examples/sales` is a two-file directory (`sales.csv`,
-`regions.csv`):
+Point sqlson at a directory and every `.csv` or `.csv.gz` file in it becomes
+a table named after the file stem; a subdirectory of CSV files becomes a
+multi-file table named after the directory. `examples/sales` is a two-file
+directory (`sales.csv`, `regions.csv`):
 
 ```console
 $ sqlson examples/sales -q "
@@ -107,6 +108,16 @@ sqlson examples/sales --type sales.units=float64 -q "SELECT sum(units) FROM sale
 sqlson examples/sales --delimiter ';' -q "SELECT * FROM sales"
 ```
 
+Gzip-compressed files are discovered automatically. A directory of CSV files
+is exposed as one multi-file table, headerless files can be queried with
+`--headerless` (columns are named `column1`, `column2`, ...), and extra null
+markers are accepted with repeated `--null-marker` flags:
+
+```console
+sqlson data --headerless --null-marker NULL -q "SELECT column1 FROM events"
+sqlson data --null-marker NA --null-marker NULL -q "SELECT count(*) FROM events"
+```
+
 ## Embedding
 
 ```rust
@@ -156,7 +167,7 @@ graph TD
     planner["sqlson-planner<br/>logical to physical, logical pushdown, pruning"]
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
-    storage["sqlson-storage<br/>retained mmap CSV with buffered fallback, inference, overrides"]
+    storage["sqlson-storage<br/>retained mmap CSV with buffered fallback, gzip/multi-file, inference, overrides"]
     types["sqlson-types<br/>values, decimals, schema, batches, Catalog trait"]
 
     cli --> facade
@@ -204,7 +215,7 @@ statistics pushdown through that seam is tracked in [ROADMAP.md](ROADMAP.md).
 | `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
-| `sqlson-storage`           | Retained mmap CSV catalog with buffered fallback, inference, overrides | types                                     |
+| `sqlson-storage`           | Retained mmap CSV catalog with buffered fallback, gzip/multi-file tables, inference, overrides | types                                     |
 | `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
 | `sqlson-executor`          | Vectorized operators                         | planner, types                            |
 | `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, planner, executor, parser, types |
@@ -230,15 +241,54 @@ both Nix and rustup.
 
 ## CSV conventions and limits
 
-- The first record is a header; headerless files are not supported.
-- An empty field is `NULL`; every column is nullable.
+### Tables and files
+
+- A direct `<name>.csv` or `<name>.csv.gz` file is a single-file table named
+  `<name>`. The suffix match is case-insensitive.
+- A direct subdirectory `<name>/` containing one or more `.csv` or `.csv.gz`
+  files is a multi-file table named `<name>`. Its parts are scanned in
+  lexicographic filename order, and nested subdirectories inside it are
+  ignored. Other files and directories are ignored.
+- Two sources that resolve to the same table name (for example `events.csv`
+  and `events/`, or `events.csv` and `events.csv.gz`) are a duplicate-table
+  error.
+- All parts of a multi-file table must have the same header names and order
+  when headers are enabled, or the same field count when headerless. Schema
+  inference samples up to `sample_rows` records across the parts in scan order.
+- Files must be UTF-8 and comma separated by default; `--delimiter` or
+  `CsvOptions::delimiter` selects another single-byte delimiter.
+- Plain `.csv` files are memory-mapped read-only once when the catalog opens
+  and the mapping is retained for the engine's lifetime and by active scans.
+  If a mapping cannot be created, the file bytes are read into memory instead
+  and served through the same scan interface.
+  `CsvOptions::with_read_mode(ReadMode::Buffered)` forces buffered reads for
+  tests or environments where mapping is unavailable. `.csv.gz` files are
+  decompressed into memory once when the catalog opens. Do not modify or
+  truncate plain backing files while an engine is open; concurrent truncation
+  can fault mapped pages.
+
+### Headers, nulls and types
+
+- The first record is a header by default; names must be non-empty and unique.
+  Disable headers with `CsvOptions::with_header(false)` (set `has_header` to
+  `false`) or `--headerless`. Headerless files generate columns `column1`,
+  `column2`, ... with the field count taken from the first data record, and an
+  empty headerless file is an error.
+- Every column is nullable. By default an empty field is `NULL`; the null
+  marker set is matched exactly and case-sensitively against the decoded field
+  text (so a quoted `"NULL"` also matches a `NULL` marker).
+- `CsvOptions::with_null_marker(marker)` adds a marker to the default set, as
+  does each CLI `--null-marker TEXT` flag. `CsvOptions::with_null_markers(...)`
+  replaces the set, so passing an empty iterator keeps empty fields as `""` in
+  `utf8` columns. Fields matching a marker are skipped during type inference
+  and become `NULL` when scanned.
 - Types are inferred as `boolean`, `int64`, `decimal`, `float64` or `utf8`.
   Integer fields become `int64`; decimal notation with a decimal point and no
   exponent (within the decimal bounds below) becomes `decimal`; exponent
   notation and other float text become `float64`. Columns promote by common
   numeric type: `int64` mixed with `decimal` becomes `decimal`, any numeric
   mixture with `float64` becomes `float64`, and any other mixture becomes
-  `utf8`; all-empty columns become `utf8`.
+  `utf8`; all-null columns become `utf8`.
 - `decimal` values are scaled `i128` numbers with at most 38 significant digits
   and at most 18 fractional digits. Decimal text accepts a sign, a decimal
   point and an optional base-10 exponent; values keep their parsed scale for
@@ -248,16 +298,8 @@ both Nix and rustup.
   the precision/scale bounds return an overflow error. Comparisons between
   `int64`, `decimal` and `float64` are exact; arithmetic widens through
   `int64` -> `decimal` -> `float64`.
-- Files must be UTF-8, comma separated by default, and directly inside the
-  directory (subdirectories are ignored).
-- Each CSV file is memory-mapped read-only once when the catalog opens and the
-  mapping is retained for the engine's lifetime and by active scans. If a
-  mapping cannot be created, the file bytes are read into memory instead and
-  served through the same scan interface.
-  `CsvOptions::with_read_mode(ReadMode::Buffered)` forces buffered reads for
-  tests or environments where mapping is unavailable. Do not modify or truncate
-  backing files while an engine is open; concurrent truncation can fault mapped
-  pages.
+- Type overrides apply after inference (`CsvOptions::overrides`, `--type`),
+  including generated `column1` names in headerless mode.
 - With `SELECT DISTINCT`, `ORDER BY` must reference selected columns.
 - Join keys must be comparable; `int64`/`decimal` keys coerce to `decimal`
   (which represents every `int64` exactly), while mixed numeric keys involving
@@ -271,15 +313,15 @@ Implemented in the current 0.1 line: `SELECT` projections and filters,
 `INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates, aggregates,
 `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the
 scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil`
-and `coalesce`, and the `decimal` type with full numeric coercion.
+and `coalesce`, the `decimal` type with full numeric coercion, and gzip,
+multi-file directory, configurable-null-marker and headerless CSV storage.
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
 1. Join-order selection.
-2. Parquet backend behind `Catalog`; gzip CSV, multi-file tables, null markers,
-   headerless option, and storage-side predicate/statistics pushdown through the
-   `ScanRequest` seam.
+2. Parquet backend behind `Catalog`, and storage-side predicate/statistics
+   pushdown through the `ScanRequest` seam.
 3. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
 4. WAL and a buffer pool for write mode, with read snapshots.
 5. CTEs and subqueries, then correlated subqueries.

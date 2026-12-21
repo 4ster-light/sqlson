@@ -184,6 +184,11 @@ impl<'a> RecordReader<'a> {
     }
 }
 
+/// True when `text` exactly matches one of `markers`.
+pub(crate) fn is_null_marker(markers: &[String], text: &str) -> bool {
+    markers.iter().any(|marker| marker == text)
+}
+
 /// Decodes a field as UTF-8, undoing doubled quotes in quoted fields.
 pub(crate) fn decode_field(
     data: &[u8],

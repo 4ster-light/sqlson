@@ -1,9 +1,11 @@
 //! sqlson is an embeddable SQL query engine that runs directly over a
-//! directory of CSV files.
+//! directory of CSV files, including gzip-compressed files and multi-file
+//! table directories.
 //!
 //! There is no server and no loading step: [`Engine::open`] inspects the
-//! directory, infers a schema per file, and queries read the files through
-//! memory maps, falling back to in-memory buffers when mapping fails.
+//! directory, infers a schema per table, and queries read plain CSV files
+//! through memory maps, falling back to in-memory buffers when mapping fails;
+//! `.csv.gz` files are decompressed into memory when opened.
 //!
 //! ```no_run
 //! use sqlson::Engine;
@@ -49,7 +51,8 @@ impl Engine {
         Self::open_with(directory, CsvOptions::default())
     }
 
-    /// Opens `directory` with explicit CSV options, such as type overrides.
+    /// Opens `directory` with explicit CSV options, such as type overrides,
+    /// null markers, a delimiter or headerless mode.
     pub fn open_with(directory: impl AsRef<Path>, options: CsvOptions) -> Result<Self> {
         let catalog = Arc::new(CsvCatalog::open(directory.as_ref(), options)?);
         let executor = Executor::new(Arc::clone(&catalog) as Arc<dyn Catalog>);

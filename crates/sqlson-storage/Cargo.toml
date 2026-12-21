@@ -1,6 +1,6 @@
 [package]
 name = "sqlson-storage"
-description = "mmap-backed CSV table storage for sqlson"
+description = "mmap-backed CSV and gzip CSV table storage for sqlson"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 sqlson-types.workspace = true
+flate2.workspace = true
 memmap2.workspace = true
 
 [lints]

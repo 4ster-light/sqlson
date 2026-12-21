@@ -27,6 +27,16 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - CLI JSON output preserves exact decimal digits via `serde_json`'s
   `arbitrary_precision` feature; table and CSV output use the decimal text
   formatting.
+- CSV storage supports gzip-compressed `.csv.gz` files (decompressed once into
+  memory at open via `flate2`), multi-file tables named after a direct
+  subdirectory of CSV/gzip parts sorted lexicographically, configurable
+  exact-match null markers (`CsvOptions::null_markers`,
+  `with_null_marker`/`with_null_markers`, CLI `--null-marker`), and optional
+  headerless mode (`CsvOptions::has_header`/`with_header`, CLI `--headerless`)
+  with generated `column1`, `column2`, ... names.
+- Tests for gzip discovery/decompression errors, multi-file ordering, header
+  validation and duplicate table names, null-marker inference and scanning,
+  headerless inference/scan errors and overrides, and CLI/facade wiring.
 - Parser expression-nesting depth limit and expression-node budget with tests,
   preventing stack overflow from deeply nested parentheses, unary operators,
   casts, functions and long flat binary chains.
@@ -55,6 +65,15 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - CSV columns containing decimal notation now infer as `decimal` instead of
   `float64`; exponent notation remains `float64` and `--type
   table.column=float64` can restore the previous type when needed.
+- CSV table scanning now concatenates multiple parts across gzip or mapped
+  sources while retaining each source for the scan lifetime; table discovery
+  recognizes `.csv.gz` files and multi-file table directories. Plain CSV
+  parts still honor `ReadMode::Auto`/`ReadMode::Buffered` with mmap fallback,
+  while gzip parts are always decompressed into memory. `CsvOptions` new
+  fields default to the previous header and empty-field-null behavior.
+- README documents CSV table naming, multi-file directory conventions,
+  headerless generated columns, null-marker matching and the new CLI flags;
+  ROADMAP milestone 0.4 tracks the completed CSV formats work.
 - Numeric coercion is documented in one place: values keep parsed decimal
   scale for display, comparisons across `int64`/`decimal`/`float64` are exact,
   and arithmetic widens through `int64` -> `decimal` -> `float64`.
