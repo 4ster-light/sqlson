@@ -18,6 +18,7 @@ Query a directory of CSV files with SQL. No server, no import step, no schema de
 - [Development](#development)
 - [CSV conventions and limits](#csv-conventions-and-limits)
 - [Roadmap](#roadmap)
+- [Contributing](#contributing)
 - [License](#license)
 
 ## Quick start
@@ -96,8 +97,10 @@ $ sqlson examples/sales -f json -q "SELECT region, sum(amount) AS total FROM sal
 ]
 ```
 
-Column types are inferred from the first 1000 rows. Override one when the data
-is ambiguous:
+Column types are inferred from the first 1000 rows (`--sample-rows` changes the
+sample size). Rows after the sample are not inspected during inference; if a
+later row does not fit the inferred type, the scan reports a CSV error. Override
+a type when the data is ambiguous:
 
 ```console
 sqlson examples/sales --type sales.units=float64 -q "SELECT sum(units) FROM sales"
@@ -148,10 +151,10 @@ graph TD
     cli["sqlson-cli<br/>clap CLI, REPL, output formats"]
     facade["sqlson<br/>Engine and QueryResult"]
     executor["sqlson-executor<br/>vectorized batch operators"]
-    planner["sqlson-planner<br/>logical to physical, pushdown, pruning"]
+    planner["sqlson-planner<br/>logical to physical, logical pushdown, pruning"]
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
-    storage["sqlson-storage<br/>mmap CSV, inference, overrides"]
+    storage["sqlson-storage<br/>retained mmap CSV, inference, overrides"]
     types["sqlson-types<br/>values, schema, batches, Catalog trait"]
 
     cli --> facade
@@ -176,12 +179,21 @@ be added without touching the executor.
 
 A query goes through four stages:
 
-1. **Parse** into an AST (hand-written lexer and recursive-descent parser).
-2. **Plan** into a logical plan, then apply predicate pushdown and projection
-   pruning so filters run in the scan and only referenced columns are decoded.
+1. **Parse** into an AST (hand-written lexer and recursive-descent parser, with
+   expression-nesting depth and node-budget limits).
+2. **Plan** into a logical plan, then apply logical predicate pushdown and
+   projection pruning so filters are attached to the earliest scan or join
+   input and only referenced columns are decoded.
 3. **Bind** expressions to column positions, producing a physical plan.
-4. **Execute** in batches of 1024 rows: mmap'd CSV scan, filter, projection,
-   hash join, hash aggregate, distinct, sort, limit.
+4. **Execute** in batches of 1024 rows: mmap'd CSV scan, filter stream,
+   projection, hash join, hash aggregate, distinct, sort, limit.
+
+Predicate pushdown is logical today: the executor builds a `ScanRequest` with
+the projected columns and attaches filters as an opaque predicate hint, then
+calls `Catalog::scan_with`. The default `scan_with` delegates to
+`Catalog::scan` with the projection, and the executor's `FilterStream`
+evaluates filters pushed into a scan. Storage-side predicate, limit and
+statistics pushdown through that seam is tracked in [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 
@@ -190,8 +202,8 @@ A query goes through four stages:
 | `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
-| `sqlson-storage`           | mmap CSV catalog, inference, overrides       | types                                     |
-| `sqlson-planner`           | Logical/physical plans, pushdown, pruning    | parser, types                             |
+| `sqlson-storage`           | Retained mmap CSV catalog, inference, overrides | types                                     |
+| `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
 | `sqlson-executor`          | Vectorized operators                         | planner, types                            |
 | `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, planner, executor, parser, types |
 | `sqlson-cli`               | clap CLI, REPL, output formats               | sqlson                                    |
@@ -222,22 +234,40 @@ both Nix and rustup.
   mixed values becomes `utf8`; all-empty columns become `utf8`.
 - Files must be UTF-8, comma separated by default, and directly inside the
   directory (subdirectories are ignored).
-- `mmap` assumes the files are not truncated while a query is running.
+- Each CSV file is memory-mapped once when the catalog opens and the mapping is
+  retained for the engine's lifetime and by active scans. Do not modify or
+  truncate backing files while an engine is open; concurrent truncation can
+  fault mapped pages.
 - With `SELECT DISTINCT`, `ORDER BY` must reference selected columns.
 - Join keys must be comparable; integer keys widen to float when the other
   side is a float.
 
 ## Roadmap
 
-1. Join-order selection, plus a decimal type with full type coercion.
+Implemented in the current 0.1 line: `SELECT` projections and filters,
+`INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates, aggregates,
+`GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, and
+the scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`,
+`ceil` and `coalesce`.
+
+Planned next milestones (details, completed items and acceptance criteria are
+in [ROADMAP.md](ROADMAP.md)):
+
+1. Join-order selection, decimal type and full coercion rules.
 2. Parquet backend behind `Catalog`; gzip CSV, multi-file tables, null markers,
-   headerless option.
+   headerless option, and storage-side predicate/statistics pushdown through the
+   `ScanRequest` seam.
 3. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
 4. WAL and a buffer pool for write mode, with read snapshots.
 5. CTEs and subqueries, then correlated subqueries.
 6. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
 7. CLI quality of life: history, completion, `.mode`, writing results to files.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks, release checklist
+and versioning/tag conventions. Release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

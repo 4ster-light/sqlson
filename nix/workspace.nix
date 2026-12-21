@@ -5,10 +5,12 @@
     { craneLib, ... }:
     let
       src = craneLib.cleanCargoSource (craneLib.path ../.);
+      # Cargo.toml is the single source of truth for the workspace version.
+      cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+      version = cargoToml.workspace.package.version;
       commonArgs = {
-        inherit src;
+        inherit src version;
         pname = "sqlson";
-        version = "0.1.0";
         strictDeps = true;
         nativeBuildInputs = [ ];
       };

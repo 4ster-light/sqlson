@@ -10,7 +10,7 @@
 mod output;
 mod repl;
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -61,20 +61,36 @@ pub struct Cli {
 /// Runs the CLI against the process standard streams.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
     let mut input = stdin.lock();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let stderr = std::io::stderr();
     let mut err = stderr.lock();
-    run_with(cli, &mut out, &mut err, &mut input)
+    run_with_streams(cli, &mut out, &mut err, &mut input, interactive)
 }
 
 /// Runs the CLI with explicit streams.
+///
+/// Explicit streams are treated as non-interactive: the REPL emits no banner
+/// or prompts, because interactivity is a property of the passed stream rather
+/// than of the process standard input. [`run`] enables prompts when process
+/// stdin is a terminal.
 pub fn run_with(
     cli: Cli,
     out: &mut dyn Write,
     err: &mut dyn Write,
     input: &mut dyn BufRead,
+) -> anyhow::Result<()> {
+    run_with_streams(cli, out, err, input, false)
+}
+
+fn run_with_streams(
+    cli: Cli,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    input: &mut dyn BufRead,
+    interactive: bool,
 ) -> anyhow::Result<()> {
     let options = build_options(&cli)?;
     let engine = Engine::open_with(&cli.directory, options)
@@ -91,7 +107,7 @@ pub fn run_with(
         return Ok(());
     }
 
-    repl::run(&engine, cli.format, out, err, input)
+    repl::run(&engine, cli.format, out, err, input, interactive)
 }
 
 fn build_options(cli: &Cli) -> anyhow::Result<CsvOptions> {
@@ -208,6 +224,49 @@ mod tests {
         let mut err = Vec::new();
         let mut input = Cursor::new(Vec::new());
         assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    }
+
+    #[test]
+    fn json_output_keeps_duplicate_headers_distinct() {
+        let directory = fixture();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region AS r, amount AS r FROM sales ORDER BY amount LIMIT 1",
+            "-f",
+            "json",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            value[0]["r"],
+            serde_json::Value::String("south".to_string())
+        );
+        assert_eq!(value[0]["r_2"].as_f64(), Some(7.0));
+    }
+
+    #[test]
+    fn explicit_streams_do_not_inherit_process_tty_interactivity() {
+        let directory = fixture();
+        let cli = Cli::parse_from(["sqlson", directory.path().to_str().unwrap(), "-f", "csv"]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(b"SELECT count(*) AS n FROM sales;\n.quit\n".to_vec());
+        run_with_streams(cli, &mut out, &mut err, &mut input, false).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("n\n3"), "{out}");
+        assert!(!out.contains("sqlson>"), "{out}");
+        assert!(!out.contains("for commands"), "{out}");
+
+        let cli = Cli::parse_from(["sqlson", directory.path().to_str().unwrap()]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(b".quit\n".to_vec());
+        run_with_streams(cli, &mut out, &mut err, &mut input, true).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("for commands"), "{out}");
+        assert!(out.contains("sqlson>"), "{out}");
+        assert!(err.is_empty());
     }
 
     #[test]

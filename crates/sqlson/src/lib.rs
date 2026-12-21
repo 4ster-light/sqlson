@@ -114,7 +114,9 @@ impl QueryResult {
         self.schema.as_ref()
     }
 
-    /// Output column names, qualified only where names would collide.
+    /// Output column names, qualified where duplicate bare names would
+    /// collide and made unique with `_2`, `_3`, ... suffixes if names still
+    /// repeat.
     #[must_use]
     pub fn headers(&self) -> Vec<String> {
         self.schema.headers()

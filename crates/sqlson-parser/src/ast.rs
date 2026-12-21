@@ -8,8 +8,8 @@ use std::fmt;
 /// A complete `SELECT` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
-    /// `SELECT DISTINCT` was requested. Accepted by the parser, rejected by
-    /// the planner in v1.
+    /// `SELECT DISTINCT` was requested. The planner adds a `Distinct` node and
+    /// the executor deduplicates output rows.
     pub distinct: bool,
     /// Projected expressions, in order.
     pub projection: Vec<SelectItem>,
@@ -98,15 +98,16 @@ pub enum CastTarget {
 }
 
 impl CastTarget {
-    /// Parses a type name, accepting a few common aliases.
+    /// Parses a type name, accepting the same aliases as
+    /// [`sqlson_types::DataType::parse`]. `NULL` is not a valid `CAST` target.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "int" | "int64" | "integer" | "bigint" | "long" => Some(Self::Int64),
-            "float" | "float64" | "double" | "real" => Some(Self::Float64),
-            "text" | "utf8" | "string" | "varchar" => Some(Self::Utf8),
-            "bool" | "boolean" => Some(Self::Boolean),
-            _ => None,
+        match sqlson_types::DataType::parse(name)? {
+            sqlson_types::DataType::Boolean => Some(Self::Boolean),
+            sqlson_types::DataType::Int64 => Some(Self::Int64),
+            sqlson_types::DataType::Float64 => Some(Self::Float64),
+            sqlson_types::DataType::Utf8 => Some(Self::Utf8),
+            sqlson_types::DataType::Null => None,
         }
     }
 

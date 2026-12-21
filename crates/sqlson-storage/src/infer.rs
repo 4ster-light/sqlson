@@ -9,6 +9,13 @@ use crate::csv::{RecordReader, decode_field};
 
 /// Infers the schema of a CSV file from its header and first
 /// [`CsvOptions::sample_rows`] records.
+///
+/// Only the sampled rows participate in inference. Later rows are not scanned
+/// here; if they contain values that cannot be decoded as the inferred type,
+/// the scan reports a CSV error at that row. Use [`CsvOptions::overrides`]
+/// when a column is known to need a wider type than the sample suggests.
+///
+/// Header names must be non-empty and unique.
 pub(crate) fn infer_schema(
     path: &Path,
     table: &str,
@@ -35,9 +42,6 @@ pub(crate) fn infer_schema(
         })
         .collect::<Result<_>>()?;
 
-    if names.len() != fields.len() {
-        return Err(Error::csv(path, header_line, "malformed header row"));
-    }
     let mut seen = std::collections::HashSet::new();
     for name in &names {
         if name.is_empty() {
@@ -64,7 +68,11 @@ pub(crate) fn infer_schema(
             return Err(Error::csv(
                 path,
                 line,
-                format!("expected {} fields, found {}", names.len(), fields.len()),
+                format!(
+                    "expected {} fields from header, found {}",
+                    names.len(),
+                    fields.len()
+                ),
             ));
         }
         for (index, field) in fields.iter().enumerate() {
@@ -160,5 +168,54 @@ mod tests {
         options.overrides.insert("t", "a", DataType::Utf8);
         let schema = infer_schema(Path::new("t.csv"), "t", b"a\n1\n", &options).unwrap();
         assert_eq!(schema.field(0).map(|f| f.data_type), Some(DataType::Utf8));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_empty_header_names() {
+        let duplicate = infer_schema(
+            Path::new("t.csv"),
+            "t",
+            b"a,a\n1,2\n",
+            &CsvOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            duplicate.to_string().contains("duplicate column name 'a'"),
+            "{duplicate}"
+        );
+
+        let empty = infer_schema(
+            Path::new("t.csv"),
+            "t",
+            b"a,\n1,2\n",
+            &CsvOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            empty.to_string().contains("column names must not be empty"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn reports_sampled_row_width_mismatches_clearly() {
+        let error =
+            infer_schema(Path::new("t.csv"), "t", b"a,b\n1\n", &CsvOptions::default()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("expected 2 fields from header, found 1"),
+            "{message}"
+        );
+        assert!(message.contains("line 2"), "{message}");
+    }
+
+    #[test]
+    fn sampling_stops_at_the_configured_row_limit() {
+        // The later text row is outside the sample; inference stays int64 and
+        // the scan will surface the mismatch when it reaches that row.
+        let options = CsvOptions::default().with_sample_rows(1);
+        let schema =
+            infer_schema(Path::new("t.csv"), "t", b"a\n1\nnot-an-int\n", &options).unwrap();
+        assert_eq!(schema.field(0).map(|f| f.data_type), Some(DataType::Int64));
     }
 }

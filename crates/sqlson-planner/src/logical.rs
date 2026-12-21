@@ -99,8 +99,8 @@ pub struct SortKey {
 /// A node of the logical plan.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogicalPlan {
-    /// Read a table, optionally decoding only some columns and applying
-    /// pushed-down filters.
+    /// Read a table, optionally decoding only some columns and carrying
+    /// logically pushed-down filters.
     Scan {
         /// Table name.
         table: String,
@@ -108,7 +108,9 @@ pub enum LogicalPlan {
         alias: String,
         /// Indices into the table schema that the scan must produce.
         projection: Vec<usize>,
-        /// Filters evaluated during the scan.
+        /// Filters attached by logical predicate pushdown. The executor
+        /// evaluates them over scanned batches; storage only receives the
+        /// projection.
         filters: Vec<Expr>,
     },
     /// Filter rows by a predicate.

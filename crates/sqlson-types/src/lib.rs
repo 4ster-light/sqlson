@@ -15,7 +15,7 @@ pub mod schema;
 pub mod value;
 
 pub use batch::{Array, ArrayBuilder, BATCH_SIZE, Batch, BatchBuilder};
-pub use catalog::{BatchStream, Catalog};
+pub use catalog::{BatchStream, Catalog, ScanPredicate, ScanRequest};
 pub use error::{Error, Location, Result};
 pub use schema::{Field, Schema};
-pub use value::{DataType, Key, Value};
+pub use value::{DataType, Key, Value, ValueRef, compare_values, int64_to_float64};

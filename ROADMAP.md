@@ -1,0 +1,110 @@
+# Roadmap
+
+This roadmap records completed milestones, planned work and acceptance criteria.
+Version numbers are targets, not commitments; see [CONTRIBUTING.md](CONTRIBUTING.md)
+for versioning and tag conventions.
+
+## Milestone 0.1 - CSV SELECT engine (completed)
+
+- [x] Hand-written lexer and recursive-descent parser for the v1 SELECT surface.
+- [x] Logical planning, logical predicate pushdown, projection pruning and
+      physical expression binding.
+- [x] Vectorized batch execution with filters, projections, hash joins, hash
+      aggregates, distinct, sort and limit.
+- [x] Read-only CSV catalog with header validation, schema inference from the
+      first 1000 rows and per-column type overrides.
+- [x] `INNER`, `LEFT`, `RIGHT` and `FULL` joins, residual `ON` predicates and
+      integer/float join-key widening.
+- [x] `DISTINCT`, `HAVING`, `CAST`, scalar functions (`lower`, `upper`,
+      `length`, `abs`, `round`, `floor`, `ceil`, `coalesce`) and expression
+      `ORDER BY`.
+- [x] CLI with table, CSV and JSON output, `--explain` and a basic REPL.
+- [x] Nix flake with formatting, clippy, test and package checks.
+
+Acceptance criteria: `cargo test --workspace`, `cargo clippy --workspace
+--all-targets --all-features -- -D warnings`, `cargo fmt --all --check` and
+`nix flake check -L` all pass.
+
+## Milestone 0.2 - Reliability and release hygiene (completed)
+
+- [x] Accurate documentation of logical pushdown and `FilterStream` versus
+      storage projection pushdown.
+- [x] Parser expression-nesting depth limit with regression tests.
+- [x] Single-source version in `Cargo.toml`; Nix package version derived from it.
+- [x] Centralized scalar cast rules in `Value::cast_to`, with casting boundary
+      tests around ±2^53 and the `int64` range.
+- [x] Non-tautological schema inference header validation, clear row-width
+      errors and tests for the sampling limit.
+- [x] Unique result headers so duplicate names cannot overwrite JSON object keys.
+- [x] REPL interactivity determined by the passed stream/flag, not process stdin.
+- [x] Retained CSV mmap ownership isolated behind `MappedFile` and documented.
+- [x] CHANGELOG, ROADMAP and CONTRIBUTING/release checklist.
+
+Acceptance criteria: every fix has a focused unit or CLI/integration test, and
+the full workspace checks above still pass.
+
+## Milestone 0.3 - Catalog scan seam and coercion hardening
+
+- [x] Introduce a backward-compatible `ScanRequest` (projection plus optional
+      predicate, limit and statistics hints) with a default implementation that
+      delegates to `Catalog::scan`.
+- [ ] Push supported predicates into CSV scans once the request seam exists,
+      keeping `FilterStream` for residual predicates.
+- [x] Complete int/float comparison without precision loss beyond 2^53 and
+      document the numeric coercion matrix in one place.
+- [x] Add integration tests for boundary comparisons and casts, including
+      empty-string cast semantics.
+- [ ] Make int/float join-key coercion exact beyond 2^53 and add join boundary
+      tests.
+
+Acceptance criteria: existing `Catalog` implementors compile unchanged, CSV
+filters can be applied during scanning with no semantic change, and all
+numeric boundary tests pass (including exact join keys).
+
+## Milestone 0.4 - Formats and richer tables
+
+- [ ] Parquet backend behind `Catalog`.
+- [ ] Gzip-compressed CSV, multi-file tables, configurable null markers and an
+      optional headerless mode.
+- [ ] Join-order selection and a decimal type with full type coercion.
+
+Acceptance criteria: the same SQL smoke suite passes against CSV and Parquet
+fixtures; null markers and headerless options have documented CSV behavior;
+decimal arithmetic and casts have boundary tests.
+
+## Milestone 0.5 - Write mode
+
+- [ ] `CREATE TABLE AS`, `INSERT` and `COPY` with a mutable catalog.
+- [ ] WAL and a buffer pool with read snapshots.
+
+Acceptance criteria: committed writes survive reopen, interrupted writes do not
+corrupt readable snapshots, and concurrent readers see a consistent snapshot.
+
+## Milestone 0.6 - Query language and performance
+
+- [ ] CTEs, subqueries and then correlated subqueries.
+- [ ] Selection vectors and late materialization, string dictionaries,
+      parallel morsel-driven execution, radix joins and statistics.
+
+Acceptance criteria: subquery results match equivalent flattened queries on the
+integration fixtures; benchmarks show measured improvements without changing
+query results.
+
+## Milestone 0.7 - CLI quality of life
+
+- [ ] History, completion, `.mode` and writing query results to files.
+
+Acceptance criteria: CLI tests cover non-interactive invocation and each new
+command; interactive behavior remains optional when input is not a terminal.
+
+## Deferred notes
+
+- Storage predicate pushdown is not implemented yet. `Catalog::scan_with`
+  accepts a `ScanRequest` carrying projection, optional predicate, limit and
+  statistics hints, but the default implementation delegates to
+  `Catalog::scan` and the executor evaluates filters in `FilterStream`. The
+  seam is in place so CSV pushdown can be added without breaking existing
+  catalogs.
+- Mmap remains the CSV read path. Files must not be modified or truncated while
+  an engine is open; a buffered fallback is not required until write mode or
+  snapshot isolation is added.
