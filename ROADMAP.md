@@ -67,7 +67,9 @@ numeric boundary tests pass (including exact join keys).
 
 ## Milestone 0.4 - Formats and richer tables
 
-- [ ] Parquet backend behind `Catalog`.
+- [x] Parquet backend behind `Catalog`: directory catalog, schema/nullability
+      mapping, projection pushdown, generated fixture tests and a shared SQL
+      smoke suite compared against CSV.
 - [x] Gzip-compressed CSV (`.csv.gz`), multi-file tables from directories,
       configurable null markers and an optional headerless mode. Stems and
       directory names define table names, parts scan in lexicographic order,
@@ -119,6 +121,13 @@ command; interactive behavior remains optional when input is not a terminal.
   configured-null-marker tables, with statistics covering every part.
   `FilterStream` remains for residual predicates (functions, casts, arithmetic)
   and for catalogs that do not advertise pushdown support.
+- Parquet scans push column projection into the Parquet reader. The default
+  `Catalog::scan_with` delegates to `Catalog::scan`, so predicate, limit and
+  statistics hints are ignored by the Parquet backend and remain executor-side.
+- The Parquet backend decodes through Apache Arrow Rust and supports boolean,
+  signed integers up to 64 bits, unsigned integers up to 32 bits, float/double,
+  UTF-8 and null columns. Timestamp, date, Parquet decimal, binary, `uint64`
+  and nested columns are rejected with a Parquet error.
 - Mmap remains the default plain-CSV read path with a buffered fallback when
   mapping fails, while `.csv.gz` parts are decompressed into memory at open.
   `ReadMode::Buffered` forces buffered reads for plain CSV in tests and
