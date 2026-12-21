@@ -109,8 +109,8 @@ pub enum LogicalPlan {
         /// Indices into the table schema that the scan must produce.
         projection: Vec<usize>,
         /// Filters attached by logical predicate pushdown. The executor
-        /// evaluates them over scanned batches; storage only receives the
-        /// projection.
+        /// forwards supported conjuncts to storage through `ScanRequest` and
+        /// keeps residual predicates in a filter stream above the scan.
         filters: Vec<Expr>,
     },
     /// Filter rows by a predicate.

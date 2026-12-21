@@ -49,9 +49,9 @@ pub enum PhysicalPlan {
         table: String,
         /// Column indices to decode.
         projection: Vec<usize>,
-        /// Logical filters pushed into this scan. The executor evaluates them
-        /// with a filter stream over batches from the catalog; storage itself
-        /// only applies projection pushdown.
+        /// Filters pushed into this scan. The executor translates the
+        /// supported subset into a structured `ScanExpr` hint for storage and
+        /// evaluates any residual filters with a filter stream above the scan.
         filters: Vec<ScalarExpr>,
         /// Output schema.
         schema: Arc<Schema>,

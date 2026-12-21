@@ -1,17 +1,21 @@
 //! A single CSV table and its batch stream.
 
+use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::MultiGzDecoder;
 use memmap2::Mmap;
-use sqlson_types::{Batch, BatchBuilder, DataType, Error, Result, Schema, Value};
+use sqlson_types::{
+    Batch, BatchBuilder, ColumnStatistics, DataType, Error, Field, Result, ScanExpr, ScanPredicate,
+    ScanRequest, Schema, TableStatistics, Value, ValueRef, compare_values,
+};
 
 use crate::CsvOptions;
 use crate::ReadMode;
-use crate::csv::{RecordReader, decode_field, is_null_marker};
+use crate::csv::{RawField, RecordReader, decode_field, is_null_marker};
 use crate::infer::{PartSource, infer_schema_parts};
 
 /// Bytes backing one CSV part, retained for the lifetime of a table and its
@@ -99,6 +103,7 @@ pub struct Table {
     delimiter: u8,
     has_header: bool,
     null_markers: Arc<[String]>,
+    statistics: OnceLock<TableStatistics>,
 }
 
 impl Table {
@@ -167,6 +172,7 @@ impl Table {
             delimiter: options.delimiter,
             has_header: options.has_header,
             null_markers: Arc::from(options.null_markers.as_slice()),
+            statistics: OnceLock::new(),
         })
     }
 
@@ -193,17 +199,124 @@ impl Table {
         &self.schema
     }
 
+    /// Computes and caches row and column statistics for the whole table,
+    /// including every part of a multi-file table.
+    pub fn statistics(&self) -> Result<TableStatistics> {
+        if let Some(statistics) = self.statistics.get() {
+            return Ok(statistics.clone());
+        }
+        let statistics = self.compute_statistics()?;
+        let _ = self.statistics.set(statistics.clone());
+        Ok(statistics)
+    }
+
+    fn compute_statistics(&self) -> Result<TableStatistics> {
+        let mut columns = vec![
+            ColumnStatistics {
+                null_count: 0,
+                min: None,
+                max: None,
+            };
+            self.schema.len()
+        ];
+        let mut row_count = 0;
+        let mut fields = Vec::new();
+        for part in &self.parts {
+            let data = part.data.bytes();
+            let mut reader = RecordReader::at(
+                data,
+                part.start_offset,
+                self.delimiter,
+                &part.path,
+                part.start_line,
+            );
+            while reader.next_record(&mut fields)? {
+                let line = reader.record_line();
+                if fields.len() != self.schema.len() {
+                    let expected_from = if self.has_header {
+                        "header"
+                    } else {
+                        "first record"
+                    };
+                    return Err(Error::csv(
+                        &part.path,
+                        line,
+                        format!(
+                            "expected {} fields from {expected_from}, found {}",
+                            self.schema.len(),
+                            fields.len()
+                        ),
+                    ));
+                }
+                for (index, field) in fields.iter().enumerate() {
+                    let table_field = self.schema.field(index).ok_or_else(|| {
+                        Error::Internal(format!(
+                            "column index {index} is missing from the table schema"
+                        ))
+                    })?;
+                    let value = decode_value(
+                        data,
+                        *field,
+                        table_field,
+                        &part.path,
+                        line,
+                        &self.null_markers,
+                    )?;
+                    let statistics = &mut columns[index];
+                    if value.is_null() {
+                        statistics.null_count += 1;
+                    } else {
+                        update_min_max(statistics, &value)?;
+                    }
+                }
+                row_count += 1;
+            }
+        }
+        Ok(TableStatistics { row_count, columns })
+    }
+
     /// Starts a scan that decodes only `projection`.
     ///
     /// `projection` holds indices into the full schema and must not be empty:
     /// every batch needs at least one column to carry its row count.
     pub fn scan(&self, projection: &[usize]) -> Result<CsvBatchStream> {
-        if projection.is_empty() {
+        self.scan_with(&ScanRequest {
+            projection: projection.to_vec(),
+            ..ScanRequest::default()
+        })
+    }
+
+    /// Starts a scan honoring the projection, predicate, limit and statistics
+    /// hints in `request`.
+    pub fn scan_with(&self, request: &ScanRequest) -> Result<CsvBatchStream> {
+        if request.projection.is_empty() {
             return Err(Error::Internal(
                 "scan projection must contain at least one column".to_string(),
             ));
         }
-        let schema = Arc::new(self.schema.project(projection)?);
+        let schema = Arc::new(self.schema.project(&request.projection)?);
+        let predicate = request
+            .predicate
+            .as_ref()
+            .and_then(ScanPredicate::as_expr)
+            .cloned();
+        if let Some(predicate) = &predicate {
+            predicate.validate_columns(request.projection.len())?;
+        }
+
+        let pruned_by_statistics = if request.statistics {
+            match &predicate {
+                Some(predicate) => self.can_prune_by_statistics(predicate, &request.projection),
+                None => false,
+            }
+        } else {
+            false
+        };
+        let (predicate, remaining) = if pruned_by_statistics {
+            (None, Some(0))
+        } else {
+            (predicate, request.limit)
+        };
         let parts = self
             .parts
             .iter()
@@ -218,13 +331,32 @@ impl Table {
             parts,
             part_index: 0,
             exhausted: false,
-            projection: projection.to_vec(),
+            projection: request.projection.clone(),
             schema,
             table_schema: Arc::clone(&self.schema),
             delimiter: self.delimiter,
             has_header: self.has_header,
             null_markers: Arc::clone(&self.null_markers),
+            predicate,
+            remaining,
         })
+    }
+
+    fn can_prune_by_statistics(&self, predicate: &ScanExpr, projection: &[usize]) -> bool {
+        // Statistics are an optional hint: if they cannot be computed (for
+        // example because an unprojected column has malformed data), fall back
+        // to a normal scan so error behavior matches a non-statistics scan.
+        let Ok(statistics) = self.statistics() else {
+            return false;
+        };
+        let mut projected = Vec::with_capacity(projection.len());
+        for index in projection {
+            let Some(column) = statistics.columns.get(*index) else {
+                return false;
+            };
+            projected.push(column.clone());
+        }
+        !predicate.can_match(statistics.row_count, &projected)
     }
 }
 
@@ -248,20 +380,22 @@ pub struct CsvBatchStream {
     delimiter: u8,
     has_header: bool,
     null_markers: Arc<[String]>,
+    predicate: Option<ScanExpr>,
+    remaining: Option<usize>,
 }
 
 impl Iterator for CsvBatchStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.exhausted {
+        if self.exhausted || self.remaining == Some(0) {
             return None;
         }
         let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
         let mut fields = Vec::new();
         let mut values = Vec::with_capacity(self.projection.len());
 
-        while !builder.is_full() {
+        while !builder.is_full() && self.remaining != Some(0) {
             let Some(part) = self.parts.get_mut(self.part_index) else {
                 break;
             };
@@ -273,7 +407,7 @@ impl Iterator for CsvBatchStream {
             let mut reader =
                 RecordReader::at(data, part.offset, self.delimiter, &part.path, part.line);
             let mut part_done = false;
-            while !builder.is_full() {
+            while !builder.is_full() && self.remaining != Some(0) {
                 match reader.next_record(&mut fields) {
                     Ok(false) => {
                         part_done = true;
@@ -312,35 +446,37 @@ impl Iterator for CsvBatchStream {
                                     "column index {column_index} is missing from the table schema"
                                 ))));
                             };
-                            let text = match decode_field(data, *field) {
-                                Ok(text) => text,
-                                Err(message) => {
+                            match decode_value(
+                                data,
+                                *field,
+                                table_field,
+                                &part.path,
+                                line,
+                                &self.null_markers,
+                            ) {
+                                Ok(value) => values.push(value),
+                                Err(error) => {
                                     self.exhausted = true;
-                                    return Some(Err(Error::csv(&part.path, line, message)));
+                                    return Some(Err(error));
                                 }
-                            };
-                            let value = if is_null_marker(&self.null_markers, text.as_ref()) {
-                                Value::Null
-                            } else if table_field.data_type == DataType::Utf8 {
-                                Value::Utf8(text.into_owned())
-                            } else {
-                                match Value::parse_scalar(&text, table_field.data_type) {
-                                    Ok(value) => value,
-                                    Err(error) => {
-                                        self.exhausted = true;
-                                        return Some(Err(Error::csv(
-                                            &part.path,
-                                            line,
-                                            format!("column '{}': {error}", table_field.name),
-                                        )));
-                                    }
+                            }
+                        }
+                        if let Some(predicate) = &self.predicate {
+                            match predicate.matches(&values) {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(error) => {
+                                    self.exhausted = true;
+                                    return Some(Err(error));
                                 }
-                            };
-                            values.push(value);
+                            }
                         }
                         if let Err(error) = builder.push_row(&values) {
                             self.exhausted = true;
                             return Some(Err(Error::csv(&part.path, line, error.to_string())));
+                        }
+                        if let Some(remaining) = &mut self.remaining {
+                            *remaining -= 1;
                         }
                     }
                     Err(error) => {
@@ -361,6 +497,56 @@ impl Iterator for CsvBatchStream {
         }
         Some(builder.finish())
     }
+}
+
+fn decode_value(
+    data: &[u8],
+    field: RawField,
+    table_field: &Field,
+    path: &Path,
+    line: usize,
+    null_markers: &[String],
+) -> Result<Value> {
+    let text = decode_field(data, field).map_err(|message| Error::csv(path, line, message))?;
+    if is_null_marker(null_markers, text.as_ref()) {
+        Ok(Value::Null)
+    } else if table_field.data_type == DataType::Utf8 {
+        Ok(Value::Utf8(text.into_owned()))
+    } else {
+        Value::parse_scalar(&text, table_field.data_type).map_err(|error| {
+            Error::csv(
+                path,
+                line,
+                format!("column '{}': {error}", table_field.name),
+            )
+        })
+    }
+}
+
+fn update_min_max(statistics: &mut ColumnStatistics, value: &Value) -> Result<()> {
+    match &statistics.min {
+        None => statistics.min = Some(value.clone()),
+        Some(current) => {
+            if matches!(
+                compare_values(ValueRef::from(value), ValueRef::from(current))?,
+                Some(Ordering::Less)
+            ) {
+                statistics.min = Some(value.clone());
+            }
+        }
+    }
+    match &statistics.max {
+        None => statistics.max = Some(value.clone()),
+        Some(current) => {
+            if matches!(
+                compare_values(ValueRef::from(value), ValueRef::from(current))?,
+                Some(Ordering::Greater)
+            ) {
+                statistics.max = Some(value.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A read-only memory mapping retained for as long as it can be read.

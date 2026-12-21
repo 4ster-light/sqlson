@@ -167,7 +167,7 @@ graph TD
     planner["sqlson-planner<br/>logical to physical, logical pushdown, pruning"]
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
-    storage["sqlson-storage<br/>retained mmap CSV with buffered fallback, gzip/multi-file, inference, overrides"]
+    storage["sqlson-storage<br/>retained mmap/buffered CSV, gzip/multi-file, inference, overrides, pushdown, statistics"]
     types["sqlson-types<br/>values, decimals, schema, batches, Catalog trait"]
 
     cli --> facade
@@ -201,12 +201,21 @@ A query goes through four stages:
 4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV scan,
    filter stream, projection, hash join, hash aggregate, distinct, sort, limit.
 
-Predicate pushdown is logical today: the executor builds a `ScanRequest` with
-the projected columns and attaches filters as an opaque predicate hint, then
-calls `Catalog::scan_with`. The default `scan_with` delegates to
-`Catalog::scan` with the projection, and the executor's `FilterStream`
-evaluates filters pushed into a scan. Storage-side predicate, limit and
-statistics pushdown through that seam is tracked in [ROADMAP.md](ROADMAP.md).
+Predicate pushdown starts in the logical optimizer, which attaches `WHERE`
+conjuncts to the earliest scan or join input. Before scanning, the executor
+splits each scan's filters into a dependency-safe `ScanExpr` payload (defined
+in `sqlson-types`, so storage never depends on the planner) for supported
+comparisons, `IS [NOT] NULL` and boolean combinations, and residual predicates
+that stay in `FilterStream`. It sends projection, predicate, limit and
+statistics hints through `Catalog::scan_with`. The default `scan_with`
+delegates to `Catalog::scan` so existing catalogs keep working, and the
+executor retains its own filters and limit for catalogs that do not advertise
+pushdown. `CsvCatalog` evaluates pushed predicates and limits while decoding
+projected rows across every part of a table (mapped, buffered, gzip,
+headerless or with configured null markers), and consults cached row/column
+statistics over all parts when the hint is set to prune scans whose predicate
+cannot match. `FilterStream` still evaluates residual predicates such as
+function calls or arithmetic.
 
 ## Layout
 
@@ -215,7 +224,7 @@ statistics pushdown through that seam is tracked in [ROADMAP.md](ROADMAP.md).
 | `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
-| `sqlson-storage`           | Retained mmap CSV catalog with buffered fallback, gzip/multi-file tables, inference, overrides | types                                     |
+| `sqlson-storage`           | Retained mmap/buffered CSV catalog, gzip/multi-file tables, inference, overrides, pushdown, statistics | types                                     |
 | `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
 | `sqlson-executor`          | Vectorized operators                         | planner, types                            |
 | `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, planner, executor, parser, types |
@@ -313,15 +322,16 @@ Implemented in the current 0.1 line: `SELECT` projections and filters,
 `INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates, aggregates,
 `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the
 scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil`
-and `coalesce`, the `decimal` type with full numeric coercion, and gzip,
-multi-file directory, configurable-null-marker and headerless CSV storage.
+and `coalesce`, the `decimal` type with full numeric coercion, gzip,
+multi-file directory, configurable-null-marker and headerless CSV storage, and
+CSV-side predicate, limit and statistics pushdown through the `ScanRequest`
+seam.
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
 1. Join-order selection.
-2. Parquet backend behind `Catalog`, and storage-side predicate/statistics
-   pushdown through the `ScanRequest` seam.
+2. Parquet backend behind `Catalog`.
 3. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
 4. WAL and a buffer pool for write mode, with read snapshots.
 5. CTEs and subqueries, then correlated subqueries.
