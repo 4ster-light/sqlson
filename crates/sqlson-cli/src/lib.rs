@@ -7,8 +7,11 @@
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod completion;
+mod history;
 mod output;
 mod repl;
+mod terminal;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -16,7 +19,9 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use sqlson::{CsvOptions, Engine, ExecutionResult};
 
+use crate::history::History;
 pub use crate::output::OutputFormat;
+use crate::output::OutputTarget;
 
 /// Query directories of CSV or Parquet files with SQL.
 #[derive(Debug, clap::Parser)]
@@ -46,8 +51,22 @@ pub struct Cli {
     pub query: Option<String>,
 
     /// Result format for one-shot queries and the REPL.
-    #[arg(short, long, value_enum, default_value = "table")]
+    #[arg(
+        short,
+        long,
+        value_enum,
+        default_value = "table",
+        visible_alias = "mode"
+    )]
     pub format: OutputFormat,
+
+    /// Write query output to FILE instead of standard output.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// File used to persist REPL history.
+    #[arg(long, value_name = "FILE")]
+    pub history_file: Option<PathBuf>,
 
     /// Override a column type, for example --type sales.amount=float64.
     #[arg(long = "type", value_name = "TABLE.COLUMN=TYPE")]
@@ -84,7 +103,15 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     let mut out = stdout.lock();
     let stderr = std::io::stderr();
     let mut err = stderr.lock();
-    run_with_streams(cli, &mut out, &mut err, &mut input, interactive)
+    let history_path = resolve_history_path(&cli, interactive);
+    run_with_streams_inner(
+        cli,
+        &mut out,
+        &mut err,
+        &mut input,
+        interactive,
+        history_path,
+    )
 }
 
 /// Runs the CLI with explicit streams.
@@ -92,7 +119,9 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
 /// Explicit streams are treated as non-interactive: the REPL emits no banner
 /// or prompts, because interactivity is a property of the passed stream rather
 /// than of the process standard input. [`run`] enables prompts when process
-/// stdin is a terminal.
+/// stdin is a terminal. History is only persisted when `--history-file` is
+/// passed; [`run`] additionally uses the default history location for
+/// interactive sessions.
 pub fn run_with(
     cli: Cli,
     out: &mut dyn Write,
@@ -108,6 +137,18 @@ fn run_with_streams(
     err: &mut dyn Write,
     input: &mut dyn BufRead,
     interactive: bool,
+) -> anyhow::Result<()> {
+    let history_path = cli.history_file.clone();
+    run_with_streams_inner(cli, out, err, input, interactive, history_path)
+}
+
+fn run_with_streams_inner(
+    cli: Cli,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    input: &mut dyn BufRead,
+    interactive: bool,
+    history_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let engine = if cli.parquet {
         if cli.delimiter.is_some()
@@ -126,24 +167,88 @@ fn run_with_streams(
     }
     .with_context(|| format!("failed to open {}", cli.directory.display()))?;
 
+    let mut target = match &cli.output {
+        Some(path) => OutputTarget::file(path.clone()),
+        None => OutputTarget::stdout(),
+    };
+    let write_context = match &cli.output {
+        Some(path) => format!("failed to write {}", path.display()),
+        None => "failed to write output".to_string(),
+    };
+
     if let Some(query) = &cli.query {
         if cli.explain {
             let plan = engine.explain(query)?;
-            writeln!(out, "{plan}")?;
+            target
+                .write_text(out, &plan)
+                .with_context(|| write_context.clone())?;
         } else {
             match engine.execute(query)? {
                 ExecutionResult::Query(result) => {
-                    output::write_result(out, &result, cli.format)?;
+                    target
+                        .write_result(out, &result, cli.format)
+                        .with_context(|| write_context.clone())?;
                 }
                 ExecutionResult::Write { rows_affected } => {
-                    writeln!(out, "{rows_affected} row(s) affected")?;
+                    target
+                        .write_text(out, &format!("{rows_affected} row(s) affected"))
+                        .with_context(|| write_context.clone())?;
                 }
             }
         }
         return Ok(());
     }
 
-    repl::run(&engine, cli.format, out, err, input, interactive)
+    let (history, history_error) = History::load(history_path);
+    if let Some(error) = history_error {
+        writeln!(err, "warning: could not read history: {error}")?;
+    }
+    let terminal = interactive && cfg!(unix);
+    repl::run(
+        &engine,
+        repl::ReplOptions {
+            format: cli.format,
+            output: target,
+            history,
+            interactive,
+            terminal,
+        },
+        out,
+        err,
+        input,
+    )
+}
+
+fn resolve_history_path(cli: &Cli, interactive: bool) -> Option<PathBuf> {
+    if let Some(path) = &cli.history_file {
+        return Some(path.clone());
+    }
+    if !interactive {
+        return None;
+    }
+    default_history_path()
+}
+
+fn default_history_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SQLSON_HISTORY") {
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        if !state.is_empty() {
+            return Some(PathBuf::from(state).join("sqlson").join("history"));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("sqlson")
+                .join("history")
+        })
 }
 
 fn build_options(cli: &Cli) -> anyhow::Result<CsvOptions> {
@@ -227,6 +332,22 @@ mod tests {
         )
     }
 
+    fn run_repl(directory: &tempfile::TempDir, args: &[&str], input: &str) -> (String, String) {
+        let cli = Cli::parse_from(
+            std::iter::once("sqlson")
+                .chain([directory.path().to_str().unwrap()])
+                .chain(args.iter().copied()),
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut cursor = Cursor::new(input.as_bytes().to_vec());
+        run_with(cli, &mut out, &mut err, &mut cursor).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
     #[test]
     fn runs_a_query_with_csv_output() {
         let directory = fixture();
@@ -252,6 +373,20 @@ mod tests {
             "json",
         ]);
         assert!(out.contains("\"n\": 3"), "{out}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn mode_flag_alias_selects_the_output_format() {
+        let directory = fixture();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region FROM sales ORDER BY region",
+            "--mode",
+            "csv",
+        ]);
+        assert_eq!(out, "region\neast\nnorth\nsouth\n");
         assert!(err.is_empty(), "{err}");
     }
 
@@ -345,6 +480,45 @@ mod tests {
             serde_json::Value::String("south".to_string())
         );
         assert_eq!(value[0]["r_2"].as_f64(), Some(7.0));
+    }
+
+    #[test]
+    fn one_shot_output_flag_writes_to_a_file() {
+        let directory = fixture();
+        let output_path = directory.path().join("result.csv");
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region FROM sales ORDER BY region",
+            "-f",
+            "csv",
+            "-o",
+            output_path.to_str().unwrap(),
+        ]);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&output_path).unwrap(),
+            "region\neast\nnorth\nsouth\n"
+        );
+    }
+
+    #[test]
+    fn one_shot_output_flag_writes_explain_output_to_a_file() {
+        let directory = fixture();
+        let output_path = directory.path().join("plan.txt");
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT region FROM sales",
+            "--explain",
+            "-o",
+            output_path.to_str().unwrap(),
+        ]);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.is_empty(), "{err}");
+        let plan = std::fs::read_to_string(&output_path).unwrap();
+        assert!(plan.contains("Scan sales"), "{plan}");
     }
 
     #[test]
@@ -536,5 +710,174 @@ mod tests {
         assert!(out.contains("added"), "{out}");
         assert!(out.contains("north"), "{out}");
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    }
+
+    #[test]
+    fn mode_command_switches_formats_and_reports_current_mode() {
+        let directory = fixture();
+        let input = "\
+.mode csv
+SELECT region FROM sales ORDER BY region;
+.mode json
+SELECT count(*) AS n FROM sales;
+.mode
+.mode nope
+.mode
+.mode table
+SELECT region FROM sales ORDER BY region LIMIT 1;
+.quit
+";
+        let (out, err) = run_repl(&directory, &[], input);
+        assert!(out.contains("region\neast\nnorth\nsouth\n"), "{out}");
+        assert!(out.contains("\"n\": 3"), "{out}");
+        assert_eq!(out.matches("json\n").count(), 2, "{out}");
+        assert!(out.contains("region\n------\neast"), "{out}");
+        assert!(
+            err.contains("unknown mode 'nope'"),
+            "expected invalid mode error, got {err}"
+        );
+    }
+
+    #[test]
+    fn output_command_redirects_and_resets_query_results() {
+        let directory = fixture();
+        let output_path = directory.path().join("repl-results.csv");
+        let input = format!(
+            "\
+.mode csv
+.output {}
+SELECT region FROM sales ORDER BY region LIMIT 1;
+SELECT region FROM sales ORDER BY region DESC LIMIT 1;
+.output
+.output stdout
+SELECT count(*) AS n FROM sales;
+.quit
+",
+            output_path.display()
+        );
+        let (out, err) = run_repl(&directory, &[], &input);
+        assert!(err.is_empty(), "{err}");
+        assert!(
+            out.contains(output_path.to_str().unwrap()),
+            "expected .output to print the current destination: {out}"
+        );
+        assert!(out.contains("n\n3"), "{out}");
+        assert!(!out.contains("east\nsouth"), "{out}");
+        let written = std::fs::read_to_string(&output_path).unwrap();
+        assert_eq!(written, "region\neast\nregion\nsouth\n");
+    }
+
+    #[test]
+    fn output_command_redirects_write_responses() {
+        let directory = fixture();
+        let output_path = directory.path().join("repl-write.txt");
+        let input = format!(
+            "\
+.output {}
+CREATE TABLE repl_out AS SELECT region FROM sales LIMIT 1;
+.output stdout
+SELECT region FROM repl_out;
+.quit
+",
+            output_path.display()
+        );
+        let (out, err) = run_repl(&directory, &[], &input);
+        assert!(err.is_empty(), "{err}");
+        assert!(out.contains("north"), "{out}");
+        assert!(!out.contains("row(s) affected"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&output_path).unwrap(),
+            "1 row(s) affected\n"
+        );
+    }
+
+    #[test]
+    fn history_file_records_commands_and_statements() {
+        let directory = fixture();
+        let history_path = directory.path().join("state").join("history");
+        let args = ["--history-file", history_path.to_str().unwrap()];
+        let input = "\
+.mode csv
+SELECT region
+  FROM sales
+  ORDER BY region
+  LIMIT 1;
+.quit
+";
+        let (out, err) = run_repl(&directory, &args, input);
+        assert!(err.is_empty(), "{err}");
+        assert!(out.contains("region\neast"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(&history_path).unwrap(),
+            ".mode csv\nSELECT region FROM sales ORDER BY region LIMIT 1;\n"
+        );
+
+        // Running again loads the existing history and does not duplicate a
+        // consecutive identical statement.
+        let (_, err) = run_repl(
+            &directory,
+            &args,
+            "SELECT region FROM sales ORDER BY region LIMIT 1;\n.quit\n",
+        );
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&history_path).unwrap(),
+            ".mode csv\nSELECT region FROM sales ORDER BY region LIMIT 1;\n"
+        );
+    }
+
+    #[test]
+    fn non_interactive_repl_does_not_write_history_without_a_flag() {
+        let directory = fixture();
+        let cli = Cli::parse_from(["sqlson", directory.path().to_str().unwrap()]);
+        assert!(resolve_history_path(&cli, false).is_none());
+
+        let input = "SELECT count(*) AS n FROM sales;\n.quit\n";
+        let (out, err) = run_repl(&directory, &["-f", "csv"], input);
+        assert!(out.contains("n\n3"), "{out}");
+        assert!(err.is_empty(), "{err}");
+        assert!(!directory.path().join(".sqlson_history").exists());
+        assert!(!directory.path().join("history").exists());
+    }
+
+    #[test]
+    fn one_shot_output_flag_handles_decimal_results_and_write_responses() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("prices.csv"),
+            "v\n123456789012345678901234567890.123456\n",
+        )
+        .unwrap();
+        let query_path = directory.path().join("result.csv");
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT v FROM prices",
+            "-f",
+            "csv",
+            "-o",
+            query_path.to_str().unwrap(),
+        ]);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&query_path).unwrap(),
+            "v\n123456789012345678901234567890.123456\n"
+        );
+
+        let write_path = directory.path().join("write.txt");
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "CREATE TABLE prices_copy AS SELECT v FROM prices",
+            "-o",
+            write_path.to_str().unwrap(),
+        ]);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&write_path).unwrap(),
+            "1 row(s) affected\n"
+        );
     }
 }

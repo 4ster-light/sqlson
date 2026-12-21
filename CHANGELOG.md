@@ -100,6 +100,14 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   build-size/radix-partition hint alongside join-order build-side selection.
 - End-to-end vectorized execution tests and a dependency-free `vectorized`
   benchmark target in `sqlson-integration-tests`.
+- CLI quality-of-life features: file-backed REPL history with history navigation
+  (`--history-file`, `SQLSON_HISTORY`, and an XDG state default for interactive
+  sessions), tab completion for SQL keywords, functions, table names, dot
+  commands and `.mode` arguments, `.mode [table|csv|json]` (plus a `--mode`
+  alias for `--format`), one-shot `-o/--output FILE`, and REPL
+  `.output [FILE|stdout]` redirection with append-within-session semantics.
+- CLI and integration tests covering non-interactive invocation, `.mode`,
+  `.output`, `--output`, `--history-file`, completion, history and help output.
 - Parser expression-nesting depth limit and expression-node budget with tests,
   preventing stack overflow from deeply nested parentheses, unary operators,
   casts, functions and long flat binary chains.
@@ -191,6 +199,12 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Documentation now covers write statements, `.sqlson` durability and recovery
   guarantees, buffer pool and snapshots, root-CSV overlay semantics and
   remaining single-writer/WAL-compaction limits.
+- Interactive REPL input now uses a minimal raw-mode line editor on Unix
+  (scoped `libc` termios handling; `libc` was already in the lockfile) while
+  non-terminal input keeps plain line reads with no prompts or banner. History
+  persistence is only enabled for interactive sessions or when a history file is
+  configured explicitly, and completion is only active in the interactive
+  terminal editor.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
 - The executor fuses filtered scans and `Filter` nodes feeding a `Project`
