@@ -24,12 +24,13 @@ pub use crate::output::OutputFormat;
     name = "sqlson",
     version,
     about = "Query directories of CSV files with SQL",
-    long_about = "Runs SQL SELECT statements directly over the .csv files in a directory. \
+    long_about = "Runs SQL SELECT statements directly over the .csv and .csv.gz files in a directory. \
                   There is no server and no loading step: point it at a directory and query \
-                  the files as tables named after the file stems."
+                  the files as tables named after the file stems, or subdirectories of CSV \
+                  files as multi-file tables named after the directory."
 )]
 pub struct Cli {
-    /// Directory containing the CSV files.
+    /// Directory containing CSV files and multi-file table directories.
     #[arg(value_name = "DIRECTORY", default_value = ".")]
     pub directory: PathBuf,
 
@@ -52,6 +53,15 @@ pub struct Cli {
     /// Number of rows sampled when inferring column types.
     #[arg(long, value_name = "ROWS")]
     pub sample_rows: Option<usize>,
+
+    /// Treat each CSV file as headerless; columns are named column1, column2, ...
+    #[arg(long)]
+    pub headerless: bool,
+
+    /// Additional field value treated as SQL NULL (repeatable). Empty fields
+    /// are treated as NULL by default.
+    #[arg(long = "null-marker", value_name = "TEXT")]
+    pub null_markers: Vec<String>,
 
     /// Print the physical plan instead of running the query.
     #[arg(long)]
@@ -111,7 +121,7 @@ fn run_with_streams(
 }
 
 fn build_options(cli: &Cli) -> anyhow::Result<CsvOptions> {
-    let mut options = CsvOptions::default();
+    let mut options = CsvOptions::default().with_header(!cli.headerless);
     if let Some(delimiter) = &cli.delimiter {
         match delimiter.as_bytes() {
             [byte] => options.delimiter = *byte,
@@ -123,6 +133,11 @@ fn build_options(cli: &Cli) -> anyhow::Result<CsvOptions> {
     }
     for spec in &cli.types {
         options.overrides.insert_spec(spec)?;
+    }
+    for marker in &cli.null_markers {
+        if !options.null_markers.contains(marker) {
+            options.null_markers.push(marker.clone());
+        }
     }
     Ok(options)
 }
@@ -299,6 +314,62 @@ mod tests {
         assert!(out.contains("for commands"), "{out}");
         assert!(out.contains("sqlson>"), "{out}");
         assert!(err.is_empty());
+    }
+
+    fn gzip_bytes(text: &str) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn supports_headerless_and_null_marker_options() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("events.csv"), "1,NULL\n2,north\n").unwrap();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT column1, column2 FROM events ORDER BY column1",
+            "-f",
+            "csv",
+            "--headerless",
+            "--null-marker",
+            "NULL",
+        ]);
+        assert_eq!(out, "column1,column2\n1,\n2,north\n");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn queries_gzip_and_multi_file_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("sales.csv.gz"),
+            gzip_bytes("region,amount\nnorth,10\nsouth,7\n"),
+        )
+        .unwrap();
+        let north = directory.path().join("north");
+        std::fs::create_dir(&north).unwrap();
+        std::fs::write(north.join("part-1.csv"), "region,manager\nnorth,ada\n").unwrap();
+        std::fs::write(
+            north.join("part-2.csv.gz"),
+            gzip_bytes("region,manager\nsouth,grace\n"),
+        )
+        .unwrap();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT s.region, n.manager FROM sales s JOIN north n ON s.region = n.region \
+             ORDER BY s.region",
+            "-f",
+            "csv",
+        ]);
+        assert_eq!(out, "region,manager\nnorth,ada\nsouth,grace\n");
+        assert!(err.is_empty(), "{err}");
     }
 
     #[test]

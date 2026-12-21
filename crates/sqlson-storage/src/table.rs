@@ -1,61 +1,190 @@
 //! A single CSV table and its batch stream.
 
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use flate2::read::MultiGzDecoder;
 use memmap2::Mmap;
 use sqlson_types::{Batch, BatchBuilder, DataType, Error, Result, Schema, Value};
 
-use crate::csv::{RecordReader, decode_field};
-use crate::infer::infer_schema;
-use crate::{CsvOptions, ReadMode};
+use crate::CsvOptions;
+use crate::ReadMode;
+use crate::csv::{RecordReader, decode_field, is_null_marker};
+use crate::infer::{PartSource, infer_schema_parts};
 
-/// One CSV file exposed as a table.
+/// Bytes backing one CSV part, retained for the lifetime of a table and its
+/// scan streams.
+///
+/// Plain `.csv` files are memory-mapped by default; when mapping fails or
+/// [`ReadMode::Buffered`] is selected, their bytes are read into memory.
+/// Gzip-compressed `.csv.gz` files are always decompressed into memory.
+#[derive(Debug)]
+pub(crate) enum TableData {
+    /// Read-only mapping of a plain `.csv` file.
+    Mapped(MappedFile),
+    /// In-memory bytes: read fallback, forced buffered mode or decompressed
+    /// gzip data.
+    Buffered(Vec<u8>),
+}
+
+impl TableData {
+    fn open(path: &Path, mode: ReadMode) -> Result<Self> {
+        if is_gzip_path(path) {
+            Self::open_gzip(path)
+        } else {
+            Self::open_with(path, mode, MappedFile::open)
+        }
+    }
+
+    fn open_with(
+        path: &Path,
+        mode: ReadMode,
+        map: impl FnOnce(&Path) -> Result<MappedFile>,
+    ) -> Result<Self> {
+        match mode {
+            ReadMode::Buffered => Self::read(path),
+            ReadMode::Auto => match map(path) {
+                Ok(mapped) => Ok(Self::Mapped(mapped)),
+                Err(_) => Self::read(path),
+            },
+        }
+    }
+
+    fn open_gzip(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|error| Error::io(path, error))?;
+        let mut decoder = MultiGzDecoder::new(BufReader::new(file));
+        let mut bytes = Vec::new();
+        decoder
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::io(path, error))?;
+        Ok(Self::Buffered(bytes))
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        std::fs::read(path)
+            .map(Self::Buffered)
+            .map_err(|error| Error::io(path, error))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(mapped) => mapped.bytes(),
+            Self::Buffered(bytes) => bytes,
+        }
+    }
+}
+
+fn is_gzip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
+}
+
+#[derive(Debug)]
+struct TablePart {
+    path: PathBuf,
+    data: Arc<TableData>,
+    start_offset: usize,
+    start_line: usize,
+}
+
+/// One CSV file, or one group of CSV files, exposed as a table.
 #[derive(Debug)]
 pub struct Table {
     name: String,
-    path: PathBuf,
+    parts: Vec<TablePart>,
     schema: Arc<Schema>,
-    data: Arc<TableData>,
     delimiter: u8,
+    has_header: bool,
+    null_markers: Arc<[String]>,
 }
 
 impl Table {
-    /// Opens `path`, maps it read-only and infers its schema.
+    /// Opens `path`, maps or decompresses it and infers its schema.
     ///
-    /// If the mapping cannot be created, the file is read into memory instead
-    /// and served through the same scan interface. The mapping or buffer is
-    /// kept for the lifetime of the table and shared with every scan stream,
-    /// so a scan never reads through a mapping that was dropped.
+    /// Plain `.csv` files are memory-mapped by default; if the mapping cannot
+    /// be created (or [`ReadMode::Buffered`] is selected) the file is read into
+    /// memory instead and served through the same scan interface. `.gz` files
+    /// are decompressed into memory when the table opens. The mapping or
+    /// buffer is kept for the lifetime of the table and shared with every scan
+    /// stream, so a scan never reads through a mapping that was dropped.
     pub fn open(
         path: impl Into<PathBuf>,
         name: impl Into<String>,
         options: &CsvOptions,
     ) -> Result<Self> {
-        let path = path.into();
+        Self::open_files(name, &[path.into()], options)
+    }
+
+    /// Opens one or more CSV parts as one logical table.
+    ///
+    /// Parts are scanned in the order given. When headers are enabled every
+    /// part must have the same header; when headerless every part must have
+    /// the same number of fields as the first record. Schema inference samples
+    /// up to [`CsvOptions::sample_rows`] records across the parts in order.
+    pub fn open_files(
+        name: impl Into<String>,
+        paths: &[PathBuf],
+        options: &CsvOptions,
+    ) -> Result<Self> {
         let name = name.into();
-        let data = Arc::new(TableData::open(&path, options.read_mode)?);
-        let schema = Arc::new(infer_schema(&path, &name, data.bytes(), options)?);
+        if paths.is_empty() {
+            return Err(Error::Internal(format!(
+                "table '{name}' requires at least one CSV file"
+            )));
+        }
+        let mut opened = Vec::with_capacity(paths.len());
+        for path in paths {
+            opened.push((
+                path.clone(),
+                Arc::new(TableData::open(path, options.read_mode)?),
+            ));
+        }
+        let sources: Vec<PartSource<'_>> = opened
+            .iter()
+            .map(|(path, data)| PartSource {
+                path: path.as_path(),
+                data: data.bytes(),
+            })
+            .collect();
+        let inferred = infer_schema_parts(&name, &sources, options)?;
+        let parts = opened
+            .into_iter()
+            .zip(inferred.starts)
+            .map(|((path, data), start)| TablePart {
+                path,
+                data,
+                start_offset: start.offset,
+                start_line: start.line,
+            })
+            .collect();
         Ok(Self {
             name,
-            path,
-            schema,
-            data,
+            parts,
+            schema: Arc::new(inferred.schema),
             delimiter: options.delimiter,
+            has_header: options.has_header,
+            null_markers: Arc::from(options.null_markers.as_slice()),
         })
     }
 
-    /// Table name, derived from the file stem.
+    /// Table name, derived from the file stem or multi-file directory name.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Path of the backing file.
+    /// Path of the first backing file.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.parts[0].path
+    }
+
+    /// Paths of all backing files in scan order.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.parts.iter().map(|part| part.path.as_path())
     }
 
     /// Full, unprojected schema.
@@ -75,180 +204,162 @@ impl Table {
             ));
         }
         let schema = Arc::new(self.schema.project(projection)?);
-        let data = Arc::clone(&self.data);
-        let (offset, line) = {
-            let mut reader = RecordReader::new(data.bytes(), self.delimiter, &self.path);
-            let mut header = Vec::new();
-            if !reader.next_record(&mut header)? {
-                return Err(Error::csv(
-                    &self.path,
-                    1,
-                    "file is empty; a header row is required",
-                ));
-            }
-            (reader.position(), reader.line())
-        };
+        let parts = self
+            .parts
+            .iter()
+            .map(|part| ScanPart {
+                path: part.path.clone(),
+                data: Arc::clone(&part.data),
+                offset: part.start_offset,
+                line: part.start_line,
+            })
+            .collect();
         Ok(CsvBatchStream {
-            path: self.path.clone(),
-            data,
-            offset,
-            line,
+            parts,
+            part_index: 0,
+            exhausted: false,
             projection: projection.to_vec(),
             schema,
             table_schema: Arc::clone(&self.schema),
             delimiter: self.delimiter,
+            has_header: self.has_header,
+            null_markers: Arc::clone(&self.null_markers),
         })
     }
+}
+
+#[derive(Debug)]
+struct ScanPart {
+    path: PathBuf,
+    data: Arc<TableData>,
+    offset: usize,
+    line: usize,
 }
 
 /// Batches decoded from one CSV table scan.
 #[derive(Debug)]
 pub struct CsvBatchStream {
-    path: PathBuf,
-    data: Arc<TableData>,
-    offset: usize,
-    line: usize,
+    parts: Vec<ScanPart>,
+    part_index: usize,
+    exhausted: bool,
     projection: Vec<usize>,
     schema: Arc<Schema>,
     table_schema: Arc<Schema>,
     delimiter: u8,
+    has_header: bool,
+    null_markers: Arc<[String]>,
 }
 
 impl Iterator for CsvBatchStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let data = self.data.bytes();
-        if self.offset >= data.len() {
+        if self.exhausted {
             return None;
         }
-        let mut reader = RecordReader::at(data, self.offset, self.delimiter, &self.path, self.line);
         let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
         let mut fields = Vec::new();
         let mut values = Vec::with_capacity(self.projection.len());
 
         while !builder.is_full() {
-            match reader.next_record(&mut fields) {
-                Ok(false) => break,
-                Ok(true) => {
-                    let line = reader.record_line();
-                    if fields.len() != self.table_schema.len() {
-                        self.offset = data.len();
-                        return Some(Err(Error::csv(
-                            &self.path,
-                            line,
-                            format!(
-                                "expected {} fields from header, found {}",
-                                self.table_schema.len(),
-                                fields.len()
-                            ),
-                        )));
+            let Some(part) = self.parts.get_mut(self.part_index) else {
+                break;
+            };
+            let data = part.data.bytes();
+            if part.offset >= data.len() {
+                self.part_index += 1;
+                continue;
+            }
+            let mut reader =
+                RecordReader::at(data, part.offset, self.delimiter, &part.path, part.line);
+            let mut part_done = false;
+            while !builder.is_full() {
+                match reader.next_record(&mut fields) {
+                    Ok(false) => {
+                        part_done = true;
+                        break;
                     }
-                    values.clear();
-                    for column_index in &self.projection {
-                        let Some(field) = fields.get(*column_index) else {
-                            self.offset = data.len();
-                            return Some(Err(Error::Internal(format!(
-                                "column index {column_index} is missing from the scan schema"
-                            ))));
-                        };
-                        let Some(table_field) = self.table_schema.field(*column_index) else {
-                            self.offset = data.len();
-                            return Some(Err(Error::Internal(format!(
-                                "column index {column_index} is missing from the table schema"
-                            ))));
-                        };
-                        let text = match decode_field(data, *field) {
-                            Ok(text) => text,
-                            Err(message) => {
-                                self.offset = data.len();
-                                return Some(Err(Error::csv(&self.path, line, message)));
-                            }
-                        };
-                        let value = if text.is_empty() {
-                            Value::Null
-                        } else if table_field.data_type == DataType::Utf8 {
-                            Value::Utf8(text.into_owned())
-                        } else {
-                            match Value::parse_scalar(&text, table_field.data_type) {
-                                Ok(value) => value,
-                                Err(error) => {
-                                    self.offset = data.len();
-                                    return Some(Err(Error::csv(
-                                        &self.path,
-                                        line,
-                                        format!("column '{}': {error}", table_field.name),
-                                    )));
+                    Ok(true) => {
+                        let line = reader.record_line();
+                        if fields.len() != self.table_schema.len() {
+                            self.exhausted = true;
+                            let expected_from = if self.has_header {
+                                "header"
+                            } else {
+                                "first record"
+                            };
+                            return Some(Err(Error::csv(
+                                &part.path,
+                                line,
+                                format!(
+                                    "expected {} fields from {expected_from}, found {}",
+                                    self.table_schema.len(),
+                                    fields.len()
+                                ),
+                            )));
+                        }
+                        values.clear();
+                        for column_index in &self.projection {
+                            let Some(field) = fields.get(*column_index) else {
+                                self.exhausted = true;
+                                return Some(Err(Error::Internal(format!(
+                                    "column index {column_index} is missing from the scan schema"
+                                ))));
+                            };
+                            let Some(table_field) = self.table_schema.field(*column_index) else {
+                                self.exhausted = true;
+                                return Some(Err(Error::Internal(format!(
+                                    "column index {column_index} is missing from the table schema"
+                                ))));
+                            };
+                            let text = match decode_field(data, *field) {
+                                Ok(text) => text,
+                                Err(message) => {
+                                    self.exhausted = true;
+                                    return Some(Err(Error::csv(&part.path, line, message)));
                                 }
-                            }
-                        };
-                        values.push(value);
+                            };
+                            let value = if is_null_marker(&self.null_markers, text.as_ref()) {
+                                Value::Null
+                            } else if table_field.data_type == DataType::Utf8 {
+                                Value::Utf8(text.into_owned())
+                            } else {
+                                match Value::parse_scalar(&text, table_field.data_type) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        self.exhausted = true;
+                                        return Some(Err(Error::csv(
+                                            &part.path,
+                                            line,
+                                            format!("column '{}': {error}", table_field.name),
+                                        )));
+                                    }
+                                }
+                            };
+                            values.push(value);
+                        }
+                        if let Err(error) = builder.push_row(&values) {
+                            self.exhausted = true;
+                            return Some(Err(Error::csv(&part.path, line, error.to_string())));
+                        }
                     }
-                    if let Err(error) = builder.push_row(&values) {
-                        self.offset = data.len();
-                        return Some(Err(Error::csv(
-                            &self.path,
-                            reader.record_line(),
-                            error.to_string(),
-                        )));
+                    Err(error) => {
+                        self.exhausted = true;
+                        return Some(Err(error));
                     }
                 }
-                Err(error) => {
-                    self.offset = data.len();
-                    return Some(Err(error));
-                }
+            }
+            part.offset = reader.position();
+            part.line = reader.line();
+            if part_done {
+                self.part_index += 1;
             }
         }
 
-        self.offset = reader.position();
-        self.line = reader.line();
         if builder.is_empty() {
             return None;
         }
         Some(builder.finish())
-    }
-}
-
-/// File contents retained for the lifetime of a table and its scan streams.
-///
-/// Memory mapping is attempted by default; when it fails the file is read into
-/// memory. [`ReadMode::Buffered`] bypasses mapping entirely.
-#[derive(Debug)]
-pub(crate) enum TableData {
-    Mapped(MappedFile),
-    Buffered(Vec<u8>),
-}
-
-impl TableData {
-    fn open(path: &Path, mode: ReadMode) -> Result<Self> {
-        Self::open_with(path, mode, MappedFile::open)
-    }
-
-    fn open_with(
-        path: &Path,
-        mode: ReadMode,
-        map: impl FnOnce(&Path) -> Result<MappedFile>,
-    ) -> Result<Self> {
-        match mode {
-            ReadMode::Buffered => Self::read(path),
-            ReadMode::Auto => match map(path) {
-                Ok(mapped) => Ok(Self::Mapped(mapped)),
-                Err(_) => Self::read(path),
-            },
-        }
-    }
-
-    fn read(path: &Path) -> Result<Self> {
-        std::fs::read(path)
-            .map(Self::Buffered)
-            .map_err(|error| Error::io(path, error))
-    }
-
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Mapped(mapped) => mapped.bytes(),
-            Self::Buffered(bytes) => bytes,
-        }
     }
 }
 
@@ -289,6 +400,10 @@ mod tests {
 
     use std::cell::Cell;
     use std::io;
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     use super::*;
 
@@ -296,6 +411,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("table.csv");
         std::fs::write(&path, contents).unwrap();
+        (directory, path)
+    }
+
+    fn gzip_fixture(contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("table.csv.gz");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(contents).unwrap();
+        std::fs::write(&path, encoder.finish().unwrap()).unwrap();
         (directory, path)
     }
 
@@ -336,5 +460,16 @@ mod tests {
         let data = TableData::open(&path, ReadMode::Auto).unwrap();
         assert!(matches!(data, TableData::Mapped(_)));
         assert_eq!(data.bytes(), contents);
+    }
+
+    #[test]
+    fn gzip_files_are_always_decompressed_into_buffered_bytes() {
+        let contents = b"a,b\n1,2\n";
+        let (_directory, path) = gzip_fixture(contents);
+        for mode in [ReadMode::Auto, ReadMode::Buffered] {
+            let data = TableData::open(&path, mode).unwrap();
+            assert!(matches!(data, TableData::Buffered(_)));
+            assert_eq!(data.bytes(), contents);
+        }
     }
 }

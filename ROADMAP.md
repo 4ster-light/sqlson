@@ -66,8 +66,11 @@ numeric boundary tests pass (including exact join keys).
 ## Milestone 0.4 - Formats and richer tables
 
 - [ ] Parquet backend behind `Catalog`.
-- [ ] Gzip-compressed CSV, multi-file tables, configurable null markers and an
-      optional headerless mode.
+- [x] Gzip-compressed CSV (`.csv.gz`), multi-file tables from directories,
+      configurable null markers and an optional headerless mode. Stems and
+      directory names define table names, parts scan in lexicographic order,
+      null markers match decoded fields exactly, and headerless columns are
+      named `column1`, `column2`, ...; see the README CSV conventions.
 - [ ] Join-order selection.
 - [x] Decimal type with full numeric coercion: scaled `i128` values with
       38-digit precision and 18-digit scale, decimal literal and CSV text
@@ -114,8 +117,9 @@ command; interactive behavior remains optional when input is not a terminal.
   `Catalog::scan` and the executor evaluates filters in `FilterStream`. The
   seam is in place so CSV pushdown can be added without breaking existing
   catalogs.
-- Mmap remains the default CSV read path with a buffered fallback when mapping
-  fails. `ReadMode::Buffered` forces buffered reads for tests and environments
-  where mapping is unavailable. Files must still not be modified or truncated
-  while an engine is open; buffered mode is not a snapshot-isolation mechanism
-  for write mode.
+- Mmap remains the default plain-CSV read path with a buffered fallback when
+  mapping fails, while `.csv.gz` parts are decompressed into memory at open.
+  `ReadMode::Buffered` forces buffered reads for plain CSV in tests and
+  environments where mapping is unavailable. Plain files must still not be
+  modified or truncated while an engine is open; buffered mode is not a
+  snapshot-isolation mechanism for write mode.
