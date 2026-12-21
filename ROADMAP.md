@@ -116,12 +116,27 @@ under deferred notes.
       tables in `FROM` with aliases and optional column lists.
 - [x] Scalar, `IN` and `EXISTS` expression subqueries, including correlated
       subqueries, nested correlation and SQL null semantics.
-- [ ] Selection vectors and late materialization, string dictionaries,
-      parallel morsel-driven execution, radix joins and statistics.
+- [x] Selection vectors and late materialization for filtered projections.
+      `SelectionVector` and optional gathers live in `sqlson-types`; the
+      executor fuses a filtered scan or `Filter` with its `Project` so
+      predicate-only columns are never copied for rejected rows.
+- [x] String dictionaries for text join keys, grouping and `DISTINCT`, backed
+      by `StringDictionary` in `sqlson-types`.
+- [ ] Parallel morsel-driven execution.
+- [x] Radix-partitioned hash joins over a columnar build side, with
+      dictionary-encoded text keys, exact numeric/decimal key equality and
+      preserved probe/build row order.
+- [x] Table and per-column statistics (`TableStatistics`,
+      `ColumnStatistics`, `Catalog::table_statistics`) computed lazily and
+      cached by the CSV catalog; join-order selection uses them in the planner
+      and the executor consumes row counts as a join build-size/radix hint.
 
 Acceptance criteria: subquery results match equivalent flattened queries on the
-integration fixtures; benchmarks show measured improvements without changing
-query results.
+integration fixtures; vectorized execution is covered by
+`crates/sqlson-integration-tests/tests/vectorized.rs` and the benchmark
+`cargo bench -p sqlson-integration-tests --bench vectorized`; benchmarks show
+measured improvements without changing query results. Parallel execution and
+planner cost decisions remain open for this milestone.
 
 ## Milestone 0.7 - CLI quality of life
 
@@ -132,6 +147,14 @@ command; interactive behavior remains optional when input is not a terminal.
 
 ## Deferred notes
 
+- Parallel morsel-driven execution is not implemented yet; operators still run
+  on a single thread. Selection vectors, dictionary-encoded keys, radix
+  partitioning and statistics are in place so partitioning and worker-local
+  hash tables can be added without changing query semantics.
+- Execution uses exact cached statistics row counts as join-order estimates
+  and as a join build-size/radix hint; finer predicate selectivity and cost
+  decisions remain future work. Storage-side CSV predicate, limit and
+  statistics pushdown is implemented as documented above.
 - CSV scan pushdown is implemented for comparisons, `IS [NOT] NULL`, boolean
   combinations, limits and statistics hints through `ScanRequest`/`ScanExpr`
   across single-file, multi-part, gzip/buffered, headerless and

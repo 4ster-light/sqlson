@@ -314,17 +314,7 @@ impl Value {
     /// representable `±2^53` range are never rounded to match a float key.
     #[must_use]
     pub fn to_key(&self) -> Key {
-        match self {
-            Self::Null => Key::Null,
-            Self::Boolean(value) => Key::Boolean(*value),
-            Self::Int64(value) => Key::Int64(*value),
-            Self::Float64(value) => Key::Float64(canonical_float_bits(*value)),
-            Self::Decimal(value) => {
-                let (mantissa, scale) = value.canonical_parts();
-                Key::Decimal { mantissa, scale }
-            }
-            Self::Utf8(value) => Key::Utf8(value.as_str().into()),
-        }
+        ValueRef::from(self).to_key()
     }
 }
 
@@ -356,6 +346,22 @@ impl ValueRef<'_> {
             Self::Float64(_) => DataType::Float64,
             Self::Decimal(_) => DataType::Decimal,
             Self::Utf8(_) => DataType::Utf8,
+        }
+    }
+
+    /// A hashable representation of this borrowed value.
+    #[must_use]
+    pub fn to_key(self) -> Key {
+        match self {
+            Self::Null => Key::Null,
+            Self::Boolean(value) => Key::Boolean(value),
+            Self::Int64(value) => Key::Int64(value),
+            Self::Float64(value) => Key::Float64(canonical_float_bits(value)),
+            Self::Decimal(value) => {
+                let (mantissa, scale) = value.canonical_parts();
+                Key::Decimal { mantissa, scale }
+            }
+            Self::Utf8(value) => Key::Utf8(value.into()),
         }
     }
 }
@@ -477,7 +483,12 @@ fn key_decimal(mantissa: i128, scale: u8) -> Option<Decimal> {
     Decimal::new(mantissa, scale).ok()
 }
 
-fn canonical_float_bits(value: f64) -> u64 {
+/// Canonical bit pattern used when hashing or comparing floating point keys.
+///
+/// `-0.0` collapses to `0.0` and every NaN bit pattern collapses to the
+/// canonical quiet NaN, matching [`Value::to_key`] semantics.
+#[must_use]
+pub fn canonical_float_bits(value: f64) -> u64 {
     if value.is_nan() {
         f64::NAN.to_bits()
     } else if value.to_bits() == (-0.0f64).to_bits() {

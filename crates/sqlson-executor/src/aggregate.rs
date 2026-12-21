@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use sqlson_planner::{AggregateFunction, AggregateSpec, ScalarExpr};
 use sqlson_types::{
-    BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Decimal, Error, Key, Result, Schema,
-    Value, int64_to_float64,
+    Array, BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Decimal, Error, Key, Result,
+    Schema, StringDictionary, Value, int64_to_float64,
 };
 
 use crate::EvalContext;
@@ -38,6 +38,7 @@ impl HashAggregateStream {
     ) -> Result<Self> {
         let mut groups: Vec<GroupEntry> = Vec::new();
         let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
+        let mut dictionary = StringDictionary::new();
 
         for batch in input {
             let batch = batch?;
@@ -53,17 +54,33 @@ impl HashAggregateStream {
                 });
             }
 
+            // Text grouping columns are dictionary-encoded once per batch so
+            // repeated string keys hash and compare as dense codes and no
+            // per-row owned string key is allocated.
+            let encoded_utf8 = encode_utf8_group_columns(&group_arrays, &mut dictionary)?;
+            let mut key_buffer = Vec::with_capacity(group_arrays.len());
+
             for row in 0..batch.num_rows() {
-                let key_values: Vec<Value> = group_arrays
-                    .iter()
-                    .map(|array| array.value(row).unwrap_or(Value::Null))
-                    .collect();
-                let key = Key::from_values(&key_values);
-                let slot = match index.get(&key) {
+                key_buffer.clear();
+                for (index, array) in group_arrays.iter().enumerate() {
+                    let key = match encoded_utf8.get(index).and_then(|column| column.as_ref()) {
+                        Some(codes) => match codes.get(row).copied().flatten() {
+                            Some(code) => Key::Int64(i64::from(code)),
+                            None => Key::Null,
+                        },
+                        None => array.value_ref(row).to_key(),
+                    };
+                    key_buffer.push(key);
+                }
+                let slot = match index.get(key_buffer.as_slice()) {
                     Some(slot) => *slot,
                     None => {
+                        let key_values: Vec<Value> = group_arrays
+                            .iter()
+                            .map(|array| array.value(row).unwrap_or(Value::Null))
+                            .collect();
                         let slot = groups.len();
-                        index.insert(key, slot);
+                        index.insert(key_buffer.clone(), slot);
                         groups.push(GroupEntry {
                             key_values,
                             accumulators: specs
@@ -104,6 +121,29 @@ impl HashAggregateStream {
             emitted: 0,
         })
     }
+}
+
+fn encode_utf8_group_columns(
+    arrays: &[Array],
+    dictionary: &mut StringDictionary,
+) -> Result<Vec<Option<Vec<Option<u32>>>>> {
+    let mut encoded = Vec::with_capacity(arrays.len());
+    for array in arrays {
+        match array {
+            Array::Utf8(values) => {
+                let mut codes = Vec::with_capacity(values.len());
+                for value in values {
+                    codes.push(match value {
+                        Some(text) => Some(dictionary.intern(text)?),
+                        None => None,
+                    });
+                }
+                encoded.push(Some(codes));
+            }
+            _ => encoded.push(None),
+        }
+    }
+    Ok(encoded)
 }
 
 impl Iterator for HashAggregateStream {
@@ -380,6 +420,61 @@ mod tests {
             vec![Value::Int64(5), Value::Int64(10), Value::Float64(2.5)]
         );
         assert!(aggregate.next().is_none());
+    }
+
+    #[test]
+    fn text_group_keys_are_dictionary_encoded() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "region",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = Batch::try_new(
+            Arc::clone(&schema),
+            vec![Array::Utf8(vec![
+                Some("north".to_string()),
+                Some("south".to_string()),
+                Some("north".to_string()),
+                None,
+            ])],
+        )
+        .unwrap();
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("__agg_0", DataType::Int64, true),
+        ]));
+        let group = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Utf8,
+            name: "region".to_string(),
+        };
+        let specs = vec![AggregateSpec {
+            function: AggregateFunction::Count,
+            argument: None,
+            data_type: DataType::Int64,
+        }];
+        let mut aggregated = HashAggregateStream::new(
+            stream(vec![batch]),
+            &[group],
+            &specs,
+            output_schema,
+            crate::runtime::test_context(),
+        )
+        .unwrap();
+        let batch = aggregated.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        assert!(aggregated.next().is_none());
+
+        let array = Array::Utf8(vec![
+            Some("north".to_string()),
+            Some("south".to_string()),
+            Some("north".to_string()),
+            None,
+        ]);
+        let mut dictionary = StringDictionary::new();
+        let encoded = encode_utf8_group_columns(&[array], &mut dictionary).unwrap();
+        assert_eq!(dictionary.len(), 2);
+        assert_eq!(encoded, vec![Some(vec![Some(0), Some(1), Some(0), None])]);
     }
 
     #[test]

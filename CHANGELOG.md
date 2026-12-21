@@ -85,6 +85,21 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   root-CSV overlay inserts, COPY round trips, DROP behavior, interrupted WAL
   tails, stray checkpoint temp files, stale checkpoint replay, buffer pool
   eviction and concurrent snapshot reads.
+- `SelectionVector` and late-materialized filtered projection:
+  filtered projections evaluate predicates over the full batch, build a
+  selection vector, and gather only projection-referenced columns for
+  surviving rows.
+- `StringDictionary` plus dictionary-encoded text keys for hash joins,
+  `GROUP BY` and `DISTINCT`, avoiding per-row owned string keys; float keys
+  keep canonical bits while numeric and decimal keys keep exact `Key`
+  equality semantics.
+- Radix-partitioned hash joins over a columnar materialized build side with
+  dictionary-encoded text keys, preserved probe/build row order and
+  column-wise outer-join gathering.
+- The executor uses cached `Catalog::table_statistics` row counts as a join
+  build-size/radix-partition hint alongside join-order build-side selection.
+- End-to-end vectorized execution tests and a dependency-free `vectorized`
+  benchmark target in `sqlson-integration-tests`.
 - Parser expression-nesting depth limit and expression-node budget with tests,
   preventing stack overflow from deeply nested parentheses, unary operators,
   casts, functions and long flat binary chains.
@@ -178,6 +193,18 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   remaining single-writer/WAL-compaction limits.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
+- The executor fuses filtered scans and `Filter` nodes feeding a `Project`
+  into a single late-materializing `FilterProjectStream`; aggregate, distinct,
+  limit and filter operators use selection vectors.
+- Hash joins materialize the build side column by column instead of as owned
+  row vectors, and outer-join output is gathered by column without changing
+  row order or null semantics.
+- `sqlson-types` adds `SelectionVector`, `StringDictionary`, batch gather
+  helpers (`Batch::gather`, `Batch::take_selection`, `Array::take_optional`),
+  zero-copy `Array::value_ref` and `ArrayBuilder::append_array`, with decimal
+  columns supported throughout.
+- Documentation describes the vectorized execution paths, selection-vector
+  late materialization, radix/dictionary joins and the cached statistics hints.
 - Physical plan displays annotate hash joins with `build=right`, and README and
   ROADMAP document the join-order selection rules and statistics seam.
 - CSV mappings or buffered copies are retained by the table and scan streams,
