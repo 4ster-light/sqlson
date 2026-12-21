@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sqlson_planner::{JoinType, ScalarExpr};
 use sqlson_types::{Array, Batch, BatchBuilder, BatchStream, Error, Key, Result, Schema, Value};
 
+use crate::EvalContext;
 use crate::eval::{constant_array, evaluate};
 use crate::operators::row_values;
 
@@ -31,6 +32,7 @@ pub(crate) struct HashJoinStream {
     pending: VecDeque<Batch>,
     done: bool,
     tail_emitted: bool,
+    ctx: EvalContext,
 }
 
 impl HashJoinStream {
@@ -44,6 +46,7 @@ impl HashJoinStream {
         filter: Option<ScalarExpr>,
         schema: Arc<Schema>,
         right_width: usize,
+        ctx: EvalContext,
     ) -> Result<Self> {
         let mut right_rows = Vec::new();
         let mut right_index: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
@@ -52,7 +55,7 @@ impl HashJoinStream {
             let batch = batch?;
             let mut key_arrays = Vec::with_capacity(right_keys.len());
             for expr in &right_keys {
-                key_arrays.push(evaluate(expr, &batch)?);
+                key_arrays.push(evaluate(expr, &batch, &ctx)?);
             }
             for row in 0..batch.num_rows() {
                 let key_values: Vec<Value> = key_arrays
@@ -92,13 +95,14 @@ impl HashJoinStream {
             pending: VecDeque::new(),
             done: false,
             tail_emitted: false,
+            ctx,
         })
     }
 
     fn join_batch(&mut self, batch: &Batch) -> Result<Vec<Batch>> {
         let mut key_arrays = Vec::with_capacity(self.left_keys.len());
         for expr in &self.left_keys {
-            key_arrays.push(evaluate(expr, batch)?);
+            key_arrays.push(evaluate(expr, batch, &self.ctx)?);
         }
 
         let mut batches = Vec::new();
@@ -181,7 +185,7 @@ impl HashJoinStream {
             columns.push(Array::from_values(values)?);
         }
         let batch = Batch::try_new(Arc::clone(&self.schema), columns)?;
-        let mask = evaluate(filter, &batch)?;
+        let mask = evaluate(filter, &batch, &self.ctx)?;
         let mut kept = Vec::with_capacity(rows);
         for (row, index) in candidates.iter().enumerate() {
             if matches!(mask.value(row), Some(Value::Boolean(true))) {
@@ -352,6 +356,7 @@ mod tests {
             None,
             schema,
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         let batch = join.next().unwrap().unwrap();
@@ -381,6 +386,7 @@ mod tests {
             None,
             schema,
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         let rows: Vec<Vec<Value>> = join
@@ -417,6 +423,7 @@ mod tests {
             filter.clone(),
             Arc::clone(&schema),
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         assert!(inner.next().is_none());
@@ -431,6 +438,7 @@ mod tests {
             filter,
             schema,
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         let rows: Vec<Vec<Value>> = left
@@ -453,6 +461,7 @@ mod tests {
             None,
             schema,
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         let rows: Vec<Vec<Value>> = join
@@ -478,6 +487,7 @@ mod tests {
             None,
             schema,
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         let rows: Vec<Vec<Value>> = join
@@ -591,6 +601,7 @@ mod tests {
             filter,
             schema,
             2,
+            crate::runtime::test_context(),
         )
         .unwrap();
         join.flat_map(|batch| batch.unwrap().rows().collect::<Vec<_>>())

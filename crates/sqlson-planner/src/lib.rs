@@ -21,7 +21,7 @@ mod rules;
 mod test_catalog;
 
 pub use expr::{AggregateFunction, ScalarExpr, ScalarFunction};
-pub use logical::{AggregateCall, LogicalPlan, OrderKey, ProjectionItem, SortKey};
+pub use logical::{AggregateCall, LogicalExpr, LogicalPlan, OrderKey, ProjectionItem, SortKey};
 pub use physical::{AggregateSpec, PhysicalPlan, PhysicalSortKey};
 pub use sqlson_parser::{BinaryOp, CastTarget, JoinType, SortDirection, UnaryOp};
 
@@ -40,7 +40,7 @@ pub fn optimize(plan: LogicalPlan, catalog: &dyn Catalog) -> Result<LogicalPlan>
 
 /// Binds a logical plan into a physical plan.
 pub fn physical_plan(plan: &LogicalPlan, catalog: &dyn Catalog) -> Result<PhysicalPlan> {
-    physical::plan_node(plan, catalog)
+    physical::plan_plan(plan, catalog)
 }
 
 /// Plans a parsed statement end to end.

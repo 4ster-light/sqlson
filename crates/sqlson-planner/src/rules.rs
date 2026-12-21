@@ -8,15 +8,18 @@
 //!    `ScanRequest` seam and keeps a filter stream for residual predicates.
 //! 2. Projection pruning narrows each catalog scan to the columns its
 //!    consumers need.
+//!
+//! Subquery plans embedded in expressions and derived/CTE relations are
+//! optimized independently as separate query blocks.
 
 use std::collections::BTreeSet;
 
-use sqlson_parser::{Expr, JoinType};
+use sqlson_parser::JoinType;
 use sqlson_types::{Catalog, Error, Result};
 
 use crate::logical::{
-    ColumnId, LogicalPlan, Side, and_all, collect_column_ids, scan_schema, schema_has, side_use,
-    split_conjuncts,
+    ColumnId, LogicalExpr, LogicalPlan, OrderKey, Side, and_all, collect_column_ids, scan_schema,
+    schema_has, side_use, split_conjuncts,
 };
 
 /// Applies every logical optimization.
@@ -74,11 +77,17 @@ fn push_filters(node: LogicalPlan, catalog: &dyn Catalog) -> Result<LogicalPlan>
             input: Box::new(push_filters(*input, catalog)?),
             limit,
         }),
-        scan => Ok(scan),
+        // The relation subplan is optimized independently during pruning.
+        subquery @ LogicalPlan::SubqueryAlias { .. } => Ok(subquery),
+        scan @ LogicalPlan::Scan { .. } => Ok(scan),
     }
 }
 
-fn push_into(node: LogicalPlan, pending: Vec<Expr>, catalog: &dyn Catalog) -> Result<LogicalPlan> {
+fn push_into(
+    node: LogicalPlan,
+    pending: Vec<LogicalExpr>,
+    catalog: &dyn Catalog,
+) -> Result<LogicalPlan> {
     match node {
         LogicalPlan::Scan {
             table,
@@ -181,6 +190,68 @@ fn push_into(node: LogicalPlan, pending: Vec<Expr>, catalog: &dyn Catalog) -> Re
     }
 }
 
+/// Optimizes subquery plans embedded in `expr`.
+fn optimize_expr_subplans(expr: LogicalExpr, catalog: &dyn Catalog) -> Result<LogicalExpr> {
+    match expr {
+        LogicalExpr::ScalarSubquery { plan, data_type } => Ok(LogicalExpr::ScalarSubquery {
+            plan: Box::new(optimize(*plan, catalog)?),
+            data_type,
+        }),
+        LogicalExpr::Exists { plan } => Ok(LogicalExpr::Exists {
+            plan: Box::new(optimize(*plan, catalog)?),
+        }),
+        LogicalExpr::InSubquery {
+            expr,
+            plan,
+            negated,
+            value_type,
+        } => Ok(LogicalExpr::InSubquery {
+            expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+            plan: Box::new(optimize(*plan, catalog)?),
+            negated,
+            value_type,
+        }),
+        LogicalExpr::Unary { op, expr } => Ok(LogicalExpr::Unary {
+            op,
+            expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+        }),
+        LogicalExpr::Binary { op, left, right } => Ok(LogicalExpr::Binary {
+            op,
+            left: Box::new(optimize_expr_subplans(*left, catalog)?),
+            right: Box::new(optimize_expr_subplans(*right, catalog)?),
+        }),
+        LogicalExpr::IsNull { expr, negated } => Ok(LogicalExpr::IsNull {
+            expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+            negated,
+        }),
+        LogicalExpr::Cast { expr, target } => Ok(LogicalExpr::Cast {
+            expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+            target,
+        }),
+        LogicalExpr::Function { name, args } => {
+            let mut rewritten = Vec::with_capacity(args.len());
+            for arg in args {
+                rewritten.push(optimize_expr_subplans(arg, catalog)?);
+            }
+            Ok(LogicalExpr::Function {
+                name,
+                args: rewritten,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+fn optimize_opt_expr(
+    expr: Option<LogicalExpr>,
+    catalog: &dyn Catalog,
+) -> Result<Option<LogicalExpr>> {
+    match expr {
+        Some(expr) => Ok(Some(optimize_expr_subplans(expr, catalog)?)),
+        None => Ok(None),
+    }
+}
+
 fn prune(
     node: LogicalPlan,
     required: &BTreeSet<ColumnId>,
@@ -194,8 +265,12 @@ fn prune(
             filters,
         } => {
             let schema = scan_schema(catalog, &table, &alias, &projection)?;
+            let mut optimized_filters = Vec::with_capacity(filters.len());
+            for filter in filters {
+                optimized_filters.push(optimize_expr_subplans(filter, catalog)?);
+            }
             let mut needed = required.clone();
-            for filter in &filters {
+            for filter in &optimized_filters {
                 needed.extend(collect_column_ids(filter, &schema)?);
             }
             let mut kept = Vec::new();
@@ -224,18 +299,36 @@ fn prune(
                 table,
                 alias,
                 projection: kept,
-                filters,
+                filters: optimized_filters,
+            })
+        }
+        LogicalPlan::SubqueryAlias {
+            input,
+            alias,
+            columns,
+        } => {
+            let input = optimize(*input, catalog)?;
+            Ok(LogicalPlan::SubqueryAlias {
+                input: Box::new(input),
+                alias,
+                columns,
             })
         }
         LogicalPlan::Project { input, items } => {
             let input_schema = input.schema(catalog)?;
+            let mut optimized_items = Vec::with_capacity(items.len());
             let mut child_required = BTreeSet::new();
-            for item in &items {
-                child_required.extend(collect_column_ids(&item.expr, &input_schema)?);
+            for item in items {
+                let expr = optimize_expr_subplans(item.expr, catalog)?;
+                child_required.extend(collect_column_ids(&expr, &input_schema)?);
+                optimized_items.push(crate::logical::ProjectionItem {
+                    expr,
+                    name: item.name,
+                });
             }
             Ok(LogicalPlan::Project {
                 input: Box::new(prune(*input, &child_required, catalog)?),
-                items,
+                items: optimized_items,
             })
         }
         LogicalPlan::Aggregate {
@@ -244,23 +337,33 @@ fn prune(
             aggregates,
         } => {
             let input_schema = input.schema(catalog)?;
+            let mut optimized_group = Vec::with_capacity(group_by.len());
             let mut child_required = BTreeSet::new();
-            for key in &group_by {
-                child_required.extend(collect_column_ids(key, &input_schema)?);
+            for key in group_by {
+                let key = optimize_expr_subplans(key, catalog)?;
+                child_required.extend(collect_column_ids(&key, &input_schema)?);
+                optimized_group.push(key);
             }
-            for aggregate in &aggregates {
-                if let Some(argument) = &aggregate.argument {
+            let mut optimized_aggregates = Vec::with_capacity(aggregates.len());
+            for aggregate in aggregates {
+                let argument = optimize_opt_expr(aggregate.argument, catalog)?;
+                if let Some(argument) = &argument {
                     child_required.extend(collect_column_ids(argument, &input_schema)?);
                 }
+                optimized_aggregates.push(crate::logical::AggregateCall {
+                    function: aggregate.function,
+                    argument,
+                });
             }
             Ok(LogicalPlan::Aggregate {
                 input: Box::new(prune(*input, &child_required, catalog)?),
-                group_by,
-                aggregates,
+                group_by: optimized_group,
+                aggregates: optimized_aggregates,
             })
         }
         LogicalPlan::Filter { input, predicate } => {
             let input_schema = input.schema(catalog)?;
+            let predicate = optimize_expr_subplans(predicate, catalog)?;
             let mut child_required = required.clone();
             child_required.extend(collect_column_ids(&predicate, &input_schema)?);
             Ok(LogicalPlan::Filter {
@@ -287,30 +390,37 @@ fn prune(
                     right_required.insert(id.clone());
                 }
             }
-            for key in &left_keys {
-                left_required.extend(collect_column_ids(key, &left_schema)?);
-            }
-            for key in &right_keys {
-                right_required.extend(collect_column_ids(key, &right_schema)?);
+            let mut optimized_left_keys = Vec::with_capacity(left_keys.len());
+            let mut optimized_right_keys = Vec::with_capacity(right_keys.len());
+            for (left_key, right_key) in left_keys.into_iter().zip(right_keys) {
+                let left_key = optimize_expr_subplans(left_key, catalog)?;
+                let right_key = optimize_expr_subplans(right_key, catalog)?;
+                left_required.extend(collect_column_ids(&left_key, &left_schema)?);
+                right_required.extend(collect_column_ids(&right_key, &right_schema)?);
+                optimized_left_keys.push(left_key);
+                optimized_right_keys.push(right_key);
             }
             // Residual ON predicates read from both sides.
             let combined = left_schema.concat(&right_schema);
-            for filter in &filters {
-                for id in collect_column_ids(filter, &combined)? {
+            let mut optimized_filters = Vec::with_capacity(filters.len());
+            for filter in filters {
+                let filter = optimize_expr_subplans(filter, catalog)?;
+                for id in collect_column_ids(&filter, &combined)? {
                     if schema_has(&left_schema, &id) {
                         left_required.insert(id);
                     } else if schema_has(&right_schema, &id) {
                         right_required.insert(id);
                     }
                 }
+                optimized_filters.push(filter);
             }
             Ok(LogicalPlan::Join {
                 left: Box::new(prune(*left, &left_required, catalog)?),
                 right: Box::new(prune(*right, &right_required, catalog)?),
                 join_type,
-                left_keys,
-                right_keys,
-                filters,
+                left_keys: optimized_left_keys,
+                right_keys: optimized_right_keys,
+                filters: optimized_filters,
             })
         }
         LogicalPlan::Sort {
@@ -320,14 +430,24 @@ fn prune(
         } => {
             let input_schema = input.schema(catalog)?;
             let mut child_required = required.clone();
-            for key in &keys {
-                if let crate::logical::OrderKey::Expression(expr) = &key.key {
-                    child_required.extend(collect_column_ids(expr, &input_schema)?);
-                }
+            let mut optimized_keys = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key_expr = match key.key {
+                    OrderKey::Ordinal(index) => OrderKey::Ordinal(index),
+                    OrderKey::Expression(expr) => {
+                        let expr = optimize_expr_subplans(expr, catalog)?;
+                        child_required.extend(collect_column_ids(&expr, &input_schema)?);
+                        OrderKey::Expression(expr)
+                    }
+                };
+                optimized_keys.push(crate::logical::SortKey {
+                    key: key_expr,
+                    direction: key.direction,
+                });
             }
             Ok(LogicalPlan::Sort {
                 input: Box::new(prune(*input, &child_required, catalog)?),
-                keys,
+                keys: optimized_keys,
                 dropped,
             })
         }

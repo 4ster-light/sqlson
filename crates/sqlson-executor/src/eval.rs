@@ -1,6 +1,7 @@
 //! Vectorized expression evaluation over columnar batches.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use sqlson_planner::{BinaryOp, CastTarget, ScalarExpr, ScalarFunction, UnaryOp};
 use sqlson_types::{
@@ -8,23 +9,35 @@ use sqlson_types::{
     int64_to_float64,
 };
 
+use crate::EvalContext;
+
 /// Evaluates `expr` against `batch`, producing one array with the same number
 /// of rows as the batch.
-pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch) -> Result<Array> {
+pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch, ctx: &EvalContext) -> Result<Array> {
     match expr {
         ScalarExpr::Literal(value) => Ok(constant_array(value, batch.num_rows())),
         ScalarExpr::Column { index, .. } => Ok(batch.column(*index)?.clone()),
+        ScalarExpr::Parameter {
+            index, data_type, ..
+        } => {
+            let value = ctx.params.get(*index).cloned().ok_or_else(|| {
+                Error::Internal(format!(
+                    "correlation parameter {index} is missing from the execution context"
+                ))
+            })?;
+            array_from_value(&value, *data_type, batch.num_rows())
+        }
         ScalarExpr::Unary { op, expr } => {
-            let input = evaluate(expr, batch)?;
+            let input = evaluate(expr, batch, ctx)?;
             unary(*op, &input)
         }
         ScalarExpr::Binary { op, left, right } => {
-            let left = evaluate(left, batch)?;
-            let right = evaluate(right, batch)?;
+            let left = evaluate(left, batch, ctx)?;
+            let right = evaluate(right, batch, ctx)?;
             binary(*op, &left, &right)
         }
         ScalarExpr::IsNull { expr, negated } => {
-            let input = evaluate(expr, batch)?;
+            let input = evaluate(expr, batch, ctx)?;
             let mut values = Vec::with_capacity(input.len());
             for row in 0..input.len() {
                 values.push(Some(input.is_null(row) != *negated));
@@ -32,17 +45,226 @@ pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch) -> Result<Array> {
             Ok(Array::Boolean(values))
         }
         ScalarExpr::Cast { expr, target } => {
-            let input = evaluate(expr, batch)?;
+            let input = evaluate(expr, batch, ctx)?;
             cast_array(&input, *target)
         }
         ScalarExpr::Function { function, args } => {
             let mut columns = Vec::with_capacity(args.len());
             for arg in args {
-                columns.push(evaluate(arg, batch)?);
+                columns.push(evaluate(arg, batch, ctx)?);
             }
             call_function(*function, &columns)
         }
+        ScalarExpr::ScalarSubquery {
+            plan,
+            outer_args,
+            data_type,
+        } => evaluate_scalar_subquery(plan, outer_args, *data_type, batch, ctx),
+        ScalarExpr::InSubquery {
+            expr,
+            plan,
+            outer_args,
+            negated,
+        } => evaluate_in_subquery(expr, plan, outer_args, *negated, batch, ctx),
+        ScalarExpr::Exists { plan, outer_args } => {
+            evaluate_exists_subquery(plan, outer_args, batch, ctx)
+        }
     }
+}
+
+fn array_from_value(value: &Value, data_type: DataType, rows: usize) -> Result<Array> {
+    let mut builder = ArrayBuilder::with_capacity(data_type, rows);
+    for _ in 0..rows {
+        builder.push(value)?;
+    }
+    Ok(builder.finish())
+}
+
+fn outer_arg_arrays(
+    outer_args: &[ScalarExpr],
+    batch: &Batch,
+    ctx: &EvalContext,
+) -> Result<Vec<Array>> {
+    let mut arrays = Vec::with_capacity(outer_args.len());
+    for arg in outer_args {
+        arrays.push(evaluate(arg, batch, ctx)?);
+    }
+    Ok(arrays)
+}
+
+fn row_params(arg_arrays: &[Array], row: usize) -> Vec<Value> {
+    arg_arrays
+        .iter()
+        .map(|array| array.value(row).unwrap_or(Value::Null))
+        .collect()
+}
+
+fn evaluate_scalar_subquery(
+    plan: &sqlson_planner::PhysicalPlan,
+    outer_args: &[ScalarExpr],
+    data_type: DataType,
+    batch: &Batch,
+    ctx: &EvalContext,
+) -> Result<Array> {
+    let rows = batch.num_rows();
+    if outer_args.is_empty() {
+        let value = run_scalar_subquery(plan, Vec::new(), ctx)?;
+        return array_from_value(&value, data_type, rows);
+    }
+    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx)?;
+    let mut builder = ArrayBuilder::with_capacity(data_type, rows);
+    for row in 0..rows {
+        let value = run_scalar_subquery(plan, row_params(&arg_arrays, row), ctx)?;
+        builder.push(&value)?;
+    }
+    Ok(builder.finish())
+}
+
+fn evaluate_in_subquery(
+    expr: &ScalarExpr,
+    plan: &sqlson_planner::PhysicalPlan,
+    outer_args: &[ScalarExpr],
+    negated: bool,
+    batch: &Batch,
+    ctx: &EvalContext,
+) -> Result<Array> {
+    let left = evaluate(expr, batch, ctx)?;
+    let rows = left.len();
+    let mut output = Vec::with_capacity(rows);
+    if outer_args.is_empty() {
+        let values = run_value_list(plan, Vec::new(), ctx)?;
+        for row in 0..rows {
+            let value = left.value(row).unwrap_or(Value::Null);
+            output.push(in_subquery_result(&value, &values, negated)?);
+        }
+        return Ok(Array::Boolean(output));
+    }
+    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx)?;
+    for row in 0..rows {
+        let values = run_value_list(plan, row_params(&arg_arrays, row), ctx)?;
+        let value = left.value(row).unwrap_or(Value::Null);
+        output.push(in_subquery_result(&value, &values, negated)?);
+    }
+    Ok(Array::Boolean(output))
+}
+
+fn evaluate_exists_subquery(
+    plan: &sqlson_planner::PhysicalPlan,
+    outer_args: &[ScalarExpr],
+    batch: &Batch,
+    ctx: &EvalContext,
+) -> Result<Array> {
+    let rows = batch.num_rows();
+    if outer_args.is_empty() {
+        let exists = run_exists(plan, Vec::new(), ctx)?;
+        return Ok(Array::Boolean(vec![Some(exists); rows]));
+    }
+    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx)?;
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        output.push(Some(run_exists(plan, row_params(&arg_arrays, row), ctx)?));
+    }
+    Ok(Array::Boolean(output))
+}
+
+fn run_scalar_subquery(
+    plan: &sqlson_planner::PhysicalPlan,
+    params: Vec<Value>,
+    ctx: &EvalContext,
+) -> Result<Value> {
+    if plan.schema().len() != 1 {
+        return Err(Error::semantic(format!(
+            "scalar subquery must return exactly one column, found {}",
+            plan.schema().len()
+        )));
+    }
+    let mut stream = ctx.runtime.build(plan, Arc::from(params))?;
+    let mut result = Value::Null;
+    let mut seen = false;
+    for batch in &mut stream {
+        let batch = batch?;
+        let rows = batch.num_rows();
+        if rows == 0 {
+            continue;
+        }
+        if seen || rows > 1 {
+            return Err(Error::semantic(
+                "scalar subquery returned more than one row".to_string(),
+            ));
+        }
+        result = batch.column(0)?.value(0).unwrap_or(Value::Null);
+        seen = true;
+    }
+    Ok(result)
+}
+
+fn run_value_list(
+    plan: &sqlson_planner::PhysicalPlan,
+    params: Vec<Value>,
+    ctx: &EvalContext,
+) -> Result<Vec<Value>> {
+    if plan.schema().len() != 1 {
+        return Err(Error::semantic(format!(
+            "IN subquery must return exactly one column, found {}",
+            plan.schema().len()
+        )));
+    }
+    let mut stream = ctx.runtime.build(plan, Arc::from(params))?;
+    let mut values = Vec::new();
+    for batch in &mut stream {
+        let batch = batch?;
+        let column = batch.column(0)?;
+        for row in 0..batch.num_rows() {
+            values.push(column.value(row).unwrap_or(Value::Null));
+        }
+    }
+    Ok(values)
+}
+
+fn run_exists(
+    plan: &sqlson_planner::PhysicalPlan,
+    params: Vec<Value>,
+    ctx: &EvalContext,
+) -> Result<bool> {
+    let mut stream = ctx.runtime.build(plan, Arc::from(params))?;
+    for batch in &mut stream {
+        let batch = batch?;
+        if batch.num_rows() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn in_subquery_result(left: &Value, values: &[Value], negated: bool) -> Result<Option<bool>> {
+    let outcome = if left.is_null() {
+        if values.is_empty() { Some(false) } else { None }
+    } else {
+        let mut found = false;
+        let mut saw_unknown = false;
+        for candidate in values {
+            match compare_values(ValueRef::from(left), ValueRef::from(candidate))? {
+                None => saw_unknown = true,
+                Some(Ordering::Equal) => {
+                    found = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        if found {
+            Some(true)
+        } else if saw_unknown {
+            None
+        } else {
+            Some(false)
+        }
+    };
+    Ok(if negated {
+        outcome.map(|value| !value)
+    } else {
+        outcome
+    })
 }
 
 /// Casts every value of `array` to `target` using the shared scalar cast
@@ -529,7 +751,32 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use sqlson_types::{Field, Schema};
+    use sqlson_types::{BatchStream, Catalog, Field, Result, Schema};
+
+    use crate::Runtime;
+
+    struct EmptyCatalog;
+
+    impl Catalog for EmptyCatalog {
+        fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
+            Err(Error::semantic(format!("unknown table '{table}'")))
+        }
+
+        fn table_names(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn scan(&self, _table: &str, _projection: &[usize]) -> Result<Box<dyn BatchStream>> {
+            Ok(Box::new(std::iter::empty::<Result<Batch>>()))
+        }
+    }
+
+    fn context() -> EvalContext {
+        EvalContext {
+            runtime: Runtime::new(Arc::new(EmptyCatalog)),
+            params: Arc::from(Vec::<Value>::new()),
+        }
+    }
 
     fn batch() -> Batch {
         let schema = Arc::new(Schema::new(vec![
@@ -567,7 +814,7 @@ mod tests {
             left: Box::new(column(0)),
             right: Box::new(ScalarExpr::Literal(Value::Float64(0.5))),
         };
-        let array = evaluate(&expr, &batch).unwrap();
+        let array = evaluate(&expr, &batch, &context()).unwrap();
         assert_eq!(array, Array::Float64(vec![Some(1.5), Some(2.5), None]));
     }
 
@@ -579,7 +826,7 @@ mod tests {
             left: Box::new(column(0)),
             right: Box::new(ScalarExpr::Literal(Value::Int64(1))),
         };
-        let array = evaluate(&expr, &batch).unwrap();
+        let array = evaluate(&expr, &batch, &context()).unwrap();
         assert_eq!(array, Array::Boolean(vec![Some(false), Some(true), None]));
     }
 
@@ -595,7 +842,7 @@ mod tests {
             }),
             right: Box::new(ScalarExpr::Literal(Value::Boolean(true))),
         };
-        let array = evaluate(&expr, &batch).unwrap();
+        let array = evaluate(&expr, &batch, &context()).unwrap();
         assert_eq!(array, Array::Boolean(vec![Some(true), Some(true), None]));
     }
 
@@ -607,7 +854,7 @@ mod tests {
             left: Box::new(column(0)),
             right: Box::new(ScalarExpr::Literal(Value::Int64(0))),
         };
-        let error = evaluate(&expr, &batch).unwrap_err();
+        let error = evaluate(&expr, &batch, &context()).unwrap_err();
         assert!(error.to_string().contains("division by zero"), "{error}");
     }
 
@@ -619,7 +866,7 @@ mod tests {
             target: CastTarget::Utf8,
         };
         assert_eq!(
-            evaluate(&text, &batch).unwrap(),
+            evaluate(&text, &batch, &context()).unwrap(),
             Array::Utf8(vec![Some("1".to_string()), Some("2".to_string()), None])
         );
         let truncated = ScalarExpr::Cast {
@@ -627,7 +874,7 @@ mod tests {
             target: CastTarget::Int64,
         };
         assert_eq!(
-            evaluate(&truncated, &batch).unwrap(),
+            evaluate(&truncated, &batch, &context()).unwrap(),
             Array::Int64(vec![Some(1), None, Some(3)])
         );
     }
@@ -646,7 +893,7 @@ mod tests {
                 }),
                 target: CastTarget::Int64,
             };
-            evaluate(&expr, &batch)
+            evaluate(&expr, &batch, &context())
         };
         assert_eq!(
             make(Some(-(2f64.powi(63)))).unwrap(),
@@ -683,7 +930,7 @@ mod tests {
             args: vec![name.clone()],
         };
         assert_eq!(
-            evaluate(&upper, &batch).unwrap(),
+            evaluate(&upper, &batch, &context()).unwrap(),
             Array::Utf8(vec![
                 Some("NORTH".to_string()),
                 None,
@@ -695,7 +942,7 @@ mod tests {
             args: vec![name],
         };
         assert_eq!(
-            evaluate(&length, &batch).unwrap(),
+            evaluate(&length, &batch, &context()).unwrap(),
             Array::Int64(vec![Some(5), None, Some(4)])
         );
     }
@@ -711,7 +958,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            evaluate(&expr, &batch).unwrap(),
+            evaluate(&expr, &batch, &context()).unwrap(),
             Array::Int64(vec![Some(7), Some(7), Some(7)])
         );
     }
@@ -723,7 +970,7 @@ mod tests {
             expr: Box::new(column(0)),
             negated: true,
         };
-        let array = evaluate(&expr, &batch).unwrap();
+        let array = evaluate(&expr, &batch, &context()).unwrap();
         assert_eq!(
             array,
             Array::Boolean(vec![Some(true), Some(true), Some(false)])
@@ -768,7 +1015,7 @@ mod tests {
             right: Box::new(qty.clone()),
         };
         assert_eq!(
-            evaluate(&add, &batch).unwrap(),
+            evaluate(&add, &batch, &context()).unwrap(),
             Array::Decimal(vec![Some(Decimal::parse("3.50").unwrap()), None, None,])
         );
 
@@ -778,7 +1025,7 @@ mod tests {
             right: Box::new(ScalarExpr::Literal(Value::Float64(0.5))),
         };
         assert_eq!(
-            evaluate(&mixed, &batch).unwrap(),
+            evaluate(&mixed, &batch, &context()).unwrap(),
             Array::Float64(vec![Some(0.75), Some(1.0), None])
         );
 
@@ -790,7 +1037,7 @@ mod tests {
             ))),
         };
         assert_eq!(
-            evaluate(&compare, &batch).unwrap(),
+            evaluate(&compare, &batch, &context()).unwrap(),
             Array::Boolean(vec![Some(false), Some(true), None])
         );
 
@@ -799,7 +1046,7 @@ mod tests {
             args: vec![price.clone()],
         };
         assert_eq!(
-            evaluate(&rounded, &batch).unwrap(),
+            evaluate(&rounded, &batch, &context()).unwrap(),
             Array::Decimal(vec![
                 Some(Decimal::parse("2").unwrap()),
                 Some(Decimal::parse("2").unwrap()),
@@ -812,7 +1059,7 @@ mod tests {
             args: vec![price],
         };
         assert_eq!(
-            evaluate(&ceiling, &batch).unwrap(),
+            evaluate(&ceiling, &batch, &context()).unwrap(),
             Array::Decimal(vec![
                 Some(Decimal::parse("2").unwrap()),
                 Some(Decimal::parse("2").unwrap()),
@@ -825,12 +1072,44 @@ mod tests {
             target: CastTarget::Decimal,
         };
         assert_eq!(
-            evaluate(&cast, &batch).unwrap(),
+            evaluate(&cast, &batch, &context()).unwrap(),
             Array::Decimal(vec![
                 Some(Decimal::from_i64(2)),
                 None,
                 Some(Decimal::from_i64(3)),
             ])
+        );
+    }
+
+    #[test]
+    fn in_subquery_null_semantics_follow_three_valued_logic() {
+        assert_eq!(
+            in_subquery_result(&Value::Null, &[], false).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            in_subquery_result(&Value::Null, &[Value::Int64(1)], false).unwrap(),
+            None
+        );
+        assert_eq!(
+            in_subquery_result(&Value::Null, &[Value::Int64(1)], true).unwrap(),
+            None
+        );
+        assert_eq!(
+            in_subquery_result(&Value::Int64(2), &[Value::Int64(1), Value::Null], false).unwrap(),
+            None
+        );
+        assert_eq!(
+            in_subquery_result(&Value::Int64(2), &[Value::Int64(1), Value::Null], true).unwrap(),
+            None
+        );
+        assert_eq!(
+            in_subquery_result(&Value::Int64(2), &[Value::Int64(1)], true).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            in_subquery_result(&Value::Int64(2), &[Value::Int64(2), Value::Null], true).unwrap(),
+            Some(false)
         );
     }
 }

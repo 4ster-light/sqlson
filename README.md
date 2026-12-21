@@ -154,7 +154,13 @@ for row in result.rows() {
 Supported:
 
 - `SELECT [DISTINCT]` expressions, aliases and `*`
-- `FROM` one table with `INNER`, `LEFT`, `RIGHT` or `FULL JOIN`
+- `WITH` common table expressions, single or multiple in definition order,
+  with optional explicit column lists; later CTEs can reference earlier ones
+- `FROM` tables and derived tables `(SELECT ...) [AS] alias [(columns)]` with
+  `INNER`, `LEFT`, `RIGHT` or `FULL JOIN`
+- Expression subqueries: scalar `(SELECT ...)`, `[NOT] IN (SELECT ...)` and
+  `[NOT] EXISTS (SELECT ...)`, including correlated references to enclosing
+  query scopes and nested correlation
 - `ON` conditions mixing equality keys with any other predicates
 - `WHERE` and `HAVING` with `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`
   and arithmetic
@@ -167,8 +173,12 @@ Supported:
 - Exact `decimal` values with decimal literals, `CAST(... AS decimal)`,
   arithmetic, comparisons, aggregate functions and `ORDER BY`
 
-Not implemented: subqueries, `UNION` and any write statement. The parser and
-planner reject these with a clear message.
+Not implemented: `WITH RECURSIVE`, `UNION`, write statements, `IN` value lists
+(`IN` takes a subquery), and correlated derived tables/`LATERAL` (derived table
+and CTE bodies can use visible CTEs but cannot reference outer query columns).
+These are rejected with a clear message. Scalar and `IN` subqueries must return
+one column, and a scalar subquery returns `NULL` for zero rows and raises an
+error for more than one row.
 
 ## How it works
 
@@ -209,14 +219,19 @@ Parquet share the same execution path.
 A query goes through four stages:
 
 1. **Parse** into an AST (hand-written lexer and recursive-descent parser, with
-   expression-nesting depth and node-budget limits).
+   expression-nesting, query-nesting and node-budget limits).
 2. **Plan** into a logical plan, then apply logical predicate pushdown and
    projection pruning so filters are attached to the earliest scan or join
-   input and only referenced columns are decoded.
-3. **Bind** expressions to column positions, producing a physical plan.
+   input and only referenced columns are decoded. CTEs and derived tables become
+   independently optimized aliased subplans; expression subqueries carry their
+   own logical plans and resolve enclosing column references by scope depth.
+3. **Bind** expressions to column positions, producing a physical plan. Outer
+   references inside a correlated subquery become correlation parameters of
+   that subquery.
 4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV or
    Parquet scan, filter stream, projection, hash join, hash aggregate,
-   distinct, sort, limit.
+   distinct, sort, limit. Uncorrelated subqueries run once per outer batch;
+   correlated subqueries run per outer row with the bound parameter values.
 
 Predicate pushdown starts in the logical optimizer, which attaches `WHERE`
 conjuncts to the earliest scan or join input. Before scanning, the executor
@@ -232,7 +247,7 @@ projected rows across every part of a table (mapped, buffered, gzip,
 headerless or with configured null markers), and consults cached row/column
 statistics over all parts when the hint is set to prune scans whose predicate
 cannot match. `FilterStream` still evaluates residual predicates such as
-function calls or arithmetic.
+function calls, arithmetic or subquery/correlated expressions.
 
 ## Layout
 
@@ -382,10 +397,11 @@ Implemented in the current 0.1 line: `SELECT` projections and filters,
 `INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates, aggregates,
 `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the
 scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil`
-and `coalesce`, the `decimal` type with full numeric coercion, gzip,
-multi-file directory, configurable-null-marker and headerless CSV storage,
-CSV-side predicate, limit and statistics pushdown through the `ScanRequest`
-seam, and a read-only Parquet backend behind `Catalog`.
+and `coalesce`, the `decimal` type with full numeric coercion, `WITH` CTEs,
+derived tables, and scalar/`IN`/`EXISTS` subqueries including correlated
+subqueries, gzip, multi-file directory, configurable-null-marker and headerless
+CSV storage, CSV-side predicate, limit and statistics pushdown through the
+`ScanRequest` seam, and a read-only Parquet backend behind `Catalog`.
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
@@ -393,10 +409,9 @@ in [ROADMAP.md](ROADMAP.md)):
 1. Join-order selection.
 2. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
 3. WAL and a buffer pool for write mode, with read snapshots.
-4. CTEs and subqueries, then correlated subqueries.
-5. Execution performance: selection vectors and late materialization, string
+4. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
-6. CLI quality of life: history, completion, `.mode`, writing results to files.
+5. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## Contributing
 

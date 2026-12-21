@@ -1,9 +1,9 @@
 //! Recursive-descent SQL parser for sqlson.
 //!
-//! The grammar is the v1 surface: one `SELECT` statement with optional
-//! `WHERE`, `JOIN ... ON`, `GROUP BY`, `ORDER BY` and `LIMIT`. Subqueries and
-//! set operations are rejected by the parser, which keeps the AST and the
-//! planner free of recursion through query blocks.
+//! The grammar covers `WITH` common table expressions, derived tables in
+//! `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and scalar,
+//! `IN` and `EXISTS` subqueries in expressions. Set operations and write
+//! statements are rejected by the parser.
 
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -11,8 +11,8 @@
 pub mod ast;
 
 pub use ast::{
-    BinaryOp, CastTarget, ColumnRef, Expr, Join, JoinType, Literal, OrderBy, Select, SelectItem,
-    SortDirection, TableRef, UnaryOp,
+    BinaryOp, CastTarget, ColumnRef, Cte, Expr, Join, JoinType, Literal, OrderBy, Select,
+    SelectItem, SortDirection, TableRef, UnaryOp,
 };
 
 use sqlson_lexer::{Keyword, Token, TokenKind, tokenize};
@@ -26,12 +26,18 @@ use sqlson_types::{Error, Location, Result};
 /// use sqlson_parser::parse_sql;
 ///
 /// let select = parse_sql("SELECT region, sum(amount) FROM sales GROUP BY region").unwrap();
-/// assert_eq!(select.from.name, "sales");
+/// assert_eq!(select.from.name(), Some("sales"));
 /// assert_eq!(select.projection.len(), 2);
 /// ```
 pub fn parse_sql(input: &str) -> Result<Select> {
     let tokens = tokenize(input)?;
-    Parser::new(tokens).parse_select()
+    let mut parser = Parser::new(tokens);
+    let select = parser.parse_select()?;
+    parser.consume_punct(&TokenKind::Semicolon);
+    if !matches!(parser.current().kind, TokenKind::Eof) {
+        return Err(parser.unexpected("end of statement"));
+    }
+    Ok(select)
 }
 
 /// Maximum nesting depth of expression parsing, including parentheses, unary
@@ -47,6 +53,10 @@ const MAX_EXPRESSION_DEPTH: usize = 64;
 /// and dropping.
 const MAX_EXPRESSION_NODES: usize = 1024;
 
+/// Maximum nesting depth of query blocks, including `WITH` bodies, derived
+/// tables and expression subqueries.
+const MAX_QUERY_DEPTH: usize = 32;
+
 /// Fallback used only if a `Parser` is constructed from an empty token vector.
 /// `tokenize` always emits an EOF token, so this is never returned in practice.
 const EOF_TOKEN: Token = Token {
@@ -59,6 +69,7 @@ struct Parser {
     index: usize,
     expression_depth: usize,
     expression_nodes: usize,
+    query_depth: usize,
 }
 
 impl Parser {
@@ -68,6 +79,7 @@ impl Parser {
             index: 0,
             expression_depth: 0,
             expression_nodes: 0,
+            query_depth: 0,
         }
     }
 
@@ -159,7 +171,40 @@ impl Parser {
         )
     }
 
+    fn next_is_keyword(&self, keyword: Keyword) -> bool {
+        self.tokens
+            .get(self.index + 1)
+            .is_some_and(|token| token.is_keyword(keyword))
+    }
+
+    fn at_query_start(&self) -> bool {
+        self.at_keyword(Keyword::Select) || self.at_keyword(Keyword::With)
+    }
+
     fn parse_select(&mut self) -> Result<Select> {
+        if self.query_depth >= MAX_QUERY_DEPTH {
+            return Err(Error::syntax(
+                format!("query nesting exceeds the maximum depth of {MAX_QUERY_DEPTH}"),
+                self.current().location,
+            ));
+        }
+        self.query_depth += 1;
+        let result = self.parse_select_inner();
+        self.query_depth -= 1;
+        result
+    }
+
+    fn parse_select_inner(&mut self) -> Result<Select> {
+        let ctes = if self.consume_keyword(Keyword::With) {
+            if self.at_keyword(Keyword::Recursive) {
+                return Err(Error::unsupported(
+                    "WITH RECURSIVE is not supported".to_string(),
+                ));
+            }
+            self.parse_ctes()?
+        } else {
+            Vec::new()
+        };
         self.expect_keyword(Keyword::Select)?;
         let distinct = self.consume_keyword(Keyword::Distinct);
 
@@ -235,12 +280,8 @@ impl Parser {
             None
         };
 
-        self.consume_punct(&TokenKind::Semicolon);
-        if !matches!(self.current().kind, TokenKind::Eof) {
-            return Err(self.unexpected("end of statement"));
-        }
-
         Ok(Select {
+            ctes,
             distinct,
             projection,
             from,
@@ -251,6 +292,36 @@ impl Parser {
             having,
             limit,
         })
+    }
+
+    fn parse_ctes(&mut self) -> Result<Vec<Cte>> {
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.parse_name("a CTE name")?;
+            let mut columns = Vec::new();
+            if self.consume_punct(&TokenKind::LParen) {
+                loop {
+                    columns.push(self.parse_name("a CTE column name")?);
+                    if !self.consume_punct(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_punct(&TokenKind::RParen, "')' after CTE column names")?;
+            }
+            self.expect_keyword(Keyword::As)?;
+            self.expect_punct(&TokenKind::LParen, "'(' after AS in a CTE")?;
+            let query = self.parse_select()?;
+            self.expect_punct(&TokenKind::RParen, "')' after CTE query")?;
+            ctes.push(Cte {
+                name,
+                columns,
+                query: Box::new(query),
+            });
+            if !self.consume_punct(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(ctes)
     }
 
     fn parse_limit(&mut self) -> Result<u64> {
@@ -291,6 +362,35 @@ impl Parser {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
+        if self.consume_punct(&TokenKind::LParen) {
+            let query = self.parse_select()?;
+            self.expect_punct(&TokenKind::RParen, "')' after derived table query")?;
+            let alias = if self.consume_keyword(Keyword::As) {
+                self.parse_name("an alias after AS")?
+            } else if self.is_name() {
+                self.parse_name("a derived table alias")?
+            } else {
+                return Err(Error::syntax(
+                    "derived table in FROM requires an alias",
+                    self.current().location,
+                ));
+            };
+            let mut columns = Vec::new();
+            if self.consume_punct(&TokenKind::LParen) {
+                loop {
+                    columns.push(self.parse_name("a derived table column name")?);
+                    if !self.consume_punct(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_punct(&TokenKind::RParen, "')' after derived table column names")?;
+            }
+            return Ok(TableRef::Subquery {
+                query: Box::new(query),
+                alias,
+                columns,
+            });
+        }
         let name = self.parse_name("a table name")?;
         let alias = if self.consume_keyword(Keyword::As) {
             Some(self.parse_name("an alias after AS")?)
@@ -299,7 +399,7 @@ impl Parser {
         } else {
             None
         };
-        Ok(TableRef { name, alias })
+        Ok(TableRef::Table { name, alias })
     }
 
     fn parse_join(&mut self) -> Result<Join> {
@@ -438,6 +538,26 @@ impl Parser {
                     expr: Box::new(expr),
                     negated,
                 };
+            } else if self.at_keyword(Keyword::In)
+                || (self.at_keyword(Keyword::Not) && self.next_is_keyword(Keyword::In))
+            {
+                let negated = self.consume_keyword(Keyword::Not);
+                self.expect_keyword(Keyword::In)?;
+                self.expect_punct(&TokenKind::LParen, "'(' after IN")?;
+                if !self.at_query_start() {
+                    return Err(Error::syntax(
+                        "expected a subquery after IN; value lists are not supported",
+                        self.current().location,
+                    ));
+                }
+                let query = self.parse_select()?;
+                self.expect_punct(&TokenKind::RParen, "')' after IN subquery")?;
+                self.charge_node(location)?;
+                expr = Expr::InSubquery {
+                    expr: Box::new(expr),
+                    query: Box::new(query),
+                    negated,
+                };
             } else {
                 break;
             }
@@ -549,9 +669,31 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
+                if self.at_query_start() {
+                    let query = self.parse_select()?;
+                    self.expect_punct(&TokenKind::RParen, "')' after subquery")?;
+                    return Ok(Expr::ScalarSubquery {
+                        query: Box::new(query),
+                    });
+                }
                 let expr = self.parse_expr()?;
                 self.expect_punct(&TokenKind::RParen, "')'")?;
                 Ok(expr)
+            }
+            TokenKind::Keyword(Keyword::Exists) => {
+                self.advance();
+                self.expect_punct(&TokenKind::LParen, "'(' after EXISTS")?;
+                if !self.at_query_start() {
+                    return Err(Error::syntax(
+                        "expected a subquery after EXISTS",
+                        self.current().location,
+                    ));
+                }
+                let query = self.parse_select()?;
+                self.expect_punct(&TokenKind::RParen, "')' after EXISTS subquery")?;
+                Ok(Expr::Exists {
+                    query: Box::new(query),
+                })
             }
             TokenKind::Keyword(Keyword::Cast) => {
                 self.advance();
@@ -636,8 +778,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(select.from.name, "sales");
-        assert_eq!(select.from.alias.as_deref(), Some("s"));
+        assert_eq!(select.from.name(), Some("sales"));
+        assert_eq!(select.from.alias(), Some("s"));
         assert_eq!(select.projection.len(), 2);
         assert_eq!(select.projection[1].alias.as_deref(), Some("total"));
         assert!(select.selection.is_some());
@@ -847,6 +989,68 @@ mod tests {
         let sql = format!("SELECT a{} FROM t", " OR a".repeat(terms));
         let error = parse_sql(&sql).unwrap_err();
         assert!(error.to_string().contains("maximum size"), "{error}");
+    }
+
+    #[test]
+    fn parses_ctes_with_optional_column_lists() {
+        let select = parse_sql(
+            "WITH first AS (SELECT a FROM t), second(x, y) AS (SELECT a, b FROM t)
+             SELECT x FROM second",
+        )
+        .unwrap();
+        assert_eq!(select.ctes.len(), 2);
+        assert_eq!(select.ctes[0].name, "first");
+        assert!(select.ctes[0].columns.is_empty());
+        assert_eq!(select.ctes[1].name, "second");
+        assert_eq!(select.ctes[1].columns, vec!["x", "y"]);
+        assert_eq!(select.from.name(), Some("second"));
+    }
+
+    #[test]
+    fn parses_derived_tables_and_expression_subqueries() {
+        let select = parse_sql(
+            "SELECT t.a FROM (SELECT a FROM s WHERE a IN (SELECT a FROM s)) AS t(a)
+             WHERE EXISTS (SELECT 1 FROM s) AND (SELECT max(a) FROM s) > 1",
+        )
+        .unwrap();
+        assert!(matches!(select.from, TableRef::Subquery { .. }));
+        assert_eq!(select.from.alias(), Some("t"));
+        let selection = select.selection.unwrap();
+        assert!(matches!(
+            selection,
+            Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_recursive_ctes_and_in_value_lists() {
+        let error = parse_sql("WITH RECURSIVE c AS (SELECT a FROM t) SELECT * FROM c").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("WITH RECURSIVE is not supported"),
+            "{error}"
+        );
+        let error = parse_sql("SELECT a FROM t WHERE a IN (1, 2)").unwrap_err();
+        assert!(
+            error.to_string().contains("value lists are not supported"),
+            "{error}"
+        );
+        let error = parse_sql("SELECT * FROM (SELECT a FROM t)").unwrap_err();
+        assert!(error.to_string().contains("requires an alias"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_subqueries() {
+        let mut sql = "SELECT 1 FROM t".to_string();
+        for _ in 0..MAX_QUERY_DEPTH + 2 {
+            sql = format!("SELECT ({sql}) FROM t");
+        }
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("query nesting"), "{error}");
     }
 
     #[test]

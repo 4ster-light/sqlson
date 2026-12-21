@@ -98,7 +98,10 @@ corrupt readable snapshots, and concurrent readers see a consistent snapshot.
 
 ## Milestone 0.6 - Query language and performance
 
-- [ ] CTEs, subqueries and then correlated subqueries.
+- [x] Non-recursive CTEs (single/multiple, optional column lists), derived
+      tables in `FROM` with aliases and optional column lists.
+- [x] Scalar, `IN` and `EXISTS` expression subqueries, including correlated
+      subqueries, nested correlation and SQL null semantics.
 - [ ] Selection vectors and late materialization, string dictionaries,
       parallel morsel-driven execution, radix joins and statistics.
 
@@ -134,3 +137,10 @@ command; interactive behavior remains optional when input is not a terminal.
   environments where mapping is unavailable. Plain files must still not be
   modified or truncated while an engine is open; buffered mode is not a
   snapshot-isolation mechanism for write mode.
+- Query-language limits: `WITH` is non-recursive (`WITH RECURSIVE` is rejected),
+  `IN` accepts a subquery rather than a value list, and derived tables/CTE
+  bodies cannot correlate with enclosing query columns (`LATERAL` is not
+  implemented). CTE and derived subplans are inlined per reference, so a CTE
+  referenced several times is executed once per reference. Correlated
+  subqueries re-execute their subplan per outer row; caching/decorrelation is
+  future performance work.

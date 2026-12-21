@@ -10,6 +10,19 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- `WITH` common table expressions (single and multiple, optional column lists,
+  earlier definitions visible to later ones and nested `WITH` scopes), derived
+  tables in `FROM`/joins with aliases and optional column lists, and scalar,
+  `IN` and `EXISTS` expression subqueries.
+- Correlated subqueries, including correlation across nested query blocks and
+  references to grouped outer columns, with linear per-subquery correlation
+  parameters in the physical plan.
+- SQL null semantics for `IN`/`NOT IN` (empty sets, null left operands and
+  nulls in subquery results), scalar-subquery cardinality/column validation and
+  query-nesting depth limiting.
+- Integration tests covering CTE shadowing, derived-table aliases, scalar/IN/
+  EXISTS correlation, null semantics, name-resolution errors and unsupported
+  feature errors.
 - Exact `decimal` type (`DataType::Decimal`, `Value::Decimal`, `Decimal`) backed
   by a scaled `i128` with 38-digit precision and 18-digit scale: parsing,
   formatting, `CAST`, CSV scalar parsing, exact comparisons and ordering
@@ -108,11 +121,22 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Numeric coercion is documented in one place: values keep parsed decimal
   scale for display, comparisons across `int64`/`decimal`/`float64` are exact,
   and arithmetic widens through `int64` -> `decimal` -> `float64`.
+- The parser AST now models CTEs, derived tables and expression subqueries; the
+  planner carries planned subqueries and outer references in logical
+  expressions, and the executor evaluates subqueries with an execution context
+  carrying correlation parameters.
+- CTE and derived-table subplans are optimized independently while predicate
+  pushdown and projection pruning continue to account for columns referenced
+  from correlated subqueries.
 - Documentation now describes logical predicate pushdown, the structured
   `ScanExpr` hand-off through `Catalog::scan_with`, CSV-side predicate/limit
   and statistics pushdown (across multi-part, gzip/buffered, headerless and
   configured-null-marker tables) and the executor's `FilterStream` for
   residual predicates.
+- Documentation now describes CTEs, derived tables, expression subqueries and
+  their current limits (non-recursive CTEs, subquery-only `IN`, uncorrelated
+  derived tables/CTE bodies, inlined/uncached subquery execution), alongside
+  storage-side CSV pushdown through `Catalog::scan_with`.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
 - CSV mappings or buffered copies are retained by the table and scan streams,
