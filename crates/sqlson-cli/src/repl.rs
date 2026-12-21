@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 
 use anyhow::Result;
-use sqlson::Engine;
+use sqlson::{Engine, ExecutionResult};
 
 use crate::output::{self, OutputFormat};
 
@@ -144,8 +144,11 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
-    match engine.query(sql) {
-        Ok(result) => output::write_result(out, &result, format)?,
+    match engine.execute(sql) {
+        Ok(ExecutionResult::Query(result)) => output::write_result(out, &result, format)?,
+        Ok(ExecutionResult::Write { rows_affected }) => {
+            writeln!(out, "{rows_affected} row(s) affected")?
+        }
         Err(error) => writeln!(err, "error: {error}")?,
     }
     Ok(())
@@ -161,7 +164,11 @@ fn write_help(out: &mut dyn Write) -> Result<()> {
          .quit                leave the shell\n\
          \n\
          SQL: SELECT [DISTINCT] ... FROM ... [INNER|LEFT|RIGHT|FULL JOIN ... ON ...]\n\
-         \x20    [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n]"
+         \x20    [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n]\n\
+         \x20    CREATE TABLE [IF NOT EXISTS] t AS SELECT ... | (columns...)\n\
+         \x20    INSERT INTO t [(columns)] VALUES (...), ... | SELECT ...\n\
+         \x20    COPY t [(columns)] FROM|TO 'path' [WITH (FORMAT CSV, DELIMITER ',', HEADER true)]\n\
+         \x20    DROP TABLE [IF EXISTS] t"
     )?;
     Ok(())
 }

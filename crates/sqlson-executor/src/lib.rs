@@ -15,6 +15,7 @@ mod operators;
 mod pushdown;
 mod runtime;
 mod sort;
+mod write;
 
 use std::fmt;
 use std::sync::Arc;
@@ -27,12 +28,26 @@ pub(crate) use runtime::{EvalContext, Runtime};
 /// Runs physical plans against a catalog.
 pub struct Executor {
     catalog: Arc<dyn Catalog>,
+    write_catalog: Arc<dyn Catalog>,
 }
 
 impl Executor {
-    /// Creates an executor over `catalog`.
+    /// Creates an executor over `catalog` for both reads and writes.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
-        Self { catalog }
+        let write_catalog = Arc::clone(&catalog);
+        Self {
+            catalog,
+            write_catalog,
+        }
+    }
+
+    /// Creates an executor that reads from `catalog` (usually a pinned
+    /// snapshot) and commits write statements through `write_catalog`.
+    pub fn with_write_catalog(catalog: Arc<dyn Catalog>, write_catalog: Arc<dyn Catalog>) -> Self {
+        Self {
+            catalog,
+            write_catalog,
+        }
     }
 
     /// Builds the operator tree for `plan` and returns its output stream.

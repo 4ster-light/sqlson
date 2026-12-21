@@ -502,6 +502,19 @@ fn bind_expr(
     }
 }
 
+/// Binds a lowered standalone expression against an empty input schema.
+pub(crate) fn bind_constant_expr(expr: &LogicalExpr, catalog: &dyn Catalog) -> Result<ScalarExpr> {
+    let schema = Schema::empty();
+    let mut binder = QueryBinder::new(catalog, Vec::new());
+    let bound = bind_expr(expr, &schema, &mut binder)?;
+    if !binder.free_refs.is_empty() {
+        return Err(Error::semantic(
+            "constant expression cannot reference columns of an outer query".to_string(),
+        ));
+    }
+    Ok(bound)
+}
+
 /// Plans a query block as a top-level statement.
 pub(crate) fn plan_plan(node: &LogicalPlan, catalog: &dyn Catalog) -> Result<PhysicalPlan> {
     let (physical, free_refs) = plan_query(node, catalog, Vec::new())?;

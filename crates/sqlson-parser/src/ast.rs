@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use sqlson_types::DataType;
+
 /// A common table expression from a `WITH` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cte {
@@ -14,6 +16,137 @@ pub struct Cte {
     pub columns: Vec<String>,
     /// Query producing the CTE rows.
     pub query: Box<Select>,
+}
+
+/// A complete SQL statement.
+///
+/// `Select` carries the full query AST including CTEs; keeping it inline
+/// preserves the public statement API while the parser holds one statement at
+/// a time.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    /// A `SELECT` query.
+    Select(Select),
+    /// `CREATE TABLE ... AS SELECT ...` or `CREATE TABLE ... (...)`.
+    CreateTable(CreateTable),
+    /// `INSERT INTO ...`.
+    Insert(Insert),
+    /// `COPY ... FROM/TO ...`.
+    Copy(Copy),
+    /// `DROP TABLE ...`.
+    DropTable {
+        /// Table to drop.
+        name: String,
+        /// Ignore a missing table when true (`IF EXISTS`).
+        if_exists: bool,
+    },
+}
+
+/// A `CREATE TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTable {
+    /// Name of the new table.
+    pub name: String,
+    /// Leave an existing table untouched when true (`IF NOT EXISTS`).
+    pub if_not_exists: bool,
+    /// Either an `AS SELECT ...` query or an explicit column list.
+    pub body: CreateTableBody,
+}
+
+/// Body of a `CREATE TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CreateTableBody {
+    /// `CREATE TABLE name AS SELECT ...`.
+    As(Box<Select>),
+    /// `CREATE TABLE name (column type, ...)`.
+    Columns(Vec<ColumnDefinition>),
+}
+
+/// One column in `CREATE TABLE name (...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDefinition {
+    /// Column name.
+    pub name: String,
+    /// Column type.
+    pub data_type: DataType,
+    /// Whether the column accepts nulls; true unless `NOT NULL` was written.
+    pub nullable: bool,
+}
+
+/// An `INSERT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    /// Target table name.
+    pub table: String,
+    /// Optional explicit target column names.
+    pub columns: Option<Vec<String>>,
+    /// Values or a query supplying the rows.
+    pub source: InsertSource,
+}
+
+/// Source of rows for `INSERT`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// `VALUES (...), (...)`.
+    Values(Vec<Vec<Expr>>),
+    /// `INSERT INTO ... SELECT ...`.
+    Query(Box<Select>),
+}
+
+/// A `COPY` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Copy {
+    /// Table or query being copied.
+    pub target: CopyTarget,
+    /// Direction of the copy.
+    pub direction: CopyDirection,
+    /// Path of the CSV file.
+    pub path: String,
+    /// Formatting and parsing options.
+    pub options: CopyOptions,
+}
+
+/// What a `COPY` statement reads from or writes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyTarget {
+    /// `COPY table [(columns)] ...`.
+    Table {
+        /// Table name.
+        name: String,
+        /// Optional column names for `COPY TO` or positional target columns
+        /// for `COPY FROM`.
+        columns: Option<Vec<String>>,
+    },
+    /// `COPY (SELECT ...) TO ...`.
+    Query(Box<Select>),
+}
+
+/// Direction of a `COPY` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyDirection {
+    /// `COPY ... FROM 'path'` loads rows.
+    From,
+    /// `COPY ... TO 'path'` writes rows.
+    To,
+}
+
+/// CSV options attached to `COPY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyOptions {
+    /// Field delimiter, `,` by default.
+    pub delimiter: u8,
+    /// Whether the CSV file contains a header record; true by default.
+    pub header: bool,
+}
+
+impl Default for CopyOptions {
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            header: true,
+        }
+    }
 }
 
 /// A complete `SELECT` statement.

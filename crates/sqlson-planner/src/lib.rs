@@ -17,6 +17,7 @@ mod expr;
 mod logical;
 mod physical;
 mod rules;
+mod statement;
 #[cfg(test)]
 mod test_catalog;
 
@@ -24,8 +25,9 @@ pub use expr::{AggregateFunction, ScalarExpr, ScalarFunction};
 pub use logical::{AggregateCall, LogicalExpr, LogicalPlan, OrderKey, ProjectionItem, SortKey};
 pub use physical::{AggregateSpec, PhysicalPlan, PhysicalSortKey};
 pub use sqlson_parser::{BinaryOp, CastTarget, JoinType, SortDirection, UnaryOp};
+pub use statement::PlannedStatement;
 
-use sqlson_parser::Select;
+use sqlson_parser::{Select, Statement};
 use sqlson_types::{Catalog, Result};
 
 /// Builds the unoptimized logical plan for a parsed statement.
@@ -50,12 +52,17 @@ pub fn plan(select: &Select, catalog: &dyn Catalog) -> Result<PhysicalPlan> {
     physical_plan(&optimized, catalog)
 }
 
+/// Plans any parsed statement, including write statements.
+pub fn plan_statement(statement: &Statement, catalog: &dyn Catalog) -> Result<PlannedStatement> {
+    statement::plan_statement(statement, catalog)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use sqlson_parser::parse_sql;
+    use sqlson_parser::{parse_sql, parse_statement};
 
     fn plans(sql: &str) -> PhysicalPlan {
         let catalog = test_catalog::TestCatalog::sales();
@@ -170,5 +177,91 @@ mod tests {
     fn order_by_ordinal_uses_the_projected_column() {
         let plan = plans("SELECT region FROM sales ORDER BY 1 DESC");
         assert!(format!("{plan}").contains("Sort"));
+    }
+
+    #[test]
+    fn plans_create_table_as_with_qualified_target_schema() {
+        let catalog = test_catalog::TestCatalog::sales();
+        let statement = parse_statement(
+            "CREATE TABLE totals AS SELECT region, sum(amount) AS total \
+             FROM sales GROUP BY region",
+        )
+        .unwrap();
+        let planned = plan_statement(&statement, &catalog).unwrap();
+        match planned {
+            PlannedStatement::CreateTableAs {
+                name,
+                target_schema,
+                ..
+            } => {
+                assert_eq!(name, "totals");
+                assert_eq!(target_schema.headers(), vec!["region", "total"]);
+                assert_eq!(
+                    target_schema
+                        .field(0)
+                        .and_then(|field| field.relation.clone()),
+                    Some("totals".to_string())
+                );
+            }
+            other => panic!("unexpected plan {other}"),
+        }
+    }
+
+    #[test]
+    fn plans_insert_with_column_mapping_and_type_errors() {
+        let catalog = test_catalog::TestCatalog::sales();
+        let statement =
+            parse_statement("INSERT INTO sales (amount, region) VALUES (1.5, 'north')").unwrap();
+        let planned = plan_statement(&statement, &catalog).unwrap();
+        match planned {
+            PlannedStatement::InsertValues {
+                column_indices,
+                target_schema,
+                rows,
+                ..
+            } => {
+                assert_eq!(column_indices, vec![1, 0]);
+                assert_eq!(target_schema.len(), 3);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].len(), 2);
+            }
+            other => panic!("unexpected plan {other}"),
+        }
+
+        let statement =
+            parse_statement("INSERT INTO sales (region) VALUES ('north'), (123)").unwrap();
+        assert!(plan_statement(&statement, &catalog).is_ok());
+
+        let statement = parse_statement("INSERT INTO sales (nope) VALUES (1)").unwrap();
+        let error = plan_statement(&statement, &catalog).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown column 'nope'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn plans_copy_from_and_copy_to() {
+        let catalog = test_catalog::TestCatalog::sales();
+        let statement =
+            parse_statement("COPY new_table FROM 'input.csv' WITH (DELIMITER ';')").unwrap();
+        let planned = plan_statement(&statement, &catalog).unwrap();
+        assert!(matches!(
+            planned,
+            PlannedStatement::CopyFrom {
+                ref table,
+                delimiter: b';',
+                ..
+            } if table == "new_table"
+        ));
+
+        let statement = parse_statement("COPY sales (region) TO 'out.csv'").unwrap();
+        let planned = plan_statement(&statement, &catalog).unwrap();
+        match planned {
+            PlannedStatement::CopyTo { plan, .. } => {
+                assert_eq!(plan.schema().headers(), vec!["region"]);
+            }
+            other => panic!("unexpected plan {other}"),
+        }
     }
 }

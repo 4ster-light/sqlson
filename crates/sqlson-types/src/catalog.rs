@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::batch::Batch;
@@ -410,11 +411,15 @@ pub struct ScanRequest {
     pub statistics: bool,
 }
 
-/// Read-only access to a set of named tables.
+/// Access to a set of named tables, optionally mutable.
 ///
 /// Storage implements this trait; the planner uses it for name resolution and
 /// the executor uses it to scan data. Keeping the trait here lets storage and
 /// execution meet without either depending on the other.
+///
+/// Read methods are required. Write methods have default implementations that
+/// return [`Error::Unsupported`], so existing read-only catalogs keep working
+/// unchanged while mutable storage can opt in.
 pub trait Catalog: Send + Sync {
     /// Schema of `table`, including the table name as each field's relation.
     fn table_schema(&self, table: &str) -> Result<Arc<Schema>>;
@@ -458,6 +463,65 @@ pub trait Catalog: Send + Sync {
     /// sets [`ScanRequest::statistics`].
     fn table_statistics(&self, _table: &str) -> Result<Option<TableStatistics>> {
         Ok(None)
+    }
+
+    /// Creates a table with `schema` and `rows`, returning the number of rows
+    /// stored.
+    ///
+    /// Rows must be full-width, matching the field order of `schema`. When
+    /// `if_not_exists` is true, an existing table with the same name is left
+    /// untouched and `Ok(0)` is returned. The write is atomic and durable for
+    /// catalogs that support writes.
+    fn create_table(
+        &self,
+        _name: &str,
+        _schema: &Schema,
+        _rows: Vec<Vec<Value>>,
+        _if_not_exists: bool,
+    ) -> Result<usize> {
+        Err(Error::unsupported(
+            "this catalog does not support write statements",
+        ))
+    }
+
+    /// Appends full-width rows to an existing table, returning how many were
+    /// inserted. The write is atomic and durable for catalogs that support
+    /// writes.
+    fn insert_rows(&self, _table: &str, _rows: Vec<Vec<Value>>) -> Result<usize> {
+        Err(Error::unsupported(
+            "this catalog does not support write statements",
+        ))
+    }
+
+    /// Loads rows from a CSV file into `table`.
+    ///
+    /// When `table` exists, `columns` optionally selects and orders the target
+    /// columns by name; otherwise source CSV columns are matched to target
+    /// columns by header name (or positionally when `header` is false). When
+    /// `table` does not exist, a table is created from the CSV header and
+    /// inferred types; `columns` may supply the target column names. Returns
+    /// the number of rows loaded.
+    fn copy_from_csv(
+        &self,
+        _table: &str,
+        _columns: Option<&[String]>,
+        _path: &Path,
+        _delimiter: u8,
+        _header: bool,
+    ) -> Result<usize> {
+        Err(Error::unsupported(
+            "this catalog does not support write statements",
+        ))
+    }
+
+    /// Drops `table`.
+    ///
+    /// When `if_exists` is true a missing table is ignored. The write is
+    /// atomic and durable for catalogs that support writes.
+    fn drop_table(&self, _table: &str, _if_exists: bool) -> Result<()> {
+        Err(Error::unsupported(
+            "this catalog does not support write statements",
+        ))
     }
 }
 

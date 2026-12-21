@@ -2,8 +2,8 @@
 //!
 //! The grammar covers `WITH` common table expressions, derived tables in
 //! `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and scalar,
-//! `IN` and `EXISTS` subqueries in expressions. Set operations and write
-//! statements are rejected by the parser.
+//! `IN` and `EXISTS` subqueries in expressions. Set operations are
+//! rejected by the parser; write statements are parsed by [`parse_statement`].
 
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -11,16 +11,18 @@
 pub mod ast;
 
 pub use ast::{
-    BinaryOp, CastTarget, ColumnRef, Cte, Expr, Join, JoinType, Literal, OrderBy, Select,
-    SelectItem, SortDirection, TableRef, UnaryOp,
+    BinaryOp, CastTarget, ColumnDefinition, ColumnRef, Copy, CopyDirection, CopyOptions,
+    CopyTarget, CreateTable, CreateTableBody, Cte, Expr, Insert, InsertSource, Join, JoinType,
+    Literal, OrderBy, Select, SelectItem, SortDirection, Statement, TableRef, UnaryOp,
 };
 
 use sqlson_lexer::{Keyword, Token, TokenKind, tokenize};
-use sqlson_types::{Error, Location, Result};
+use sqlson_types::{DataType, Error, Location, Result};
 
-/// Parses one SQL statement.
+/// Parses one `SELECT` statement.
 ///
-/// Trailing whitespace, comments and a semicolon are accepted.
+/// Trailing whitespace, comments and a semicolon are accepted. Use
+/// [`parse_statement`] for `CREATE`, `INSERT`, `COPY` and `DROP` statements.
 ///
 /// ```
 /// use sqlson_parser::parse_sql;
@@ -33,11 +35,26 @@ pub fn parse_sql(input: &str) -> Result<Select> {
     let tokens = tokenize(input)?;
     let mut parser = Parser::new(tokens);
     let select = parser.parse_select()?;
-    parser.consume_punct(&TokenKind::Semicolon);
-    if !matches!(parser.current().kind, TokenKind::Eof) {
-        return Err(parser.unexpected("end of statement"));
-    }
+    parser.finish_statement()?;
     Ok(select)
+}
+
+/// Parses one SQL statement, including queries and write statements.
+///
+/// Trailing whitespace, comments and a semicolon are accepted.
+///
+/// ```
+/// use sqlson_parser::{Statement, parse_statement};
+///
+/// let statement = parse_statement("CREATE TABLE totals AS SELECT region FROM sales").unwrap();
+/// assert!(matches!(statement, Statement::CreateTable(_)));
+/// ```
+pub fn parse_statement(input: &str) -> Result<Statement> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(tokens);
+    let statement = parser.parse_statement()?;
+    parser.finish_statement()?;
+    Ok(statement)
 }
 
 /// Maximum nesting depth of expression parsing, including parentheses, unary
@@ -181,6 +198,30 @@ impl Parser {
         self.at_keyword(Keyword::Select) || self.at_keyword(Keyword::With)
     }
 
+    fn parse_statement(&mut self) -> Result<Statement> {
+        if self.at_query_start() {
+            Ok(Statement::Select(self.parse_select()?))
+        } else if self.at_keyword(Keyword::Create) {
+            Ok(Statement::CreateTable(self.parse_create_table()?))
+        } else if self.at_keyword(Keyword::Insert) {
+            Ok(Statement::Insert(self.parse_insert()?))
+        } else if self.at_keyword(Keyword::Copy) {
+            Ok(Statement::Copy(self.parse_copy()?))
+        } else if self.at_keyword(Keyword::Drop) {
+            self.parse_drop_table()
+        } else {
+            Err(self.unexpected("SELECT, CREATE, INSERT, COPY or DROP"))
+        }
+    }
+
+    fn finish_statement(&mut self) -> Result<()> {
+        self.consume_punct(&TokenKind::Semicolon);
+        if !matches!(self.current().kind, TokenKind::Eof) {
+            return Err(self.unexpected("end of statement"));
+        }
+        Ok(())
+    }
+
     fn parse_select(&mut self) -> Result<Select> {
         if self.query_depth >= MAX_QUERY_DEPTH {
             return Err(Error::syntax(
@@ -322,6 +363,245 @@ impl Parser {
             }
         }
         Ok(ctes)
+    }
+
+    fn parse_create_table(&mut self) -> Result<CreateTable> {
+        self.expect_keyword(Keyword::Create)?;
+        self.expect_keyword(Keyword::Table)?;
+        let mut if_not_exists = false;
+        if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            if_not_exists = true;
+        }
+        let name = self.parse_name("a table name")?;
+        let body = if self.consume_keyword(Keyword::As) {
+            CreateTableBody::As(Box::new(self.parse_select()?))
+        } else if self.consume_punct(&TokenKind::LParen) {
+            let mut columns = Vec::new();
+            loop {
+                columns.push(self.parse_column_definition()?);
+                if !self.consume_punct(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_punct(&TokenKind::RParen, "')'")?;
+            CreateTableBody::Columns(columns)
+        } else {
+            return Err(self.unexpected("AS or '(' after the table name"));
+        };
+        Ok(CreateTable {
+            name,
+            if_not_exists,
+            body,
+        })
+    }
+
+    fn parse_column_definition(&mut self) -> Result<ColumnDefinition> {
+        let name = self.parse_name("a column name")?;
+        let location = self.current().location;
+        let type_name = self.parse_name("a column type")?;
+        let data_type = DataType::parse(&type_name).ok_or_else(|| {
+            Error::syntax(
+                format!(
+                    "unknown column type '{type_name}'; use boolean, int64, decimal, float64 or utf8"
+                ),
+                location,
+            )
+        })?;
+        if data_type == DataType::Null {
+            return Err(Error::syntax("NULL is not a valid column type", location));
+        }
+        let nullable = if self.consume_keyword(Keyword::Not) {
+            self.expect_keyword(Keyword::Null)?;
+            false
+        } else {
+            self.consume_keyword(Keyword::Null);
+            true
+        };
+        Ok(ColumnDefinition {
+            name,
+            data_type,
+            nullable,
+        })
+    }
+
+    fn parse_optional_column_list(&mut self) -> Result<Option<Vec<String>>> {
+        if !self.consume_punct(&TokenKind::LParen) {
+            return Ok(None);
+        }
+        let mut columns = Vec::new();
+        loop {
+            columns.push(self.parse_name("a column name")?);
+            if !self.consume_punct(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_punct(&TokenKind::RParen, "')'")?;
+        Ok(Some(columns))
+    }
+
+    fn parse_insert(&mut self) -> Result<Insert> {
+        self.expect_keyword(Keyword::Insert)?;
+        self.expect_keyword(Keyword::Into)?;
+        let table = self.parse_name("a table name")?;
+        let columns = self.parse_optional_column_list()?;
+        let source = if self.consume_keyword(Keyword::Values) {
+            InsertSource::Values(self.parse_values()?)
+        } else if self.at_query_start() {
+            InsertSource::Query(Box::new(self.parse_select()?))
+        } else {
+            return Err(self.unexpected("VALUES or SELECT"));
+        };
+        Ok(Insert {
+            table,
+            columns,
+            source,
+        })
+    }
+
+    fn parse_values(&mut self) -> Result<Vec<Vec<Expr>>> {
+        let mut rows = Vec::new();
+        loop {
+            self.expect_punct(&TokenKind::LParen, "'('")?;
+            let mut row = Vec::new();
+            if !self.consume_punct(&TokenKind::RParen) {
+                loop {
+                    row.push(self.parse_expr()?);
+                    if !self.consume_punct(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_punct(&TokenKind::RParen, "')'")?;
+            }
+            rows.push(row);
+            if !self.consume_punct(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn parse_copy(&mut self) -> Result<Copy> {
+        self.expect_keyword(Keyword::Copy)?;
+        let target = if self.consume_punct(&TokenKind::LParen) {
+            let select = self.parse_select()?;
+            self.expect_punct(&TokenKind::RParen, "')'")?;
+            CopyTarget::Query(Box::new(select))
+        } else {
+            let name = self.parse_name("a table name")?;
+            let columns = self.parse_optional_column_list()?;
+            CopyTarget::Table { name, columns }
+        };
+        let direction = if self.consume_keyword(Keyword::From) {
+            CopyDirection::From
+        } else if self.consume_keyword(Keyword::To) {
+            CopyDirection::To
+        } else {
+            return Err(self.unexpected("FROM or TO"));
+        };
+        let location = self.current().location;
+        let path = match self.current().kind.clone() {
+            TokenKind::String(text) => {
+                self.advance();
+                text
+            }
+            _ => return Err(self.unexpected("a file path string")),
+        };
+        if direction == CopyDirection::From && matches!(target, CopyTarget::Query(_)) {
+            return Err(Error::syntax(
+                "COPY ... FROM requires a table target; queries are only supported with COPY ... TO",
+                location,
+            ));
+        }
+        let options = if self.consume_keyword(Keyword::With) {
+            self.parse_copy_options()?
+        } else {
+            CopyOptions::default()
+        };
+        Ok(Copy {
+            target,
+            direction,
+            path,
+            options,
+        })
+    }
+
+    fn parse_copy_options(&mut self) -> Result<CopyOptions> {
+        self.expect_punct(&TokenKind::LParen, "'(' after WITH")?;
+        let mut options = CopyOptions::default();
+        loop {
+            let location = self.current().location;
+            let name = self.parse_name("a COPY option name")?;
+            match name.to_ascii_lowercase().as_str() {
+                "format" => {
+                    let value = self.parse_option_word()?;
+                    if !value.eq_ignore_ascii_case("csv") {
+                        return Err(Error::syntax(
+                            format!("unsupported COPY format '{value}'; only CSV is supported"),
+                            location,
+                        ));
+                    }
+                }
+                "delimiter" => {
+                    let location = self.current().location;
+                    let value = self.parse_option_word()?;
+                    let bytes = value.as_bytes();
+                    if bytes.len() != 1 || !bytes[0].is_ascii() {
+                        return Err(Error::syntax(
+                            "COPY delimiter must be a single ASCII character",
+                            location,
+                        ));
+                    }
+                    options.delimiter = bytes[0];
+                }
+                "header" => {
+                    let location = self.current().location;
+                    options.header = if self.consume_keyword(Keyword::True) {
+                        true
+                    } else if self.consume_keyword(Keyword::False) {
+                        false
+                    } else {
+                        return Err(Error::syntax("COPY header expects TRUE or FALSE", location));
+                    };
+                }
+                other => {
+                    return Err(Error::syntax(
+                        format!(
+                            "unsupported COPY option '{other}'; use FORMAT CSV, DELIMITER or HEADER"
+                        ),
+                        location,
+                    ));
+                }
+            }
+            if !self.consume_punct(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_punct(&TokenKind::RParen, "')'")?;
+        Ok(options)
+    }
+
+    fn parse_option_word(&mut self) -> Result<String> {
+        match self.current().kind.clone() {
+            TokenKind::Ident(name) | TokenKind::QuotedIdent(name) | TokenKind::String(name) => {
+                self.advance();
+                Ok(name)
+            }
+            _ => Err(self.unexpected("an option value")),
+        }
+    }
+
+    fn parse_drop_table(&mut self) -> Result<Statement> {
+        self.expect_keyword(Keyword::Drop)?;
+        self.expect_keyword(Keyword::Table)?;
+        let mut if_exists = false;
+        if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            if_exists = true;
+        }
+        let name = self.parse_name("a table name")?;
+        Ok(Statement::DropTable { name, if_exists })
     }
 
     fn parse_limit(&mut self) -> Result<u64> {
@@ -1058,5 +1338,120 @@ mod tests {
         let depth = MAX_EXPRESSION_DEPTH / 2;
         let sql = format!("SELECT {}a{} FROM t", "(".repeat(depth), ")".repeat(depth));
         assert!(parse_sql(&sql).is_ok());
+    }
+
+    #[test]
+    fn parses_create_table_as_and_columns() {
+        let statement =
+            parse_statement("CREATE TABLE IF NOT EXISTS totals AS SELECT region FROM sales")
+                .unwrap();
+        match statement {
+            Statement::CreateTable(create) => {
+                assert_eq!(create.name, "totals");
+                assert!(create.if_not_exists);
+                assert!(matches!(create.body, CreateTableBody::As(_)));
+            }
+            other => panic!("unexpected statement {other:?}"),
+        }
+
+        let statement =
+            parse_statement("CREATE TABLE t (id int64 NOT NULL, name utf8 NULL, ok boolean)")
+                .unwrap();
+        match statement {
+            Statement::CreateTable(create) => match create.body {
+                CreateTableBody::Columns(columns) => {
+                    assert_eq!(columns.len(), 3);
+                    assert_eq!(columns[0].data_type, DataType::Int64);
+                    assert!(!columns[0].nullable);
+                    assert_eq!(columns[1].data_type, DataType::Utf8);
+                    assert!(columns[1].nullable);
+                }
+                other => panic!("unexpected body {other:?}"),
+            },
+            other => panic!("unexpected statement {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_insert_values_and_select() {
+        let statement =
+            parse_statement("INSERT INTO t (a, b) VALUES (1, 'x'), (1 + 2, upper('y'))").unwrap();
+        match statement {
+            Statement::Insert(insert) => {
+                assert_eq!(insert.table, "t");
+                assert_eq!(insert.columns, Some(vec!["a".to_string(), "b".to_string()]));
+                match insert.source {
+                    InsertSource::Values(rows) => {
+                        assert_eq!(rows.len(), 2);
+                        assert_eq!(rows[0].len(), 2);
+                    }
+                    other => panic!("unexpected insert source {other:?}"),
+                }
+            }
+            other => panic!("unexpected statement {other:?}"),
+        }
+
+        let statement = parse_statement("INSERT INTO t SELECT * FROM sales").unwrap();
+        assert!(matches!(
+            statement,
+            Statement::Insert(Insert {
+                source: InsertSource::Query(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_copy_directions_and_options() {
+        let statement = parse_statement(
+            "COPY sales (region, amount) FROM 'in.csv'              WITH (FORMAT CSV, DELIMITER ';', HEADER false)",
+        )
+        .unwrap();
+        match statement {
+            Statement::Copy(copy) => {
+                assert_eq!(copy.direction, CopyDirection::From);
+                assert_eq!(copy.path, "in.csv");
+                assert_eq!(copy.options.delimiter, b';');
+                assert!(!copy.options.header);
+                assert!(matches!(
+                    copy.target,
+                    CopyTarget::Table {
+                        ref name,
+                        columns: Some(_)
+                    } if name == "sales"
+                ));
+            }
+            other => panic!("unexpected statement {other:?}"),
+        }
+
+        let statement = parse_statement("COPY (SELECT * FROM sales) TO 'out.csv'").unwrap();
+        assert!(matches!(
+            statement,
+            Statement::Copy(Copy {
+                direction: CopyDirection::To,
+                target: CopyTarget::Query(_),
+                ..
+            })
+        ));
+
+        let error = parse_statement("COPY (SELECT * FROM sales) FROM 'in.csv'").unwrap_err();
+        assert!(error.to_string().contains("COPY ... FROM"), "{error}");
+        let error = parse_statement("COPY sales FROM 'in.csv' WITH (FORMAT PARQUET)").unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported COPY format"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parses_drop_table() {
+        let statement = parse_statement("DROP TABLE IF EXISTS gone;").unwrap();
+        assert!(matches!(
+            statement,
+            Statement::DropTable {
+                ref name,
+                if_exists: true
+            } if name == "gone"
+        ));
     }
 }

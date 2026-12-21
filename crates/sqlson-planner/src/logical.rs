@@ -698,6 +698,23 @@ fn try_resolve(schema: &Schema, column: &ColumnRef) -> Result<Option<usize>> {
     }
 }
 
+/// Lowers a standalone expression that cannot reference table columns.
+///
+/// Used by write statements such as `INSERT ... VALUES` whose expressions are
+/// evaluated as constants but still support the full scalar expression,
+/// function, cast and subquery grammar.
+pub(crate) fn lower_constant_expr(expr: &Expr, catalog: &dyn Catalog) -> Result<LogicalExpr> {
+    let ctx = BuildContext {
+        catalog,
+        ctes: Vec::new(),
+        outer: Vec::new(),
+    };
+    let scope = Schema::empty();
+    let lowered = ctx.lower_expr(expr, &scope)?;
+    let _ = logical_type(&lowered, &scope)?;
+    Ok(lowered)
+}
+
 /// Builds the logical plan for a parsed statement.
 pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
     build_select_internal(select, catalog, &[], &[])

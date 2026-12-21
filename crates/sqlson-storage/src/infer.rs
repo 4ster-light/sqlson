@@ -257,7 +257,7 @@ fn validate_header(path: &Path, line: usize, names: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn detect_type(text: &str) -> DataType {
+pub(crate) fn detect_type(text: &str) -> DataType {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return DataType::Boolean;
