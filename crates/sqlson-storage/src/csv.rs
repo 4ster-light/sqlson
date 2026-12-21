@@ -1,8 +1,9 @@
 //! Minimal CSV record reader.
 //!
-//! The reader works over the mmap'd file bytes and records field boundaries
-//! instead of allocating strings. Only projected columns are decoded by the
-//! scan, and text is only copied when a quoted field contains escaped quotes.
+//! The reader works over the file bytes (mapped or buffered) and records field
+//! boundaries instead of allocating strings. Only projected columns are decoded
+//! by the scan, and text is only copied when a quoted field contains escaped
+//! quotes.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

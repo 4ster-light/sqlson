@@ -38,6 +38,8 @@ Acceptance criteria: `cargo test --workspace`, `cargo clippy --workspace
 - [x] Unique result headers so duplicate names cannot overwrite JSON object keys.
 - [x] REPL interactivity determined by the passed stream/flag, not process stdin.
 - [x] Retained CSV mmap ownership isolated behind `MappedFile` and documented.
+- [x] Buffered read fallback when mmap cannot be created, with a forced
+      buffered mode for tests and the same scan/stream interface.
 - [x] CHANGELOG, ROADMAP and CONTRIBUTING/release checklist.
 
 Acceptance criteria: every fix has a focused unit or CLI/integration test, and
@@ -112,6 +114,8 @@ command; interactive behavior remains optional when input is not a terminal.
   `Catalog::scan` and the executor evaluates filters in `FilterStream`. The
   seam is in place so CSV pushdown can be added without breaking existing
   catalogs.
-- Mmap remains the CSV read path. Files must not be modified or truncated while
-  an engine is open; a buffered fallback is not required until write mode or
-  snapshot isolation is added.
+- Mmap remains the default CSV read path with a buffered fallback when mapping
+  fails. `ReadMode::Buffered` forces buffered reads for tests and environments
+  where mapping is unavailable. Files must still not be modified or truncated
+  while an engine is open; buffered mode is not a snapshot-isolation mechanism
+  for write mode.

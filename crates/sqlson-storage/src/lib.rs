@@ -5,12 +5,15 @@
 //! inferred from a sample of rows. Types can be overridden per column with
 //! [`CsvOptions`]. Scans decode only the projected columns.
 //!
-//! Files are mapped read-only when the catalog opens and each mapping is
-//! retained for the lifetime of the table (and cloned into active scan
-//! streams), so a scan never uses a mapping it did not keep alive. The single
-//! `unsafe` boundary is `table::MappedFile`. As with any memory-mapped
-//! reader, callers must not modify or truncate backing files while an engine
-//! is open.
+//! Files are mapped read-only by default when the catalog opens and each
+//! mapping is retained for the lifetime of the table (and cloned into active
+//! scan streams), so a scan never uses a mapping it did not keep alive. If a
+//! mapping cannot be created, the file bytes are read into memory instead and
+//! served through the same scan interface; [`ReadMode::Buffered`] forces this
+//! buffered path. The single `unsafe` boundary is `table::MappedFile`, and the
+//! `unsafe` block is isolated in `MappedFile::open`. As with any
+//! memory-mapped reader, callers must not modify or truncate backing files
+//! while an engine is open when they may be mapped.
 
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -113,6 +116,17 @@ impl TypeOverrides {
     }
 }
 
+/// How CSV files are accessed by the storage layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadMode {
+    /// Memory-map each file when possible, falling back to reading its bytes
+    /// into memory when mapping fails.
+    #[default]
+    Auto,
+    /// Read each file fully into memory without attempting a mapping.
+    Buffered,
+}
+
 /// CSV parsing and inference options.
 #[derive(Debug, Clone)]
 pub struct CsvOptions {
@@ -125,6 +139,9 @@ pub struct CsvOptions {
     pub sample_rows: usize,
     /// Explicit column types, applied after inference.
     pub overrides: TypeOverrides,
+    /// How files are read. Memory mapping is attempted by default with a
+    /// buffered fallback; [`ReadMode::Buffered`] forces in-memory reads.
+    pub read_mode: ReadMode,
 }
 
 impl Default for CsvOptions {
@@ -133,6 +150,7 @@ impl Default for CsvOptions {
             delimiter: b',',
             sample_rows: 1000,
             overrides: TypeOverrides::new(),
+            read_mode: ReadMode::Auto,
         }
     }
 }
@@ -155,6 +173,14 @@ impl CsvOptions {
     #[must_use]
     pub fn with_sample_rows(mut self, rows: usize) -> Self {
         self.sample_rows = rows.max(1);
+        self
+    }
+
+    /// Sets how files are read. [`ReadMode::Buffered`] forces buffered reads
+    /// and is useful for tests or environments where mapping is unavailable.
+    #[must_use]
+    pub fn with_read_mode(mut self, read_mode: ReadMode) -> Self {
+        self.read_mode = read_mode;
         self
     }
 }
