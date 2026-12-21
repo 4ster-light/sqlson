@@ -44,7 +44,24 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   checklist and tag convention.
 - `ScanRequest` and `Catalog::scan_with` as a backward-compatible scan
   pushdown seam; the default implementation delegates to `Catalog::scan`, and
-  the executor routes scans through it with an opaque predicate hint.
+  the executor routes scans through it with structured predicate, limit and
+  statistics hints.
+- Dependency-safe `ScanExpr`, `ScanOperand`, `ScanComparison`, `TableStatistics`
+  and `ColumnStatistics` types in `sqlson-types`, plus default
+  `Catalog::supports_scan_pushdown` and `Catalog::table_statistics` methods that
+  preserve existing catalog implementors.
+- CSV-side pushdown of supported comparisons, `IS [NOT] NULL`, boolean
+  combinations and limits through `Catalog::scan_with` for single-file,
+  multi-part, gzip/buffered, headerless and configured-null-marker tables,
+  including exact mixed numeric and decimal comparisons, with residual
+  predicates still evaluated by `FilterStream`; cached row/column statistics
+  cover all parts and prune CSV scans proven empty when the statistics hint is
+  set.
+- Unit and integration tests covering executor pushdown requests, CSV
+  projection-aware predicate and limit filtering, multi-part/gzip/headerless/
+  null-marker pushdown, decimal and mixed numeric comparisons, statistics
+  pruning, residual predicates, catalogs that ignore hints and exact mixed
+  numeric comparisons.
 - Shared comparison and int-to-float widening helpers in `sqlson-types`, with
   exact mixed int/float comparisons beyond 2^53 and boundary tests through the
   executor and facade.
@@ -77,8 +94,11 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Numeric coercion is documented in one place: values keep parsed decimal
   scale for display, comparisons across `int64`/`decimal`/`float64` are exact,
   and arithmetic widens through `int64` -> `decimal` -> `float64`.
-- Documentation now accurately describes logical predicate pushdown and the
-  executor's `FilterStream`; storage only performs projection pushdown.
+- Documentation now describes logical predicate pushdown, the structured
+  `ScanExpr` hand-off through `Catalog::scan_with`, CSV-side predicate/limit
+  and statistics pushdown (across multi-part, gzip/buffered, headerless and
+  configured-null-marker tables) and the executor's `FilterStream` for
+  residual predicates.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
 - CSV mappings or buffered copies are retained by the table and scan streams,

@@ -50,8 +50,10 @@ the full workspace checks above still pass.
 - [x] Introduce a backward-compatible `ScanRequest` (projection plus optional
       predicate, limit and statistics hints) with a default implementation that
       delegates to `Catalog::scan`.
-- [ ] Push supported predicates into CSV scans once the request seam exists,
-      keeping `FilterStream` for residual predicates.
+- [x] Push supported predicates, limits and statistics hints into CSV scans
+      through `ScanRequest`/`ScanExpr` across multi-part, gzip/buffered,
+      headerless and configured-null-marker tables (including decimal and mixed
+      numeric comparisons), keeping `FilterStream` for residual predicates.
 - [x] Complete int/float comparison without precision loss beyond 2^53 and
       document the numeric coercion matrix in one place.
 - [x] Add integration tests for boundary comparisons and casts, including
@@ -111,12 +113,12 @@ command; interactive behavior remains optional when input is not a terminal.
 
 ## Deferred notes
 
-- Storage predicate pushdown is not implemented yet. `Catalog::scan_with`
-  accepts a `ScanRequest` carrying projection, optional predicate, limit and
-  statistics hints, but the default implementation delegates to
-  `Catalog::scan` and the executor evaluates filters in `FilterStream`. The
-  seam is in place so CSV pushdown can be added without breaking existing
-  catalogs.
+- CSV scan pushdown is implemented for comparisons, `IS [NOT] NULL`, boolean
+  combinations, limits and statistics hints through `ScanRequest`/`ScanExpr`
+  across single-file, multi-part, gzip/buffered, headerless and
+  configured-null-marker tables, with statistics covering every part.
+  `FilterStream` remains for residual predicates (functions, casts, arithmetic)
+  and for catalogs that do not advertise pushdown support.
 - Mmap remains the default plain-CSV read path with a buffered fallback when
   mapping fails, while `.csv.gz` parts are decompressed into memory at open.
   `ReadMode::Buffered` forces buffered reads for plain CSV in tests and

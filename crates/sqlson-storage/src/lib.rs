@@ -37,7 +37,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sqlson_types::{BatchStream, Catalog, DataType, Error, Result, Schema};
+use sqlson_types::{
+    BatchStream, Catalog, DataType, Error, Result, ScanRequest, Schema, TableStatistics,
+};
 
 /// Per-column type overrides, keyed by `table.column`.
 #[derive(Debug, Clone, Default)]
@@ -402,6 +404,26 @@ impl Catalog for CsvCatalog {
             .ok_or_else(|| self.unknown_table(table))?;
         Ok(Box::new(table.scan(projection)?))
     }
+
+    fn scan_with(&self, table: &str, request: &ScanRequest) -> Result<Box<dyn BatchStream>> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| self.unknown_table(table))?;
+        Ok(Box::new(table.scan_with(request)?))
+    }
+
+    fn supports_scan_pushdown(&self) -> bool {
+        true
+    }
+
+    fn table_statistics(&self, table: &str) -> Result<Option<TableStatistics>> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| self.unknown_table(table))?;
+        Ok(Some(table.statistics()?))
+    }
 }
 
 impl CsvCatalog {
@@ -420,7 +442,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use sqlson_types::{Catalog, DataType, Decimal, Value};
+    use sqlson_types::{
+        Catalog, DataType, Decimal, ScanComparison, ScanExpr, ScanOperand, ScanPredicate,
+        ScanRequest, Value,
+    };
 
     fn write_fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -771,5 +796,293 @@ mod tests {
         let mut stream = catalog.scan("t", &[0]).unwrap();
         let batch = stream.next().unwrap().unwrap();
         assert_eq!(batch.column(0).unwrap().value(0), Some(Value::Float64(1.0)));
+    }
+
+    fn collect_values(stream: &mut dyn BatchStream) -> Vec<Vec<Value>> {
+        let mut values = Vec::new();
+        for batch in &mut *stream {
+            let batch = batch.unwrap();
+            values.extend(batch.rows());
+        }
+        values
+    }
+
+    #[test]
+    fn scan_with_applies_projection_aware_predicates_and_limit() {
+        let dir = write_fixture();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        assert!(catalog.supports_scan_pushdown());
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::Gt,
+            left: ScanOperand::Column(0),
+            right: ScanOperand::Literal(Value::Float64(5.0)),
+        };
+        let request = ScanRequest {
+            projection: vec![1],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: None,
+            statistics: false,
+        };
+        let mut stream = catalog.scan_with("sales", &request).unwrap();
+        assert_eq!(
+            collect_values(stream.as_mut()),
+            vec![
+                vec![Value::Decimal(Decimal::parse("10.5").unwrap())],
+                vec![Value::Decimal(Decimal::parse("7").unwrap())],
+            ]
+        );
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::Gt,
+            left: ScanOperand::Column(1),
+            right: ScanOperand::Literal(Value::Float64(5.0)),
+        };
+        let request = ScanRequest {
+            projection: vec![0, 1],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: Some(1),
+            statistics: false,
+        };
+        let mut stream = catalog.scan_with("sales", &request).unwrap();
+        assert_eq!(
+            collect_values(stream.as_mut()),
+            vec![vec![
+                Value::Utf8("north".to_string()),
+                Value::Decimal(Decimal::parse("10.5").unwrap()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn scan_with_handles_is_null_and_ignores_opaque_predicates() {
+        let dir = write_fixture();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+
+        let predicate = ScanExpr::IsNull {
+            operand: ScanOperand::Column(1),
+            negated: false,
+        };
+        let request = ScanRequest {
+            projection: vec![0, 2],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            ..ScanRequest::default()
+        };
+        let mut stream = catalog.scan_with("sales", &request).unwrap();
+        assert_eq!(
+            collect_values(stream.as_mut()),
+            vec![vec![Value::Utf8("north".to_string()), Value::Null]]
+        );
+
+        let request = ScanRequest {
+            projection: vec![0],
+            predicate: Some(ScanPredicate::new(7u8)),
+            ..ScanRequest::default()
+        };
+        let mut stream = catalog.scan_with("sales", &request).unwrap();
+        assert_eq!(collect_values(stream.as_mut()).len(), 3);
+    }
+
+    #[test]
+    fn statistics_describe_columns_and_prune_impossible_scans() {
+        let dir = write_fixture();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        let statistics = catalog.table_statistics("sales").unwrap().unwrap();
+        assert_eq!(statistics.row_count, 3);
+        assert_eq!(statistics.columns.len(), 3);
+        assert_eq!(statistics.columns[0].null_count, 0);
+        assert_eq!(
+            statistics.columns[1].min,
+            Some(Value::Decimal(Decimal::parse("3.5").unwrap()))
+        );
+        assert_eq!(
+            statistics.columns[1].max,
+            Some(Value::Decimal(Decimal::parse("10.5").unwrap()))
+        );
+        assert_eq!(statistics.columns[2].null_count, 1);
+        assert_eq!(statistics.columns[2].min, Some(Value::Boolean(false)));
+        assert_eq!(statistics.columns[2].max, Some(Value::Boolean(true)));
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::Gt,
+            left: ScanOperand::Column(0),
+            right: ScanOperand::Literal(Value::Float64(100.0)),
+        };
+        let request = ScanRequest {
+            projection: vec![1],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: None,
+            statistics: true,
+        };
+        let mut stream = catalog.scan_with("sales", &request).unwrap();
+        assert!(collect_values(stream.as_mut()).is_empty());
+    }
+
+    #[test]
+    fn pushdown_and_statistics_span_multi_part_gzip_and_null_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events");
+        std::fs::create_dir(&events).unwrap();
+        std::fs::write(
+            events.join("part-a.csv.gz"),
+            gzip_bytes("id,amount,label\n1,10.5,NULL\n2,3.0,ok\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            events.join("part-b.csv"),
+            "id,amount,label\n3,7.5,NA\n4,,ok\n",
+        )
+        .unwrap();
+        let options = CsvOptions::default()
+            .with_null_marker("NULL")
+            .with_null_marker("NA");
+        let catalog = CsvCatalog::open(dir.path(), options).unwrap();
+
+        let statistics = catalog.table_statistics("events").unwrap().unwrap();
+        assert_eq!(statistics.row_count, 4);
+        assert_eq!(statistics.columns.len(), 3);
+        assert_eq!(statistics.columns[0].min, Some(Value::Int64(1)));
+        assert_eq!(statistics.columns[0].max, Some(Value::Int64(4)));
+        assert_eq!(statistics.columns[1].null_count, 1);
+        assert_eq!(
+            statistics.columns[1].min,
+            Some(Value::Decimal(Decimal::parse("3.0").unwrap()))
+        );
+        assert_eq!(
+            statistics.columns[1].max,
+            Some(Value::Decimal(Decimal::parse("10.5").unwrap()))
+        );
+        assert_eq!(statistics.columns[2].null_count, 2);
+        assert_eq!(
+            statistics.columns[2].min,
+            Some(Value::Utf8("ok".to_string()))
+        );
+        assert_eq!(
+            statistics.columns[2].max,
+            Some(Value::Utf8("ok".to_string()))
+        );
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::GtEq,
+            left: ScanOperand::Column(1),
+            right: ScanOperand::Literal(Value::Decimal(Decimal::parse("7.5").unwrap())),
+        };
+        let request = ScanRequest {
+            projection: vec![0, 1],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            ..ScanRequest::default()
+        };
+        let mut stream = catalog.scan_with("events", &request).unwrap();
+        assert_eq!(
+            collect_values(stream.as_mut()),
+            vec![
+                vec![
+                    Value::Int64(1),
+                    Value::Decimal(Decimal::parse("10.5").unwrap())
+                ],
+                vec![
+                    Value::Int64(3),
+                    Value::Decimal(Decimal::parse("7.5").unwrap())
+                ],
+            ]
+        );
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::GtEq,
+            left: ScanOperand::Column(0),
+            right: ScanOperand::Literal(Value::Int64(1)),
+        };
+        let request = ScanRequest {
+            projection: vec![0],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: Some(3),
+            statistics: false,
+        };
+        let mut stream = catalog.scan_with("events", &request).unwrap();
+        assert_eq!(
+            collect_values(stream.as_mut()),
+            vec![
+                vec![Value::Int64(1)],
+                vec![Value::Int64(2)],
+                vec![Value::Int64(3)],
+            ]
+        );
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::Gt,
+            left: ScanOperand::Column(0),
+            right: ScanOperand::Literal(Value::Decimal(Decimal::parse("100").unwrap())),
+        };
+        let request = ScanRequest {
+            projection: vec![1],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: None,
+            statistics: true,
+        };
+        let mut stream = catalog.scan_with("events", &request).unwrap();
+        assert!(collect_values(stream.as_mut()).is_empty());
+    }
+
+    #[test]
+    fn pushdown_and_statistics_work_for_headerless_buffered_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events");
+        std::fs::create_dir(&events).unwrap();
+        std::fs::write(events.join("part-a.csv"), "1,NA\n2,10.5\n").unwrap();
+        std::fs::write(events.join("part-b.csv.gz"), gzip_bytes("3,5\n4,NA\n")).unwrap();
+        let options = CsvOptions::default()
+            .with_header(false)
+            .with_null_marker("NA")
+            .with_read_mode(ReadMode::Buffered);
+        let catalog = CsvCatalog::open(dir.path(), options).unwrap();
+
+        let statistics = catalog.table_statistics("events").unwrap().unwrap();
+        assert_eq!(statistics.row_count, 4);
+        assert_eq!(statistics.columns.len(), 2);
+        assert_eq!(statistics.columns[0].min, Some(Value::Int64(1)));
+        assert_eq!(statistics.columns[0].max, Some(Value::Int64(4)));
+        assert_eq!(statistics.columns[1].null_count, 2);
+        assert_eq!(
+            statistics.columns[1].min,
+            Some(Value::Decimal(Decimal::parse("5").unwrap()))
+        );
+        assert_eq!(
+            statistics.columns[1].max,
+            Some(Value::Decimal(Decimal::parse("10.5").unwrap()))
+        );
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::GtEq,
+            left: ScanOperand::Column(1),
+            right: ScanOperand::Literal(Value::Decimal(Decimal::parse("5").unwrap())),
+        };
+        let request = ScanRequest {
+            projection: vec![0, 1],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: Some(1),
+            statistics: false,
+        };
+        let mut stream = catalog.scan_with("events", &request).unwrap();
+        assert_eq!(
+            collect_values(stream.as_mut()),
+            vec![vec![
+                Value::Int64(2),
+                Value::Decimal(Decimal::parse("10.5").unwrap()),
+            ]]
+        );
+
+        let predicate = ScanExpr::Compare {
+            op: ScanComparison::Gt,
+            left: ScanOperand::Column(0),
+            right: ScanOperand::Literal(Value::Int64(10)),
+        };
+        let request = ScanRequest {
+            projection: vec![0],
+            predicate: Some(ScanPredicate::from_expr(predicate)),
+            limit: None,
+            statistics: true,
+        };
+        let mut stream = catalog.scan_with("events", &request).unwrap();
+        assert!(collect_values(stream.as_mut()).is_empty());
     }
 }

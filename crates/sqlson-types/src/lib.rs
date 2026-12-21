@@ -16,7 +16,10 @@ pub mod schema;
 pub mod value;
 
 pub use batch::{Array, ArrayBuilder, BATCH_SIZE, Batch, BatchBuilder};
-pub use catalog::{BatchStream, Catalog, ScanPredicate, ScanRequest};
+pub use catalog::{
+    BatchStream, Catalog, ColumnStatistics, ScanComparison, ScanExpr, ScanOperand, ScanPredicate,
+    ScanRequest, TableStatistics,
+};
 pub use decimal::{DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, Decimal};
 pub use error::{Error, Location, Result};
 pub use schema::{Field, Schema};
