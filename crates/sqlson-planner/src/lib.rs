@@ -4,7 +4,8 @@
 //!
 //! 1. [`logical_plan`] turns a parsed [`Select`](sqlson_parser::Select) into a
 //!    logical plan with symbolic expressions.
-//! 2. [`optimize`] applies predicate pushdown and projection pruning.
+//! 2. [`optimize`] applies predicate pushdown, inner-join order and build-side
+//!    selection, and projection pruning.
 //! 3. [`physical_plan`] binds expressions to column positions and produces the
 //!    operator tree the executor runs.
 //!
@@ -14,6 +15,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod expr;
+mod join_order;
 mod logical;
 mod physical;
 mod rules;
@@ -35,7 +37,8 @@ pub fn logical_plan(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPla
     logical::build(select, catalog)
 }
 
-/// Applies logical optimizations: predicate pushdown and projection pruning.
+/// Applies logical optimizations: predicate pushdown, inner-join ordering with
+/// build-side selection, and projection pruning.
 pub fn optimize(plan: LogicalPlan, catalog: &dyn Catalog) -> Result<LogicalPlan> {
     rules::optimize(plan, catalog)
 }

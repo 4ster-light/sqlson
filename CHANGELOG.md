@@ -92,12 +92,20 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   checklist and tag convention.
 - `ScanRequest` and `Catalog::scan_with` as a backward-compatible scan
   pushdown seam; the default implementation delegates to `Catalog::scan`, and
+- `ScanRequest` and `Catalog::scan_with` as a backward-compatible scan
+  pushdown seam; the default implementation delegates to `Catalog::scan`, and
   the executor routes scans through it with structured predicate, limit and
   statistics hints.
 - Dependency-safe `ScanExpr`, `ScanOperand`, `ScanComparison`, `TableStatistics`
   and `ColumnStatistics` types in `sqlson-types`, plus default
   `Catalog::supports_scan_pushdown` and `Catalog::table_statistics` methods that
   preserve existing catalog implementors.
+- Join-order and hash build-side selection for inner joins: maximal inner-join
+  regions are flattened, leaf cardinalities come from `Catalog::table_statistics`
+  when available with deterministic selectivity heuristics otherwise, and the
+  smaller estimated input is placed on the right (build) side. Outer joins and
+  `ON` predicates preserve their semantics; physical plans and `EXPLAIN` show
+  the selected order and `build=right`.
 - CSV-side pushdown of supported comparisons, `IS [NOT] NULL`, boolean
   combinations and limits through `Catalog::scan_with` for single-file,
   multi-part, gzip/buffered, headerless and configured-null-marker tables,
@@ -110,6 +118,9 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   null-marker pushdown, decimal and mixed numeric comparisons, statistics
   pruning, residual predicates, catalogs that ignore hints and exact mixed
   numeric comparisons.
+- Unit and integration tests for statistics-driven join ordering, deterministic
+  fallbacks, build-side choice, wildcard column order and outer-join/`ON`
+  preservation under reordering.
 - Shared comparison and int-to-float widening helpers in `sqlson-types`, with
   exact mixed int/float comparisons beyond 2^53 and boundary tests through the
   executor and facade.
@@ -167,6 +178,8 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   remaining single-writer/WAL-compaction limits.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
+- Physical plan displays annotate hash joins with `build=right`, and README and
+  ROADMAP document the join-order selection rules and statistics seam.
 - CSV mappings or buffered copies are retained by the table and scan streams,
   with the unsafe mmap boundary isolated in `MappedFile::open` and the
   `unsafe_code` allow scoped to that function only.

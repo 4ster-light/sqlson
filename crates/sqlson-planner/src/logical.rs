@@ -1213,7 +1213,7 @@ pub(crate) fn side_use(
 
 /// Collects columns of the current query scope referenced by `expr`,
 /// including columns referenced from inside nested subqueries.
-fn collect_columns(expr: &LogicalExpr) -> Vec<ColumnRef> {
+pub(crate) fn collect_columns(expr: &LogicalExpr) -> Vec<ColumnRef> {
     let mut columns = Vec::new();
     collect_current_expr_columns(expr, &mut columns);
     columns

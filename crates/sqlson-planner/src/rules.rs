@@ -1,12 +1,16 @@
 //! Logical plan rewrites.
 //!
-//! Two optimizations run before physical planning:
+//! Three optimizations run before physical planning:
 //!
 //! 1. Predicate pushdown moves `WHERE` conjuncts into the scans or join inputs
 //!    that produce their columns, so filters run as early as possible. The
 //!    executor forwards supported scan conjuncts to storage through the
 //!    `ScanRequest` seam and keeps a filter stream for residual predicates.
-//! 2. Projection pruning narrows each catalog scan to the columns its
+//! 2. Inner-join ordering flattens maximal inner-join regions, estimates leaf
+//!    cardinalities from catalog statistics or deterministic heuristics, and
+//!    rebuilds the tree so the smaller estimated input is the right-hand hash
+//!    build side. Outer joins and their `ON` predicates are preserved.
+//! 3. Projection pruning narrows each catalog scan to the columns its
 //!    consumers need.
 //!
 //! Subquery plans embedded in expressions and derived/CTE relations are
@@ -25,6 +29,7 @@ use crate::logical::{
 /// Applies every logical optimization.
 pub(crate) fn optimize(plan: LogicalPlan, catalog: &dyn Catalog) -> Result<LogicalPlan> {
     let plan = push_filters(plan, catalog)?;
+    let plan = crate::join_order::optimize(plan, catalog)?;
     prune(plan, &BTreeSet::new(), catalog)
 }
 

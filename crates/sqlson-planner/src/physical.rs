@@ -98,6 +98,10 @@ pub enum PhysicalPlan {
         schema: Arc<Schema>,
     },
     /// Hash join on equality keys.
+    ///
+    /// The right input is always the materialized build side and the left
+    /// input is probed; for inner joins the optimizer places the smaller
+    /// estimated input on the right.
     HashJoin {
         /// Left (probe) input.
         left: Box<PhysicalPlan>,
@@ -258,7 +262,11 @@ impl PhysicalPlan {
                     .map(|(left, right)| format!("{left} = {right}"))
                     .collect::<Vec<_>>()
                     .join(" AND ");
-                writeln!(f, "{indent}HashJoin ({}) on {keys}", join_type.as_str())?;
+                writeln!(
+                    f,
+                    "{indent}HashJoin ({}) build=right on {keys}",
+                    join_type.as_str()
+                )?;
             }
             Self::Sort { keys, .. } => {
                 let keys = keys
