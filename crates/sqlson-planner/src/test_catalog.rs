@@ -26,6 +26,18 @@ impl TestCatalog {
             ],
         }
     }
+
+    pub(crate) fn with_prices() -> Self {
+        let mut catalog = Self::sales();
+        let prices = Schema::new(vec![
+            Field::qualified("prices", "unit_price", DataType::Decimal, true),
+            Field::qualified("prices", "label", DataType::Utf8, true),
+        ]);
+        catalog
+            .schemas
+            .push(("prices".to_string(), Arc::new(prices)));
+        catalog
+    }
 }
 
 impl Catalog for TestCatalog {

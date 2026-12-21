@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use sqlson_planner::{BinaryOp, CastTarget, ScalarExpr, ScalarFunction, UnaryOp};
 use sqlson_types::{
-    Array, ArrayBuilder, Batch, DataType, Error, Result, Value, ValueRef, compare_values,
+    Array, ArrayBuilder, Batch, DataType, Decimal, Error, Result, Value, ValueRef, compare_values,
     int64_to_float64,
 };
 
@@ -66,9 +66,9 @@ fn call_function(function: ScalarFunction, columns: &[Array]) -> Result<Array> {
         ScalarFunction::Upper => text_map(columns, str::to_uppercase),
         ScalarFunction::Length => text_length(columns),
         ScalarFunction::Abs => numeric_abs(columns),
-        ScalarFunction::Round => numeric_transform(columns, f64::round),
-        ScalarFunction::Floor => numeric_transform(columns, f64::floor),
-        ScalarFunction::Ceil => numeric_transform(columns, f64::ceil),
+        ScalarFunction::Round => numeric_transform(columns, NumericTransform::Round),
+        ScalarFunction::Floor => numeric_transform(columns, NumericTransform::Floor),
+        ScalarFunction::Ceil => numeric_transform(columns, NumericTransform::Ceil),
         ScalarFunction::Coalesce => {
             // Build the array with the declared result type instead of
             // inferring it from the first non-null value, so an integer
@@ -153,6 +153,16 @@ fn numeric_abs(columns: &[Array]) -> Result<Array> {
         Array::Float64(values) => Ok(Array::Float64(
             values.iter().map(|value| value.map(f64::abs)).collect(),
         )),
+        Array::Decimal(values) => {
+            let mut output = Vec::with_capacity(values.len());
+            for value in values {
+                match value {
+                    Some(value) => output.push(Some(value.checked_abs()?)),
+                    None => output.push(None),
+                }
+            }
+            Ok(Array::Decimal(output))
+        }
         Array::Null(rows) => Ok(Array::Null(*rows)),
         other => Err(Error::type_error(format!(
             "expected a numeric value, found {}",
@@ -161,15 +171,46 @@ fn numeric_abs(columns: &[Array]) -> Result<Array> {
     }
 }
 
-fn numeric_transform(columns: &[Array], transform: fn(f64) -> f64) -> Result<Array> {
+#[derive(Debug, Clone, Copy)]
+enum NumericTransform {
+    Round,
+    Floor,
+    Ceil,
+}
+
+fn numeric_transform(columns: &[Array], transform: NumericTransform) -> Result<Array> {
     let column = columns
         .first()
         .ok_or_else(|| Error::Internal("numeric function is missing its argument".to_string()))?;
     match column {
         Array::Int64(values) => Ok(Array::Int64(values.clone())),
-        Array::Float64(values) => Ok(Array::Float64(
-            values.iter().map(|value| value.map(transform)).collect(),
-        )),
+        Array::Float64(values) => {
+            let function: fn(f64) -> f64 = match transform {
+                NumericTransform::Round => f64::round,
+                NumericTransform::Floor => f64::floor,
+                NumericTransform::Ceil => f64::ceil,
+            };
+            Ok(Array::Float64(
+                values.iter().map(|value| value.map(function)).collect(),
+            ))
+        }
+        Array::Decimal(values) => {
+            let mut output = Vec::with_capacity(values.len());
+            for value in values {
+                match value {
+                    Some(value) => {
+                        let transformed = match transform {
+                            NumericTransform::Round => value.round()?,
+                            NumericTransform::Floor => value.floor()?,
+                            NumericTransform::Ceil => value.ceil()?,
+                        };
+                        output.push(Some(transformed));
+                    }
+                    None => output.push(None),
+                }
+            }
+            Ok(Array::Decimal(output))
+        }
         Array::Null(rows) => Ok(Array::Null(*rows)),
         other => Err(Error::type_error(format!(
             "expected a numeric value, found {}",
@@ -185,6 +226,7 @@ pub(crate) fn constant_array(value: &Value, rows: usize) -> Array {
         Value::Boolean(value) => Array::Boolean(vec![Some(*value); rows]),
         Value::Int64(value) => Array::Int64(vec![Some(*value); rows]),
         Value::Float64(value) => Array::Float64(vec![Some(*value); rows]),
+        Value::Decimal(value) => Array::Decimal(vec![Some(*value); rows]),
         Value::Utf8(value) => Array::Utf8(vec![Some(value.clone()); rows]),
     }
 }
@@ -217,6 +259,16 @@ fn unary(op: UnaryOp, input: &Array) -> Result<Array> {
                     .map(|value| value.map(|value| -value))
                     .collect(),
             )),
+            Array::Decimal(values) => {
+                let mut output = Vec::with_capacity(values.len());
+                for value in values {
+                    match value {
+                        Some(value) => output.push(Some(value.checked_neg()?)),
+                        None => output.push(None),
+                    }
+                }
+                Ok(Array::Decimal(output))
+            }
             Array::Null(rows) => Ok(Array::Null(*rows)),
             other => Err(Error::type_error(format!(
                 "cannot negate a {} value",
@@ -305,6 +357,11 @@ fn cell_ref(array: &Array, row: usize) -> ValueRef<'_> {
             .copied()
             .flatten()
             .map_or(ValueRef::Null, ValueRef::Float64),
+        Array::Decimal(values) => values
+            .get(row)
+            .copied()
+            .flatten()
+            .map_or(ValueRef::Null, ValueRef::Decimal),
         Array::Utf8(values) => values
             .get(row)
             .and_then(|value| value.as_deref())
@@ -340,6 +397,18 @@ fn arithmetic(op: BinaryOp, left: &Array, right: &Array) -> Result<Array> {
                 });
             }
             Ok(Array::Float64(output))
+        }
+        DataType::Decimal => {
+            let left = to_decimal(left)?;
+            let right = to_decimal(right)?;
+            let mut output = Vec::with_capacity(left.len());
+            for (left, right) in left.iter().zip(&right) {
+                output.push(match (left, right) {
+                    (Some(left), Some(right)) => Some(decimal_operation(op, *left, *right)?),
+                    _ => None,
+                });
+            }
+            Ok(Array::Decimal(output))
         }
         _ => Ok(Array::Null(left.len().max(right.len()))),
     }
@@ -394,6 +463,35 @@ fn float_operation(op: BinaryOp, left: f64, right: f64) -> Result<f64> {
     }
 }
 
+fn decimal_operation(op: BinaryOp, left: Decimal, right: Decimal) -> Result<Decimal> {
+    match op {
+        BinaryOp::Add => left.checked_add(right),
+        BinaryOp::Subtract => left.checked_sub(right),
+        BinaryOp::Multiply => left.checked_mul(right),
+        BinaryOp::Divide => left.checked_div(right),
+        BinaryOp::Modulo => left.checked_rem(right),
+        other => Err(Error::Internal(format!(
+            "{} is not an arithmetic operator",
+            other.as_str()
+        ))),
+    }
+}
+
+fn to_decimal(array: &Array) -> Result<Vec<Option<Decimal>>> {
+    match array {
+        Array::Decimal(values) => Ok(values.clone()),
+        Array::Int64(values) => Ok(values
+            .iter()
+            .map(|value| value.map(Decimal::from_i64))
+            .collect()),
+        Array::Null(rows) => Ok(vec![None; *rows]),
+        other => Err(Error::type_error(format!(
+            "expected a decimal value, found {}",
+            other.data_type()
+        ))),
+    }
+}
+
 fn to_int64(array: &Array) -> Result<Vec<Option<i64>>> {
     match array {
         Array::Int64(values) => Ok(values.clone()),
@@ -411,6 +509,10 @@ fn to_float64(array: &Array) -> Result<Vec<Option<f64>>> {
         Array::Int64(values) => Ok(values
             .iter()
             .map(|value| value.map(int64_to_float64))
+            .collect()),
+        Array::Decimal(values) => Ok(values
+            .iter()
+            .map(|value| value.map(Decimal::to_f64))
             .collect()),
         Array::Null(rows) => Ok(vec![None; *rows]),
         other => Err(Error::type_error(format!(
@@ -625,6 +727,110 @@ mod tests {
         assert_eq!(
             array,
             Array::Boolean(vec![Some(true), Some(true), Some(false)])
+        );
+    }
+    fn decimal_batch() -> Batch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Decimal, true),
+            Field::new("qty", DataType::Int64, true),
+        ]));
+        Batch::try_new(
+            schema,
+            vec![
+                Array::Decimal(vec![
+                    Some(Decimal::parse("1.50").unwrap()),
+                    Some(Decimal::parse("2.00").unwrap()),
+                    None,
+                ]),
+                Array::Int64(vec![Some(2), None, Some(3)]),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn evaluates_decimal_arithmetic_comparisons_and_functions() {
+        let batch = decimal_batch();
+        let price = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Decimal,
+            name: "price".to_string(),
+        };
+        let qty = ScalarExpr::Column {
+            index: 1,
+            data_type: DataType::Int64,
+            name: "qty".to_string(),
+        };
+
+        let add = ScalarExpr::Binary {
+            op: BinaryOp::Add,
+            left: Box::new(price.clone()),
+            right: Box::new(qty.clone()),
+        };
+        assert_eq!(
+            evaluate(&add, &batch).unwrap(),
+            Array::Decimal(vec![Some(Decimal::parse("3.50").unwrap()), None, None,])
+        );
+
+        let mixed = ScalarExpr::Binary {
+            op: BinaryOp::Multiply,
+            left: Box::new(price.clone()),
+            right: Box::new(ScalarExpr::Literal(Value::Float64(0.5))),
+        };
+        assert_eq!(
+            evaluate(&mixed, &batch).unwrap(),
+            Array::Float64(vec![Some(0.75), Some(1.0), None])
+        );
+
+        let compare = ScalarExpr::Binary {
+            op: BinaryOp::Gt,
+            left: Box::new(price.clone()),
+            right: Box::new(ScalarExpr::Literal(Value::Decimal(
+                Decimal::parse("1.75").unwrap(),
+            ))),
+        };
+        assert_eq!(
+            evaluate(&compare, &batch).unwrap(),
+            Array::Boolean(vec![Some(false), Some(true), None])
+        );
+
+        let rounded = ScalarExpr::Function {
+            function: ScalarFunction::Round,
+            args: vec![price.clone()],
+        };
+        assert_eq!(
+            evaluate(&rounded, &batch).unwrap(),
+            Array::Decimal(vec![
+                Some(Decimal::parse("2").unwrap()),
+                Some(Decimal::parse("2").unwrap()),
+                None,
+            ])
+        );
+
+        let ceiling = ScalarExpr::Function {
+            function: ScalarFunction::Ceil,
+            args: vec![price],
+        };
+        assert_eq!(
+            evaluate(&ceiling, &batch).unwrap(),
+            Array::Decimal(vec![
+                Some(Decimal::parse("2").unwrap()),
+                Some(Decimal::parse("2").unwrap()),
+                None,
+            ])
+        );
+
+        let cast = ScalarExpr::Cast {
+            expr: Box::new(qty),
+            target: CastTarget::Decimal,
+        };
+        assert_eq!(
+            evaluate(&cast, &batch).unwrap(),
+            Array::Decimal(vec![
+                Some(Decimal::from_i64(2)),
+                None,
+                Some(Decimal::from_i64(3)),
+            ])
         );
     }
 }

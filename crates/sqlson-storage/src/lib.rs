@@ -84,7 +84,7 @@ impl TypeOverrides {
         })?;
         let data_type = DataType::parse(type_name).ok_or_else(|| {
             Error::semantic(format!(
-                "unknown type '{}'; expected one of: null, boolean, int64, float64, utf8",
+                "unknown type '{}'; expected one of: null, boolean, int64, decimal, float64, utf8",
                 type_name.trim()
             ))
         })?;
@@ -274,7 +274,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use sqlson_types::{Catalog, DataType, Value};
+    use sqlson_types::{Catalog, DataType, Decimal, Value};
 
     fn write_fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -301,7 +301,7 @@ mod tests {
             .collect();
         assert_eq!(
             types,
-            vec![DataType::Utf8, DataType::Float64, DataType::Boolean]
+            vec![DataType::Utf8, DataType::Decimal, DataType::Boolean]
         );
     }
 
@@ -317,7 +317,10 @@ mod tests {
             batch.column(0).unwrap().value(0),
             Some(Value::Utf8("north".to_string()))
         );
-        assert_eq!(batch.column(1).unwrap().value(1), Some(Value::Float64(7.0)));
+        assert_eq!(
+            batch.column(1).unwrap().value(1),
+            Some(Value::Decimal(Decimal::parse("7").unwrap()))
+        );
         assert!(stream.next().is_none());
     }
 

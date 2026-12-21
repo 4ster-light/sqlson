@@ -74,7 +74,7 @@ sqlson> .schema sales
 sales.sale_id int64 null
 sales.region utf8 null
 sales.product utf8 null
-sales.amount float64 null
+sales.amount decimal null
 sales.units int64 null
 sales.closed boolean null
 sqlson> SELECT * FROM sales LIMIT 2;
@@ -140,6 +140,8 @@ Supported:
 - `LIMIT`
 - `CAST` and the scalar functions `lower`, `upper`, `length`, `abs`, `round`,
   `floor`, `ceil`, `coalesce`
+- Exact `decimal` values with decimal literals, `CAST(... AS decimal)`,
+  arithmetic, comparisons, aggregate functions and `ORDER BY`
 
 Not implemented: subqueries, `UNION` and any write statement. The parser and
 planner reject these with a clear message.
@@ -155,7 +157,7 @@ graph TD
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
     storage["sqlson-storage<br/>retained mmap CSV, inference, overrides"]
-    types["sqlson-types<br/>values, schema, batches, Catalog trait"]
+    types["sqlson-types<br/>values, decimals, schema, batches, Catalog trait"]
 
     cli --> facade
     facade --> executor
@@ -230,8 +232,22 @@ both Nix and rustup.
 
 - The first record is a header; headerless files are not supported.
 - An empty field is `NULL`; every column is nullable.
-- Types are inferred as `boolean`, `int64`, `float64` or `utf8`. A column with
-  mixed values becomes `utf8`; all-empty columns become `utf8`.
+- Types are inferred as `boolean`, `int64`, `decimal`, `float64` or `utf8`.
+  Integer fields become `int64`; decimal notation with a decimal point and no
+  exponent (within the decimal bounds below) becomes `decimal`; exponent
+  notation and other float text become `float64`. Columns promote by common
+  numeric type: `int64` mixed with `decimal` becomes `decimal`, any numeric
+  mixture with `float64` becomes `float64`, and any other mixture becomes
+  `utf8`; all-empty columns become `utf8`.
+- `decimal` values are scaled `i128` numbers with at most 38 significant digits
+  and at most 18 fractional digits. Decimal text accepts a sign, a decimal
+  point and an optional base-10 exponent; values keep their parsed scale for
+  display. Addition and subtraction align operands to the larger scale,
+  multiplication adds scales, and division rounds half away from zero to at
+  most 18 fractional digits and strips trailing zeros; operations that exceed
+  the precision/scale bounds return an overflow error. Comparisons between
+  `int64`, `decimal` and `float64` are exact; arithmetic widens through
+  `int64` -> `decimal` -> `float64`.
 - Files must be UTF-8, comma separated by default, and directly inside the
   directory (subdirectories are ignored).
 - Each CSV file is memory-mapped once when the catalog opens and the mapping is
@@ -239,21 +255,24 @@ both Nix and rustup.
   truncate backing files while an engine is open; concurrent truncation can
   fault mapped pages.
 - With `SELECT DISTINCT`, `ORDER BY` must reference selected columns.
-- Join keys must be comparable; mixed integer/float keys compare exactly, so
-  integers beyond `2^53` are not rounded to float keys.
+- Join keys must be comparable; `int64`/`decimal` keys coerce to `decimal`
+  (which represents every `int64` exactly), while mixed numeric keys involving
+  `float64` compare and hash exactly without lossy widening, so integers and
+  decimals beyond `2^53` are not rounded to float keys. Arithmetic still
+  widens through `int64` -> `decimal` -> `float64`.
 
 ## Roadmap
 
 Implemented in the current 0.1 line: `SELECT` projections and filters,
 `INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates, aggregates,
-`GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, and
-the scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`,
-`ceil` and `coalesce`.
+`GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the
+scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil`
+and `coalesce`, and the `decimal` type with full numeric coercion.
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
-1. Join-order selection, decimal type and full coercion rules.
+1. Join-order selection.
 2. Parquet backend behind `Catalog`; gzip CSV, multi-file tables, null markers,
    headerless option, and storage-side predicate/statistics pushdown through the
    `ScanRequest` seam.

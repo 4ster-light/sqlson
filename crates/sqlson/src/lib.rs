@@ -30,7 +30,9 @@ use sqlson_storage::CsvCatalog;
 use sqlson_types::{Batch, BatchStream, Catalog, Result, Schema};
 
 pub use sqlson_storage::{CsvOptions, TypeOverrides};
-pub use sqlson_types::{BATCH_SIZE, DataType, Error, Value};
+pub use sqlson_types::{
+    BATCH_SIZE, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Decimal, Error, Value,
+};
 
 /// Entry point for embedding sqlson.
 ///

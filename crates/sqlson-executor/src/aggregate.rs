@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use sqlson_planner::{AggregateFunction, AggregateSpec, ScalarExpr};
 use sqlson_types::{
-    BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Error, Key, Result, Schema, Value,
-    int64_to_float64,
+    BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Decimal, Error, Key, Result, Schema,
+    Value, int64_to_float64,
 };
 
 use crate::eval::evaluate;
@@ -132,7 +132,9 @@ enum Accumulator {
     Count { count: i64, count_rows: bool },
     SumInt { sum: Option<i64> },
     SumFloat { sum: Option<f64> },
+    SumDecimal { sum: Option<Decimal> },
     Avg { sum: f64, count: i64 },
+    AvgDecimal { sum: Option<Decimal>, count: i64 },
     Min(Option<Value>),
     Max(Option<Value>),
 }
@@ -147,11 +149,18 @@ impl Accumulator {
             AggregateFunction::Sum => match spec.data_type {
                 DataType::Int64 => Ok(Self::SumInt { sum: None }),
                 DataType::Float64 => Ok(Self::SumFloat { sum: None }),
+                DataType::Decimal => Ok(Self::SumDecimal { sum: None }),
                 other => Err(Error::type_error(format!(
                     "sum cannot produce a {other} value"
                 ))),
             },
-            AggregateFunction::Avg => Ok(Self::Avg { sum: 0.0, count: 0 }),
+            AggregateFunction::Avg => match spec.data_type {
+                DataType::Decimal => Ok(Self::AvgDecimal {
+                    sum: None,
+                    count: 0,
+                }),
+                _ => Ok(Self::Avg { sum: 0.0, count: 0 }),
+            },
             AggregateFunction::Min => Ok(Self::Min(None)),
             AggregateFunction::Max => Ok(Self::Max(None)),
         }
@@ -200,6 +209,24 @@ impl Accumulator {
                     )));
                 }
             },
+            Self::SumDecimal { sum } => {
+                let number = match value {
+                    Value::Decimal(number) => *number,
+                    Value::Int64(number) => Decimal::from_i64(*number),
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "sum expects a decimal argument, found {}",
+                            other.data_type()
+                        )));
+                    }
+                };
+                let current = sum.unwrap_or(Decimal::from_i64(0));
+                *sum = Some(
+                    current
+                        .checked_add(number)
+                        .map_err(|_| Error::type_error("decimal overflow in sum"))?,
+                );
+            }
             Self::Avg { sum, count } => match value {
                 Value::Float64(number) => {
                     *sum += number;
@@ -216,6 +243,25 @@ impl Accumulator {
                     )));
                 }
             },
+            Self::AvgDecimal { sum, count } => {
+                let number = match value {
+                    Value::Decimal(number) => *number,
+                    Value::Int64(number) => Decimal::from_i64(*number),
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "avg expects a decimal argument, found {}",
+                            other.data_type()
+                        )));
+                    }
+                };
+                let current = sum.unwrap_or(Decimal::from_i64(0));
+                *sum = Some(
+                    current
+                        .checked_add(number)
+                        .map_err(|_| Error::type_error("decimal overflow in avg"))?,
+                );
+                *count += 1;
+            }
             Self::Min(slot) => update_extreme(slot, value, false)?,
             Self::Max(slot) => update_extreme(slot, value, true)?,
         }
@@ -227,6 +273,7 @@ impl Accumulator {
             Self::Count { count, .. } => Value::Int64(*count),
             Self::SumInt { sum } => sum.map_or(Value::Null, Value::Int64),
             Self::SumFloat { sum } => sum.map_or(Value::Null, Value::Float64),
+            Self::SumDecimal { sum } => sum.map_or(Value::Null, Value::Decimal),
             Self::Avg { sum, count } => {
                 if *count == 0 {
                     Value::Null
@@ -234,6 +281,12 @@ impl Accumulator {
                     Value::Float64(*sum / *count as f64)
                 }
             }
+            Self::AvgDecimal { sum, count } => match sum {
+                Some(sum) if *count > 0 => sum
+                    .checked_div(Decimal::from_i64(*count))
+                    .map_or(Value::Null, Value::Decimal),
+                _ => Value::Null,
+            },
             Self::Min(value) | Self::Max(value) => value.clone().unwrap_or(Value::Null),
         }
     }
@@ -336,5 +389,73 @@ mod tests {
             HashAggregateStream::new(stream(Vec::new()), &[], &specs, output_schema).unwrap();
         let batch = aggregate.next().unwrap().unwrap();
         assert_eq!(batch.row(0).unwrap(), vec![Value::Int64(0)]);
+    }
+    #[test]
+    fn sums_and_averages_decimals() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Decimal, true)]));
+        let input = Batch::try_new(
+            Arc::clone(&schema),
+            vec![Array::Decimal(vec![
+                Some(Decimal::parse("1.50").unwrap()),
+                Some(Decimal::parse("2.5").unwrap()),
+                None,
+            ])],
+        )
+        .unwrap();
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("__agg_0", DataType::Decimal, true),
+            Field::new("__agg_1", DataType::Decimal, true),
+        ]));
+        let argument = ScalarExpr::Column {
+            index: 0,
+            data_type: DataType::Decimal,
+            name: "v".to_string(),
+        };
+        let specs = vec![
+            AggregateSpec {
+                function: AggregateFunction::Sum,
+                argument: Some(argument.clone()),
+                data_type: DataType::Decimal,
+            },
+            AggregateSpec {
+                function: AggregateFunction::Avg,
+                argument: Some(argument),
+                data_type: DataType::Decimal,
+            },
+        ];
+        let mut aggregate =
+            HashAggregateStream::new(stream(vec![input]), &[], &specs, output_schema).unwrap();
+        let batch = aggregate.next().unwrap().unwrap();
+        let row = batch.row(0).unwrap();
+        assert_eq!(row[0], Value::Decimal(Decimal::parse("4.00").unwrap()));
+        assert_eq!(row[1], Value::Decimal(Decimal::parse("2").unwrap()));
+    }
+
+    #[test]
+    fn reports_decimal_sum_overflow() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Decimal, true)]));
+        let max = Decimal::parse(&"9".repeat(38)).unwrap();
+        let input = Batch::try_new(
+            schema,
+            vec![Array::Decimal(vec![Some(max), Some(Decimal::from_i64(1))])],
+        )
+        .unwrap();
+        let output_schema = Arc::new(Schema::new(vec![Field::new(
+            "__agg_0",
+            DataType::Decimal,
+            true,
+        )]));
+        let specs = vec![AggregateSpec {
+            function: AggregateFunction::Sum,
+            argument: Some(ScalarExpr::Column {
+                index: 0,
+                data_type: DataType::Decimal,
+                name: "v".to_string(),
+            }),
+            data_type: DataType::Decimal,
+        }];
+        let error =
+            HashAggregateStream::new(stream(vec![input]), &[], &specs, output_schema).unwrap_err();
+        assert!(error.to_string().contains("overflow"), "{error}");
     }
 }

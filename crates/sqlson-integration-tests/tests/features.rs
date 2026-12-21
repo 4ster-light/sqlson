@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use sqlson::{CsvOptions, Engine, QueryResult, Value};
+use sqlson::{CsvOptions, Decimal, Engine, QueryResult, Value};
 use sqlson_types::DataType;
 
 fn write_fixture(directory: &Path) {
@@ -108,6 +108,10 @@ fn float(value: f64) -> Value {
     Value::Float64(value)
 }
 
+fn decimal(value: &str) -> Value {
+    Value::Decimal(Decimal::parse(value).unwrap())
+}
+
 fn text(value: &str) -> Value {
     Value::Utf8(value.to_string())
 }
@@ -142,8 +146,8 @@ fn having_filters_groups_by_aggregate() {
     assert_eq!(
         rows(&result),
         vec![
-            vec![text("east"), float(53.0)],
-            vec![text("north"), float(27.0)]
+            vec![text("east"), decimal("53.0")],
+            vec![text("north"), decimal("27.0")]
         ]
     );
 
@@ -192,13 +196,13 @@ fn casts_and_scalar_functions_evaluate_per_row() {
         .unwrap();
     assert_eq!(
         rows(&result),
-        vec![vec![float(15.0), float(15.0), float(16.0)]]
+        vec![vec![decimal("15"), decimal("15"), decimal("16")]]
     );
 
     let result = engine
         .query("SELECT coalesce(amount, 0) AS filled FROM sales WHERE sale_id = 10")
         .unwrap();
-    assert_eq!(rows(&result), vec![vec![float(0.0)]]);
+    assert_eq!(rows(&result), vec![vec![decimal("0")]]);
 
     let result = engine
         .query("SELECT CAST('42' AS int64) AS n FROM regions LIMIT 1")

@@ -156,6 +156,17 @@ mod tests {
     }
 
     #[test]
+    fn join_keys_coerce_int_to_decimal() {
+        let catalog = test_catalog::TestCatalog::with_prices();
+        let select =
+            parse_sql("SELECT s.region FROM sales s JOIN prices p ON s.units = p.unit_price")
+                .unwrap();
+        let plan = plan(&select, &catalog).unwrap();
+        let rendered = format!("{plan}");
+        assert!(rendered.contains("CAST(units AS decimal)"), "{rendered}");
+    }
+
+    #[test]
     fn order_by_ordinal_uses_the_projected_column() {
         let plan = plans("SELECT region FROM sales ORDER BY 1 DESC");
         assert!(format!("{plan}").contains("Sort"));
