@@ -239,8 +239,8 @@ both Nix and rustup.
   truncate backing files while an engine is open; concurrent truncation can
   fault mapped pages.
 - With `SELECT DISTINCT`, `ORDER BY` must reference selected columns.
-- Join keys must be comparable; integer keys widen to float when the other
-  side is a float.
+- Join keys must be comparable; mixed integer/float keys compare exactly, so
+  integers beyond `2^53` are not rounded to float keys.
 
 ## Roadmap
 

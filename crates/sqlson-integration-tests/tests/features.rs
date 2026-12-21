@@ -60,6 +60,33 @@ level,bonus
 ",
     )
     .unwrap();
+    std::fs::write(
+        directory.join("int_keys.csv"),
+        "\
+id,label
+9007199254740992,int_two53
+9007199254740993,int_two53_plus_one
+9007199254740994,int_even
+-9007199254740992,int_neg_two53
+-9007199254740993,int_neg_two53_minus_one
+9223372036854775807,int_max
+-9223372036854775808,int_min
+",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("float_keys.csv"),
+        "\
+id,label
+9007199254740992.0,float_two53
+9007199254740994.0,float_even
+-9007199254740992.0,float_neg_two53
+9223372036854775808.0,float_two63
+-9223372036854775808.0,float_min
+NaN,float_nan
+",
+    )
+    .unwrap();
 }
 
 fn engine() -> (tempfile::TempDir, Engine) {
@@ -244,7 +271,7 @@ fn residual_on_predicates_filter_candidate_pairs() {
 }
 
 #[test]
-fn integer_join_keys_widen_to_float() {
+fn integer_join_keys_match_exact_float_keys() {
     let directory = tempfile::tempdir().unwrap();
     write_fixture(directory.path());
     let mut options = CsvOptions::default();
@@ -340,4 +367,101 @@ fn mixed_numeric_comparisons_are_exact_beyond_two_pow_53() {
         )
         .unwrap();
     assert_eq!(rows(&result), vec![vec![Value::Boolean(true)]]);
+}
+
+#[test]
+fn mixed_integer_float_join_keys_are_exact_beyond_two_pow_53() {
+    let (_directory, engine) = engine();
+
+    let result = engine
+        .query(
+            "SELECT i.id, i.label, f.label FROM int_keys i \
+             JOIN float_keys f ON i.id = f.id ORDER BY i.id",
+        )
+        .unwrap();
+    let expected = vec![
+        vec![int(i64::MIN), text("int_min"), text("float_min")],
+        vec![
+            int(-9_007_199_254_740_992),
+            text("int_neg_two53"),
+            text("float_neg_two53"),
+        ],
+        vec![
+            int(9_007_199_254_740_992),
+            text("int_two53"),
+            text("float_two53"),
+        ],
+        vec![
+            int(9_007_199_254_740_994),
+            text("int_even"),
+            text("float_even"),
+        ],
+    ];
+    assert_eq!(rows(&result), expected);
+
+    // Reversed key types produce the same exact matches.
+    let reversed = engine
+        .query(
+            "SELECT f.id, f.label, i.label FROM float_keys f \
+             JOIN int_keys i ON f.id = i.id ORDER BY f.id",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&reversed),
+        vec![
+            vec![
+                float(-9_223_372_036_854_775_808.0),
+                text("float_min"),
+                text("int_min"),
+            ],
+            vec![
+                float(-9_007_199_254_740_992.0),
+                text("float_neg_two53"),
+                text("int_neg_two53"),
+            ],
+            vec![
+                float(9_007_199_254_740_992.0),
+                text("float_two53"),
+                text("int_two53"),
+            ],
+            vec![
+                float(9_007_199_254_740_994.0),
+                text("float_even"),
+                text("int_even"),
+            ],
+        ]
+    );
+
+    // Put the equality in a residual OR so the executor evaluates it with
+    // compare_values instead of the hash key; the matches must agree.
+    let residual = engine
+        .query(
+            "SELECT i.label, f.label FROM int_keys i JOIN float_keys f \
+             ON i.id = f.id OR (i.label = 'no_int' AND f.label = 'no_float') \
+             ORDER BY i.id",
+        )
+        .unwrap();
+    let residual_pairs: Vec<Vec<Value>> = rows(&residual);
+    let expected_pairs: Vec<Vec<Value>> = expected
+        .iter()
+        .map(|row| vec![row[1].clone(), row[2].clone()])
+        .collect();
+    assert_eq!(residual_pairs, expected_pairs);
+
+    // NaN never equals an integer, and i64::MAX has no float key.
+    let nan_join = engine
+        .query(
+            "SELECT count(*) AS n FROM int_keys i JOIN float_keys f \
+             ON i.id = CAST('NaN' AS float64)",
+        )
+        .unwrap();
+    assert_eq!(rows(&nan_join), vec![vec![int(0)]]);
+
+    let max_join = engine
+        .query(
+            "SELECT count(*) AS n FROM int_keys i JOIN float_keys f \
+             ON i.id = f.id WHERE i.id = 9223372036854775807",
+        )
+        .unwrap();
+    assert_eq!(rows(&max_join), vec![vec![int(0)]]);
 }

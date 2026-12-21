@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sqlson_parser::{BinaryOp, CastTarget, JoinType, SortDirection};
+use sqlson_parser::{BinaryOp, JoinType, SortDirection};
 use sqlson_types::{Catalog, DataType, Error, Field, Result, Schema};
 
 use crate::expr::{AggregateFunction, ScalarExpr, bind, require_boolean};
@@ -474,30 +474,18 @@ pub(crate) fn plan_node(node: &LogicalPlan, catalog: &dyn Catalog) -> Result<Phy
     }
 }
 
-/// Widens an integer join key to float when the other key is a float, so
-/// `1` and `1.0` hash to the same key.
+/// Validates join key types without widening them.
+///
+/// Mixed integer/float keys keep their original types: the executor compares
+/// them exactly through [`sqlson_types::Key`], so integers beyond `2^53` are
+/// never rounded to a float key.
 fn coerce_join_keys(left: ScalarExpr, right: ScalarExpr) -> Result<(ScalarExpr, ScalarExpr)> {
     let (left_type, right_type) = (left.data_type(), right.data_type());
     if left_type == right_type || left_type == DataType::Null || right_type == DataType::Null {
         return Ok((left, right));
     }
-    if left_type == DataType::Int64 && right_type == DataType::Float64 {
-        return Ok((
-            ScalarExpr::Cast {
-                expr: Box::new(left),
-                target: CastTarget::Float64,
-            },
-            right,
-        ));
-    }
-    if left_type == DataType::Float64 && right_type == DataType::Int64 {
-        return Ok((
-            left,
-            ScalarExpr::Cast {
-                expr: Box::new(right),
-                target: CastTarget::Float64,
-            },
-        ));
+    if left_type.is_numeric() && right_type.is_numeric() {
+        return Ok((left, right));
     }
     Err(Error::type_error(format!(
         "join keys have incomparable types {left_type} and {right_type}"

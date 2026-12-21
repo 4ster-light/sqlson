@@ -54,7 +54,7 @@ the full workspace checks above still pass.
       document the numeric coercion matrix in one place.
 - [x] Add integration tests for boundary comparisons and casts, including
       empty-string cast semantics.
-- [ ] Make int/float join-key coercion exact beyond 2^53 and add join boundary
+- [x] Make int/float join-key coercion exact beyond 2^53 and add join boundary
       tests.
 
 Acceptance criteria: existing `Catalog` implementors compile unchanged, CSV

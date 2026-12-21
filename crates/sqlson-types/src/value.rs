@@ -5,6 +5,9 @@
 //! - `Int64` and `Float64` compare exactly via [`compare_values`], including
 //!   mixed comparisons beyond `2^53`; a mixed comparison with `NaN` yields no
 //!   ordering, and `NULL` yields no ordering without being a type error.
+//! - Hashable [`Key`]s use the same exact equality for mixed `Int64` and
+//!   `Float64` values, so hash joins, grouping and distinct do not round
+//!   integers beyond `2^53`.
 //! - Widening `Int64` to `Float64` uses [`int64_to_float64`], which rounds to
 //!   the nearest representable value outside the exactly representable
 //!   `±2^53` range. Mixed numeric arithmetic and float columns use the same
@@ -14,6 +17,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use crate::error::{Error, Result};
 
@@ -256,7 +260,10 @@ impl Value {
     /// A hashable representation used as a grouping and join key.
     ///
     /// Floating point values are canonicalised so that `0.0` and `-0.0` share
-    /// a key and all NaN bit patterns collapse to one key.
+    /// a key and all NaN bit patterns collapse to one key. Integer and float
+    /// keys are equal only when they represent the same numeric value exactly;
+    /// integers outside the exactly representable `±2^53` range are never
+    /// rounded to match a float key.
     #[must_use]
     pub fn to_key(&self) -> Key {
         match self {
@@ -342,13 +349,14 @@ pub fn compare_values(left: ValueRef<'_>, right: ValueRef<'_>) -> Result<Option<
     }
 }
 
+// -2^63 and 2^63 are both exactly representable as f64.
+const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
+
 fn compare_int_float(integer: i64, float: f64) -> Option<Ordering> {
     if float.is_nan() {
         return None;
     }
-    // -2^63 and 2^63 are both exactly representable as f64.
-    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-    const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
     if float >= I64_MAX_PLUS_ONE_F64 {
         return Some(Ordering::Less);
     }
@@ -364,6 +372,26 @@ fn compare_int_float(integer: i64, float: f64) -> Option<Ordering> {
         Ordering::Equal if float < truncated => Some(Ordering::Greater),
         ordering => Some(ordering),
     }
+}
+
+/// Returns `value` as an `i64` when it is an integral number in range.
+///
+/// This is the canonical integer class used for mixed numeric key equality;
+/// `-0.0` maps to `0` while `NaN`, infinities, fractions and values outside
+/// the `i64` range return `None`.
+fn exact_int64(value: f64) -> Option<i64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let truncated = value.trunc();
+    if truncated != value {
+        return None;
+    }
+    if truncated < I64_MIN_F64 || truncated >= I64_MAX_PLUS_ONE_F64 {
+        return None;
+    }
+    let integer = truncated as i64;
+    (int64_to_float64(integer) == truncated).then_some(integer)
 }
 
 fn canonical_float_bits(value: f64) -> u64 {
@@ -392,19 +420,74 @@ impl fmt::Display for Value {
 /// Hashable, comparable form of a [`Value`].
 ///
 /// Grouping and hash joins need `Eq + Hash`, which SQL values deliberately do
-/// not implement because of floating point NaN. Keys canonicalise floats.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// not implement because of floating point NaN. Keys canonicalise floats, and
+/// integer/float keys compare equal only when the float represents the integer
+/// exactly, matching [`compare_values`] equality for mixed numeric values.
+#[derive(Debug, Clone)]
 pub enum Key {
     /// A null key. Null group keys are grouped together, like any other value.
     Null,
     /// Boolean key.
     Boolean(bool),
-    /// Integer key.
+    /// Integer key, including integer values paired with an exact float key.
     Int64(i64),
     /// Float key stored as canonical bits.
     Float64(u64),
     /// Text key.
     Utf8(Box<str>),
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Boolean(left), Self::Boolean(right)) => left == right,
+            (Self::Utf8(left), Self::Utf8(right)) => left == right,
+            (Self::Int64(left), Self::Int64(right)) => left == right,
+            (Self::Float64(left), Self::Float64(right)) => {
+                canonical_float_bits(f64::from_bits(*left))
+                    == canonical_float_bits(f64::from_bits(*right))
+            }
+            (Self::Int64(integer), Self::Float64(bits))
+            | (Self::Float64(bits), Self::Int64(integer)) => {
+                exact_int64(f64::from_bits(*bits)) == Some(*integer)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Key {}
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Null => 0u8.hash(state),
+            Self::Boolean(value) => {
+                1u8.hash(state);
+                value.hash(state);
+            }
+            Self::Int64(value) => {
+                2u8.hash(state);
+                value.hash(state);
+            }
+            Self::Float64(bits) => {
+                let value = f64::from_bits(*bits);
+                if let Some(integer) = exact_int64(value) {
+                    // Hash an exact integral float in the same class as int64.
+                    2u8.hash(state);
+                    integer.hash(state);
+                } else {
+                    3u8.hash(state);
+                    canonical_float_bits(value).hash(state);
+                }
+            }
+            Self::Utf8(value) => {
+                4u8.hash(state);
+                value.hash(state);
+            }
+        }
+    }
 }
 
 impl Key {
@@ -595,5 +678,104 @@ mod tests {
         assert!(Value::Boolean(true).cast_to(DataType::Int64).is_err());
         assert!(Value::Int64(1).cast_to(DataType::Boolean).is_err());
         assert!(Value::Null.cast_to(DataType::Int64).unwrap().is_null());
+    }
+
+    fn hash_key(key: &Key) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn numeric_keys_match_compare_values_for_mixed_numbers() {
+        let integers = [
+            i64::MIN,
+            -9_007_199_254_740_994,
+            -9_007_199_254_740_993,
+            -9_007_199_254_740_992,
+            -1,
+            0,
+            1,
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_994,
+            i64::MAX,
+        ];
+        let floats = [
+            f64::NEG_INFINITY,
+            -9_223_372_036_854_775_808.0,
+            -9_007_199_254_740_994.0,
+            -9_007_199_254_740_992.0,
+            -2.5,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            1.5,
+            9_007_199_254_740_992.0,
+            9_007_199_254_740_994.0,
+            9_223_372_036_854_775_808.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for integer in integers {
+            for float in floats {
+                let int_key = Key::new(&Value::Int64(integer));
+                let float_key = Key::new(&Value::Float64(float));
+                let compare_equal =
+                    compare_values(ValueRef::Int64(integer), ValueRef::Float64(float)).unwrap()
+                        == Some(Ordering::Equal);
+                assert_eq!(
+                    int_key == float_key,
+                    compare_equal,
+                    "key equality mismatch for {integer} and {float}"
+                );
+                if compare_equal {
+                    assert_eq!(
+                        hash_key(&int_key),
+                        hash_key(&float_key),
+                        "equal keys must hash alike: {integer} and {float}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_keys_keep_exact_int_and_float_pairs_in_hash_maps() {
+        use std::collections::HashMap;
+
+        let pairs = [
+            (0, -0.0),
+            (9_007_199_254_740_992, 9_007_199_254_740_992.0),
+            (9_007_199_254_740_994, 9_007_199_254_740_994.0),
+            (i64::MIN, -9_223_372_036_854_775_808.0),
+        ];
+        let mut map = HashMap::new();
+        for (index, (integer, float)) in pairs.into_iter().enumerate() {
+            let int_key = Value::Int64(integer).to_key();
+            let float_key = Value::Float64(float).to_key();
+            assert_eq!(int_key, float_key);
+            assert_eq!(hash_key(&int_key), hash_key(&float_key));
+            map.insert(int_key, index);
+            assert_eq!(map.get(&float_key), Some(&index));
+        }
+        assert_ne!(
+            Value::Int64(9_007_199_254_740_993).to_key(),
+            Value::Float64(9_007_199_254_740_992.0).to_key()
+        );
+        assert_ne!(
+            Value::Int64(i64::MAX).to_key(),
+            Value::Float64(9_223_372_036_854_775_808.0).to_key()
+        );
+        assert_ne!(Value::Int64(0).to_key(), Value::Float64(f64::NAN).to_key());
+        assert_eq!(Value::Float64(-0.0).to_key(), Value::Float64(0.0).to_key());
+        assert_eq!(
+            Value::Float64(f64::NAN).to_key(),
+            Value::Float64(f64::from_bits(0x7ff8_0000_0000_0001)).to_key()
+        );
     }
 }

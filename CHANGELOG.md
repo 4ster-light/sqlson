@@ -21,6 +21,9 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Shared comparison and int-to-float widening helpers in `sqlson-types`, with
   exact mixed int/float comparisons beyond 2^53 and boundary tests through the
   executor and facade.
+- Exact mixed int64/float64 join-key equality and hashing, with unit and
+  integration tests covering `±2^53`, `NaN`, `i64::MAX` and residual equality
+  agreement.
 - Tests for UTF-8 scalar parsing, header/width inference errors, sampling
   limits, duplicate output headers, empty-string cast semantics and cast
   boundary behavior beyond 2^53.
@@ -37,6 +40,8 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Scalar cast rules are centralized in `Value::cast_to` and shared by the
   executor; comparison and numeric widening are centralized in
   `sqlson-types`; `CastTarget` parsing reuses `DataType::parse`.
+- Join-key coercion no longer casts integers to `float64`; `Key` equality and
+  hashing now match exact mixed numeric `compare_values` results.
 - `Value::parse_scalar` preserves UTF-8 text verbatim, including surrounding
   whitespace, while trimming typed scalar input.
 - Output headers are guaranteed unique by disambiguating repeated names with
@@ -50,6 +55,9 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Removed a tautological header-length check in schema inference and clarified
   row-width mismatch error messages.
 - Fixed JSON output losing columns when two result headers had the same name.
+- Fixed hash joins rounding integer keys to `float64`, which could match
+  integers beyond `2^53` to nearby float keys and disagree with exact mixed
+  `NaN` and `i64::MAX` boundary comparisons.
 - Fixed REPL prompts and banner leaking into non-interactive/captured input
   runs when process stdin happened to be a terminal.
 
