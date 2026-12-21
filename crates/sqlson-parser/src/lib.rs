@@ -509,10 +509,18 @@ impl Parser {
         match self.current().kind.clone() {
             TokenKind::Number(text) => {
                 self.advance();
-                if text.contains(['.', 'e', 'E']) {
+                if text.contains(['e', 'E']) {
                     text.parse::<f64>()
                         .map(|value| Expr::Literal(Literal::Float64(value)))
                         .map_err(|_| Error::syntax("malformed numeric literal", location))
+                } else if text.contains('.') {
+                    match sqlson_types::Decimal::parse(&text) {
+                        Ok(value) => Ok(Expr::Literal(Literal::Decimal(value))),
+                        Err(_) => text
+                            .parse::<f64>()
+                            .map(|value| Expr::Literal(Literal::Float64(value)))
+                            .map_err(|_| Error::syntax("malformed numeric literal", location)),
+                    }
                 } else {
                     text.parse::<i64>()
                         .map(|value| Expr::Literal(Literal::Int64(value)))
@@ -554,7 +562,7 @@ impl Parser {
                 let target = CastTarget::parse(&name).ok_or_else(|| {
                     Error::syntax(
                         format!(
-                            "unknown type '{name}' in CAST; use int64, float64, utf8 or boolean"
+                            "unknown type '{name}' in CAST; use int64, decimal, float64, utf8 or boolean"
                         ),
                         location,
                     )
@@ -731,6 +739,48 @@ mod tests {
             }
         );
         assert!(select.having.is_some());
+    }
+
+    #[test]
+    fn parses_decimal_literals_and_casts() {
+        let select = parse_sql("SELECT 1.25, 1e3, CAST(a AS decimal) FROM t").unwrap();
+        assert!(matches!(
+            &select.projection[0].expr,
+            Expr::Literal(Literal::Decimal(value))
+                if *value == sqlson_types::Decimal::parse("1.25").unwrap()
+        ));
+        assert!(matches!(
+            select.projection[1].expr,
+            Expr::Literal(Literal::Float64(_))
+        ));
+        assert_eq!(
+            select.projection[2].expr,
+            Expr::Cast {
+                expr: Box::new(Expr::Column(ColumnRef {
+                    relation: None,
+                    name: "a".to_string(),
+                })),
+                target: CastTarget::Decimal,
+            }
+        );
+        assert_eq!(CastTarget::Decimal.as_str(), "decimal");
+        assert_eq!(
+            CastTarget::Decimal.data_type(),
+            sqlson_types::DataType::Decimal
+        );
+        assert_eq!(CastTarget::parse("numeric"), Some(CastTarget::Decimal));
+
+        let select = parse_sql("SELECT CAST(a AS numeric) FROM t").unwrap();
+        assert_eq!(
+            select.projection[0].expr,
+            Expr::Cast {
+                expr: Box::new(Expr::Column(ColumnRef {
+                    relation: None,
+                    name: "a".to_string(),
+                })),
+                target: CastTarget::Decimal,
+            }
+        );
     }
 
     #[test]

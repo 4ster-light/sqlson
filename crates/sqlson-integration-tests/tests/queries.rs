@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use sqlson::{CsvOptions, Engine, QueryResult, Value};
+use sqlson::{CsvOptions, Decimal, Engine, QueryResult, Value};
 use sqlson_types::DataType;
 
 fn write_fixture(directory: &Path) {
@@ -61,20 +61,12 @@ fn float(value: f64) -> Value {
     Value::Float64(value)
 }
 
-fn text(value: &str) -> Value {
-    Value::Utf8(value.to_string())
+fn decimal(value: &str) -> Value {
+    Value::Decimal(Decimal::parse(value).unwrap())
 }
 
-fn assert_float(value: &Value, expected: f64) {
-    match value {
-        Value::Float64(actual) => {
-            assert!(
-                (actual - expected).abs() < 1e-9,
-                "expected {expected}, found {actual}"
-            );
-        }
-        other => panic!("expected a float, found {other:?}"),
-    }
+fn text(value: &str) -> Value {
+    Value::Utf8(value.to_string())
 }
 
 #[test]
@@ -96,7 +88,7 @@ fn discovers_tables_and_infers_types() {
             DataType::Int64,
             DataType::Utf8,
             DataType::Utf8,
-            DataType::Float64,
+            DataType::Decimal,
             DataType::Int64,
             DataType::Boolean,
         ]
@@ -116,9 +108,9 @@ fn filters_projects_sorts_and_limits() {
     assert_eq!(
         rows(&result),
         vec![
-            vec![int(8), float(31.0)],
-            vec![int(4), float(22.0)],
-            vec![int(5), float(15.25)],
+            vec![int(8), decimal("31.0")],
+            vec![int(4), decimal("22.0")],
+            vec![int(5), decimal("15.25")],
         ]
     );
 }
@@ -138,23 +130,23 @@ fn groups_and_aggregates() {
 
     assert_eq!(rows[0][0], text("east"));
     assert_eq!(rows[0][1], int(2));
-    assert_eq!(rows[0][2], float(53.0));
-    assert_eq!(rows[0][3], float(26.5));
+    assert_eq!(rows[0][2], decimal("53.0"));
+    assert_eq!(rows[0][3], decimal("26.5"));
 
     assert_eq!(rows[1][0], text("north"));
     assert_eq!(rows[1][1], int(4));
-    assert_eq!(rows[1][2], float(22.0));
-    assert_float(&rows[1][3], 22.0 / 3.0);
+    assert_eq!(rows[1][2], decimal("22.0"));
+    assert_eq!(rows[1][3], decimal("7.333333333333333333"));
 
     assert_eq!(rows[2][0], text("nowhere"));
     assert_eq!(rows[2][1], int(1));
-    assert_eq!(rows[2][2], float(2.0));
+    assert_eq!(rows[2][2], decimal("2.0"));
 
     assert_eq!(rows[3][0], text("south"));
-    assert_eq!(rows[3][2], float(22.25));
+    assert_eq!(rows[3][2], decimal("22.25"));
 
     assert_eq!(rows[4][0], text("west"));
-    assert_eq!(rows[4][2], float(4.75));
+    assert_eq!(rows[4][2], decimal("4.75"));
 }
 
 #[test]
@@ -191,9 +183,9 @@ fn joins_and_groups_across_tables() {
     assert_eq!(rows[0][0], text("east"));
     assert_eq!(rows[0][1], text("East"));
     assert_eq!(rows[0][2], int(2));
-    assert_eq!(rows[0][3], float(53.0));
+    assert_eq!(rows[0][3], decimal("53.0"));
     assert_eq!(rows[1][0], text("north"));
-    assert_eq!(rows[1][3], float(22.0));
+    assert_eq!(rows[1][3], decimal("22.0"));
 }
 
 #[test]
@@ -220,8 +212,8 @@ fn order_by_ordinal_uses_the_select_list() {
     assert_eq!(
         rows(&result),
         vec![
-            vec![text("east"), float(53.0)],
-            vec![text("south"), float(22.25)],
+            vec![text("east"), decimal("53.0")],
+            vec![text("south"), decimal("22.25")],
         ]
     );
 }

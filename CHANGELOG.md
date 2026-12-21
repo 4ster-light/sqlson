@@ -10,6 +10,23 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Exact `decimal` type (`DataType::Decimal`, `Value::Decimal`, `Decimal`) backed
+  by a scaled `i128` with 38-digit precision and 18-digit scale: parsing,
+  formatting, `CAST`, CSV scalar parsing, exact comparisons and ordering
+  against `int64`/`decimal`/`float64`, checked arithmetic with rounding
+  division, `abs`/`round`/`floor`/`ceil`, aggregates (`sum`, `avg`, `min`,
+  `max`), grouping/join keys and `ORDER BY` support, with boundary tests for
+  precision, scale, overflow, casting, comparison and nulls.
+- Decimal SQL literals and `CAST(... AS decimal)` (with `numeric`/`dec`
+  aliases) in the parser and planner, plus exact numeric join keys:
+  `int64`/`decimal` pairs coerce to `decimal`, while mixed keys involving
+  `float64` compare and hash exactly without lossy widening.
+- CSV schema inference detects fixed-point decimal notation as `decimal` and
+  promotes `int64`/`decimal`/`float64` mixtures to their common numeric type;
+  the rules are documented in the README and storage docs.
+- CLI JSON output preserves exact decimal digits via `serde_json`'s
+  `arbitrary_precision` feature; table and CSV output use the decimal text
+  formatting.
 - Parser expression-nesting depth limit and expression-node budget with tests,
   preventing stack overflow from deeply nested parentheses, unary operators,
   casts, functions and long flat binary chains.
@@ -23,13 +40,20 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   executor and facade.
 - Exact mixed int64/float64 join-key equality and hashing, with unit and
   integration tests covering `±2^53`, `NaN`, `i64::MAX` and residual equality
-  agreement.
+  agreement; decimal keys extend the same exact cross-type equality and
+  hashing with canonical cross-scale decimal hashes.
 - Tests for UTF-8 scalar parsing, header/width inference errors, sampling
   limits, duplicate output headers, empty-string cast semantics and cast
   boundary behavior beyond 2^53.
 
 ### Changed
 
+- CSV columns containing decimal notation now infer as `decimal` instead of
+  `float64`; exponent notation remains `float64` and `--type
+  table.column=float64` can restore the previous type when needed.
+- Numeric coercion is documented in one place: values keep parsed decimal
+  scale for display, comparisons across `int64`/`decimal`/`float64` are exact,
+  and arithmetic widens through `int64` -> `decimal` -> `float64`.
 - Documentation now accurately describes logical predicate pushdown and the
   executor's `FilterStream`; storage only performs projection pushdown.
 - The Nix package version is derived from `Cargo.toml` instead of being
@@ -40,8 +64,10 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Scalar cast rules are centralized in `Value::cast_to` and shared by the
   executor; comparison and numeric widening are centralized in
   `sqlson-types`; `CastTarget` parsing reuses `DataType::parse`.
-- Join-key coercion no longer casts integers to `float64`; `Key` equality and
-  hashing now match exact mixed numeric `compare_values` results.
+- Join-key coercion no longer casts integers or decimals to `float64`;
+  `int64`/`decimal` keys coerce to `decimal`, and `Key` equality and hashing
+  now match exact mixed numeric `compare_values` results across `int64`,
+  `decimal` and `float64`.
 - `Value::parse_scalar` preserves UTF-8 text verbatim, including surrounding
   whitespace, while trimming typed scalar input.
 - Output headers are guaranteed unique by disambiguating repeated names with

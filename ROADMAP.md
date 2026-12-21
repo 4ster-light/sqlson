@@ -14,7 +14,7 @@ for versioning and tag conventions.
 - [x] Read-only CSV catalog with header validation, schema inference from the
       first 1000 rows and per-column type overrides.
 - [x] `INNER`, `LEFT`, `RIGHT` and `FULL` joins, residual `ON` predicates and
-      integer/float join-key widening.
+      exact numeric join keys.
 - [x] `DISTINCT`, `HAVING`, `CAST`, scalar functions (`lower`, `upper`,
       `length`, `abs`, `round`, `floor`, `ceil`, `coalesce`) and expression
       `ORDER BY`.
@@ -66,11 +66,18 @@ numeric boundary tests pass (including exact join keys).
 - [ ] Parquet backend behind `Catalog`.
 - [ ] Gzip-compressed CSV, multi-file tables, configurable null markers and an
       optional headerless mode.
-- [ ] Join-order selection and a decimal type with full type coercion.
+- [ ] Join-order selection.
+- [x] Decimal type with full numeric coercion: scaled `i128` values with
+      38-digit precision and 18-digit scale, decimal literal and CSV text
+      parsing, inference and promotion rules, casts, display formatting,
+      exact comparisons against `int64`/`float64`, checked arithmetic and
+      division, scalar functions, aggregates, `GROUP BY`/`DISTINCT`/join keys
+      and `ORDER BY`.
 
 Acceptance criteria: the same SQL smoke suite passes against CSV and Parquet
 fixtures; null markers and headerless options have documented CSV behavior;
-decimal arithmetic and casts have boundary tests.
+decimal arithmetic and casts have boundary tests (precision, scale, overflow,
+null propagation, exact mixed-type comparisons and casts).
 
 ## Milestone 0.5 - Write mode
 

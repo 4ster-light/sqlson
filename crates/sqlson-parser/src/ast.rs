@@ -91,6 +91,8 @@ pub enum CastTarget {
     Int64,
     /// `float64`
     Float64,
+    /// `decimal`
+    Decimal,
     /// `utf8`
     Utf8,
     /// `boolean`
@@ -106,6 +108,7 @@ impl CastTarget {
             sqlson_types::DataType::Boolean => Some(Self::Boolean),
             sqlson_types::DataType::Int64 => Some(Self::Int64),
             sqlson_types::DataType::Float64 => Some(Self::Float64),
+            sqlson_types::DataType::Decimal => Some(Self::Decimal),
             sqlson_types::DataType::Utf8 => Some(Self::Utf8),
             sqlson_types::DataType::Null => None,
         }
@@ -117,6 +120,7 @@ impl CastTarget {
         match self {
             Self::Int64 => "int64",
             Self::Float64 => "float64",
+            Self::Decimal => "decimal",
             Self::Utf8 => "utf8",
             Self::Boolean => "boolean",
         }
@@ -128,6 +132,7 @@ impl CastTarget {
         match self {
             Self::Int64 => sqlson_types::DataType::Int64,
             Self::Float64 => sqlson_types::DataType::Float64,
+            Self::Decimal => sqlson_types::DataType::Decimal,
             Self::Utf8 => sqlson_types::DataType::Utf8,
             Self::Boolean => sqlson_types::DataType::Boolean,
         }
@@ -187,6 +192,8 @@ pub enum Literal {
     Int64(i64),
     /// Floating point literal.
     Float64(f64),
+    /// Exact decimal literal.
+    Decimal(sqlson_types::Decimal),
     /// String literal.
     Utf8(String),
 }
@@ -198,6 +205,7 @@ impl fmt::Display for Literal {
             Self::Boolean(value) => write!(f, "{value}"),
             Self::Int64(value) => write!(f, "{value}"),
             Self::Float64(value) => write!(f, "{value}"),
+            Self::Decimal(value) => write!(f, "{value}"),
             Self::Utf8(value) => write!(f, "'{}'", value.replace('\'', "''")),
         }
     }

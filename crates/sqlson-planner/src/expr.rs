@@ -57,12 +57,14 @@ impl AggregateFunction {
             Self::Sum => match argument {
                 DataType::Int64 | DataType::Null => Ok(DataType::Int64),
                 DataType::Float64 => Ok(DataType::Float64),
+                DataType::Decimal => Ok(DataType::Decimal),
                 other => Err(Error::type_error(format!(
                     "sum expects a numeric argument, found {other}"
                 ))),
             },
             Self::Avg => match argument {
                 DataType::Int64 | DataType::Float64 | DataType::Null => Ok(DataType::Float64),
+                DataType::Decimal => Ok(DataType::Decimal),
                 other => Err(Error::type_error(format!(
                     "avg expects a numeric argument, found {other}"
                 ))),
@@ -163,6 +165,7 @@ impl ScalarFunction {
             Self::Abs | Self::Round | Self::Floor | Self::Ceil => match argument {
                 DataType::Int64 => Ok(DataType::Int64),
                 DataType::Float64 => Ok(DataType::Float64),
+                DataType::Decimal => Ok(DataType::Decimal),
                 DataType::Null => Ok(DataType::Null),
                 other => Err(Error::type_error(format!(
                     "{name} expects a numeric argument, found {other}"
@@ -349,12 +352,15 @@ pub fn bind(expr: &Expr, schema: &Schema) -> Result<ScalarExpr> {
         Expr::Cast { expr, target } => {
             let inner = bind(expr, schema)?;
             match (inner.data_type(), *target) {
-                (DataType::Boolean, CastTarget::Int64 | CastTarget::Float64) => {
+                (
+                    DataType::Boolean,
+                    CastTarget::Int64 | CastTarget::Float64 | CastTarget::Decimal,
+                ) => {
                     return Err(Error::type_error(
                         "cannot cast a boolean to a number; use CAST(... AS utf8) first if the value is text",
                     ));
                 }
-                (DataType::Int64 | DataType::Float64, CastTarget::Boolean) => {
+                (DataType::Int64 | DataType::Float64 | DataType::Decimal, CastTarget::Boolean) => {
                     return Err(Error::type_error(
                         "cannot cast a number to a boolean; compare with 0 instead",
                     ));
@@ -400,6 +406,7 @@ fn literal_to_value(literal: &Literal) -> Value {
         Literal::Boolean(value) => Value::Boolean(*value),
         Literal::Int64(value) => Value::Int64(*value),
         Literal::Float64(value) => Value::Float64(*value),
+        Literal::Decimal(value) => Value::Decimal(*value),
         Literal::Utf8(value) => Value::Utf8(value.clone()),
     }
 }
@@ -416,7 +423,7 @@ pub(crate) fn require_boolean(expr: &ScalarExpr, context: &str) -> Result<()> {
 
 fn require_numeric(expr: &ScalarExpr, context: &str) -> Result<()> {
     match expr.data_type() {
-        DataType::Int64 | DataType::Float64 | DataType::Null => Ok(()),
+        DataType::Int64 | DataType::Float64 | DataType::Decimal | DataType::Null => Ok(()),
         other => Err(Error::type_error(format!(
             "{context} expects a numeric value, found {other}"
         ))),
@@ -521,6 +528,77 @@ mod tests {
         let select = parse_sql("SELECT coalesce(amount, 0) FROM t").unwrap();
         let bound = bind(&select.projection[0].expr, &schema()).unwrap();
         assert_eq!(bound.data_type(), DataType::Float64);
+    }
+
+    #[test]
+    fn binds_decimal_expressions_and_aggregates() {
+        let schema = Schema::new(vec![
+            Field::qualified("t", "price", DataType::Decimal, true),
+            Field::qualified("t", "qty", DataType::Int64, true),
+            Field::qualified("t", "ratio", DataType::Float64, true),
+        ]);
+        let select = parse_sql("SELECT price + qty, price * ratio, round(price) FROM t").unwrap();
+        let add = bind(&select.projection[0].expr, &schema).unwrap();
+        assert_eq!(add.data_type(), DataType::Decimal);
+        let mixed = bind(&select.projection[1].expr, &schema).unwrap();
+        assert_eq!(mixed.data_type(), DataType::Float64);
+        let rounded = bind(&select.projection[2].expr, &schema).unwrap();
+        assert_eq!(rounded.data_type(), DataType::Decimal);
+
+        let select = parse_sql("SELECT price FROM t WHERE price > qty AND price > ratio").unwrap();
+        let bound = bind(&select.selection.unwrap(), &schema).unwrap();
+        assert_eq!(bound.data_type(), DataType::Boolean);
+
+        assert_eq!(
+            AggregateFunction::Sum
+                .result_type(DataType::Decimal)
+                .unwrap(),
+            DataType::Decimal
+        );
+        assert_eq!(
+            AggregateFunction::Avg
+                .result_type(DataType::Decimal)
+                .unwrap(),
+            DataType::Decimal
+        );
+        assert_eq!(
+            AggregateFunction::Min
+                .result_type(DataType::Decimal)
+                .unwrap(),
+            DataType::Decimal
+        );
+        assert_eq!(
+            ScalarFunction::Abs
+                .result_type(&[DataType::Decimal])
+                .unwrap(),
+            DataType::Decimal
+        );
+        assert_eq!(
+            ScalarFunction::Floor
+                .result_type(&[DataType::Decimal])
+                .unwrap(),
+            DataType::Decimal
+        );
+        assert!(comparable(DataType::Decimal, DataType::Int64));
+        assert!(comparable(DataType::Decimal, DataType::Float64));
+        assert!(!comparable(DataType::Decimal, DataType::Utf8));
+    }
+
+    #[test]
+    fn rejects_casting_booleans_to_decimal() {
+        let schema = Schema::new(vec![Field::qualified("t", "flag", DataType::Boolean, true)]);
+        let select = parse_sql("SELECT CAST(flag AS decimal) FROM t").unwrap();
+        let error = bind(&select.projection[0].expr, &schema).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot cast a boolean"),
+            "{error}"
+        );
+        let select = parse_sql("SELECT CAST(1 AS boolean) FROM t").unwrap();
+        let error = bind(&select.projection[0].expr, &schema).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot cast a number"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use sqlson_types::{DataType, Error, Field, Result, Schema};
+use sqlson_types::{DataType, Decimal, Error, Field, Result, Schema};
 
 use crate::CsvOptions;
 use crate::csv::{RecordReader, decode_field};
@@ -16,6 +16,14 @@ use crate::csv::{RecordReader, decode_field};
 /// when a column is known to need a wider type than the sample suggests.
 ///
 /// Header names must be non-empty and unique.
+///
+/// Type inference classifies each non-empty field as `boolean` (`true`/
+/// `false`), `int64`, `decimal` (decimal notation with a decimal point and no
+/// exponent that fits the decimal precision/scale limits), `float64`
+/// (including exponent notation) or `utf8`. Columns promote with
+/// [`DataType::common`]: `int64` mixed with `decimal` becomes `decimal`,
+/// numeric values mixed with `float64` become `float64`, and any mixture with
+/// `utf8` becomes `utf8`.
 pub(crate) fn infer_schema(
     path: &Path,
     table: &str,
@@ -130,6 +138,9 @@ fn detect_type(text: &str) -> DataType {
     if trimmed.parse::<i64>().is_ok() {
         return DataType::Int64;
     }
+    if trimmed.contains('.') && !trimmed.contains(['e', 'E']) && Decimal::parse(trimmed).is_ok() {
+        return DataType::Decimal;
+    }
     if trimmed.parse::<f64>().is_ok() {
         return DataType::Float64;
     }
@@ -145,21 +156,26 @@ mod tests {
     #[test]
     fn detects_scalar_types() {
         assert_eq!(detect_type("42"), DataType::Int64);
-        assert_eq!(detect_type("-1.5"), DataType::Float64);
+        assert_eq!(detect_type("-1.5"), DataType::Decimal);
+        assert_eq!(detect_type("1e3"), DataType::Float64);
         assert_eq!(detect_type("TRUE"), DataType::Boolean);
         assert_eq!(detect_type("2024-01-01"), DataType::Utf8);
         assert_eq!(detect_type("1.2.3"), DataType::Utf8);
     }
 
     #[test]
-    fn promotes_mixed_columns_to_text() {
-        let data = b"a,b\n1,x\n2.5,y\n";
+    fn promotes_mixed_columns_using_the_common_type() {
+        let data = b"a,b,c\n1,x,1.5\n2.5,y,1e3\n";
         let schema = infer_schema(Path::new("t.csv"), "t", data, &CsvOptions::default()).unwrap();
         assert_eq!(
             schema.field(0).map(|f| f.data_type),
-            Some(DataType::Float64)
+            Some(DataType::Decimal)
         );
         assert_eq!(schema.field(1).map(|f| f.data_type), Some(DataType::Utf8));
+        assert_eq!(
+            schema.field(2).map(|f| f.data_type),
+            Some(DataType::Float64)
+        );
     }
 
     #[test]

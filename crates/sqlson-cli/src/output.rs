@@ -163,6 +163,13 @@ fn json_value(value: &Value) -> JsonValue {
         Value::Float64(value) => {
             serde_json::Number::from_f64(*value).map_or(JsonValue::Null, JsonValue::Number)
         }
+        Value::Decimal(value) => {
+            let text = value.to_string();
+            match serde_json::from_str::<JsonValue>(&text) {
+                Ok(number) => number,
+                Err(_) => JsonValue::String(text),
+            }
+        }
         Value::Utf8(value) => JsonValue::String(value.clone()),
     }
 }

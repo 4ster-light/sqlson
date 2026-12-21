@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::schema::Schema;
 use crate::value::{DataType, Value, int64_to_float64};
@@ -21,6 +22,8 @@ pub enum Array {
     Int64(Vec<Option<i64>>),
     /// Floating point column.
     Float64(Vec<Option<f64>>),
+    /// Decimal column.
+    Decimal(Vec<Option<Decimal>>),
     /// Text column.
     Utf8(Vec<Option<String>>),
     /// A column that is null in every row.
@@ -35,6 +38,7 @@ impl Array {
             Self::Boolean(values) => values.len(),
             Self::Int64(values) => values.len(),
             Self::Float64(values) => values.len(),
+            Self::Decimal(values) => values.len(),
             Self::Utf8(values) => values.len(),
             Self::Null(len) => *len,
         }
@@ -53,6 +57,7 @@ impl Array {
             Self::Boolean(_) => DataType::Boolean,
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
+            Self::Decimal(_) => DataType::Decimal,
             Self::Utf8(_) => DataType::Utf8,
             Self::Null(_) => DataType::Null,
         }
@@ -72,6 +77,10 @@ impl Array {
             }),
             Self::Float64(values) => values.get(index).map(|value| match value {
                 Some(value) => Value::Float64(*value),
+                None => Value::Null,
+            }),
+            Self::Decimal(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Decimal(*value),
                 None => Value::Null,
             }),
             Self::Utf8(values) => values.get(index).map(|value| match value {
@@ -112,6 +121,12 @@ impl Array {
                     .map(|index| values.get(*index).copied().flatten())
                     .collect(),
             ),
+            Self::Decimal(values) => Self::Decimal(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).copied().flatten())
+                    .collect(),
+            ),
             Self::Utf8(values) => Self::Utf8(
                 indices
                     .iter()
@@ -126,10 +141,18 @@ impl Array {
     /// non-null value.
     pub fn from_values(values: impl IntoIterator<Item = Value>) -> Result<Self> {
         let values: Vec<Value> = values.into_iter().collect();
-        let data_type = values
-            .iter()
-            .find(|value| !value.is_null())
-            .map_or(DataType::Null, Value::data_type);
+        let mut data_type = DataType::Null;
+        for value in &values {
+            if value.is_null() {
+                continue;
+            }
+            let observed = value.data_type();
+            data_type = if data_type == DataType::Null {
+                observed
+            } else {
+                DataType::common(data_type, observed).unwrap_or(data_type)
+            };
+        }
         let mut builder = ArrayBuilder::new(data_type);
         for value in &values {
             builder.push(value)?;
@@ -147,6 +170,8 @@ pub enum ArrayBuilder {
     Int64(Vec<Option<i64>>),
     /// Builds a floating point column.
     Float64(Vec<Option<f64>>),
+    /// Builds a decimal column.
+    Decimal(Vec<Option<Decimal>>),
     /// Builds a text column.
     Utf8(Vec<Option<String>>),
     /// Builds an all-null column.
@@ -167,6 +192,7 @@ impl ArrayBuilder {
             DataType::Boolean => Self::Boolean(Vec::with_capacity(capacity)),
             DataType::Int64 => Self::Int64(Vec::with_capacity(capacity)),
             DataType::Float64 => Self::Float64(Vec::with_capacity(capacity)),
+            DataType::Decimal => Self::Decimal(Vec::with_capacity(capacity)),
             DataType::Utf8 => Self::Utf8(Vec::with_capacity(capacity)),
             DataType::Null => Self::Null(0),
         }
@@ -179,12 +205,14 @@ impl ArrayBuilder {
             Self::Boolean(_) => DataType::Boolean,
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
+            Self::Decimal(_) => DataType::Decimal,
             Self::Utf8(_) => DataType::Utf8,
             Self::Null(_) => DataType::Null,
         }
     }
 
-    /// Appends one value, widening an integer into a float column when needed.
+    /// Appends one value, widening integers into float or decimal columns and
+    /// decimals into float columns when needed.
     pub fn push(&mut self, value: &Value) -> Result<()> {
         match (self, value) {
             (Self::Boolean(values), Value::Boolean(value)) => values.push(Some(*value)),
@@ -195,7 +223,15 @@ impl ArrayBuilder {
             (Self::Float64(values), Value::Int64(value)) => {
                 values.push(Some(int64_to_float64(*value)));
             }
+            (Self::Float64(values), Value::Decimal(value)) => {
+                values.push(Some(value.to_f64()));
+            }
             (Self::Float64(values), Value::Null) => values.push(None),
+            (Self::Decimal(values), Value::Decimal(value)) => values.push(Some(*value)),
+            (Self::Decimal(values), Value::Int64(value)) => {
+                values.push(Some(Decimal::from_i64(*value)));
+            }
+            (Self::Decimal(values), Value::Null) => values.push(None),
             (Self::Utf8(values), Value::Utf8(value)) => values.push(Some(value.clone())),
             (Self::Utf8(values), Value::Null) => values.push(None),
             (Self::Null(len), Value::Null) => *len += 1,
@@ -216,6 +252,7 @@ impl ArrayBuilder {
             Self::Boolean(values) => values.push(None),
             Self::Int64(values) => values.push(None),
             Self::Float64(values) => values.push(None),
+            Self::Decimal(values) => values.push(None),
             Self::Utf8(values) => values.push(None),
             Self::Null(len) => *len += 1,
         }
@@ -228,6 +265,7 @@ impl ArrayBuilder {
             Self::Boolean(values) => values.len(),
             Self::Int64(values) => values.len(),
             Self::Float64(values) => values.len(),
+            Self::Decimal(values) => values.len(),
             Self::Utf8(values) => values.len(),
             Self::Null(len) => *len,
         }
@@ -246,6 +284,7 @@ impl ArrayBuilder {
             Self::Boolean(values) => Array::Boolean(values),
             Self::Int64(values) => Array::Int64(values),
             Self::Float64(values) => Array::Float64(values),
+            Self::Decimal(values) => Array::Decimal(values),
             Self::Utf8(values) => Array::Utf8(values),
             Self::Null(len) => Array::Null(len),
         }
@@ -471,6 +510,36 @@ mod tests {
             builder
                 .push_row(&[Value::Utf8("nope".into()), Value::Null])
                 .is_err()
+        );
+    }
+    #[test]
+    fn builds_decimal_columns_and_coerces_integers() {
+        let decimal_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Decimal, true)]));
+        let mut builder = BatchBuilder::new(Arc::clone(&decimal_schema));
+        let one_point_five = Value::Decimal(Decimal::parse("1.5").unwrap());
+        builder
+            .push_row(std::slice::from_ref(&one_point_five))
+            .unwrap();
+        builder.push_row(&[Value::Int64(2)]).unwrap();
+        builder.push_row(&[Value::Null]).unwrap();
+        let batch = builder.finish().unwrap();
+        assert_eq!(
+            batch.column(0).unwrap().value(1),
+            Some(Value::Decimal(Decimal::from_i64(2)))
+        );
+        assert_eq!(batch.row(2).unwrap(), vec![Value::Null]);
+
+        let coerced = Array::from_values(vec![
+            Value::Int64(1),
+            Value::Decimal(Decimal::parse("2.5").unwrap()),
+        ])
+        .unwrap();
+        assert_eq!(
+            coerced,
+            Array::Decimal(vec![
+                Some(Decimal::from_i64(1)),
+                Some(Decimal::parse("2.5").unwrap()),
+            ])
         );
     }
 }

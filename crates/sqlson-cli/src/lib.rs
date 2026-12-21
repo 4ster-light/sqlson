@@ -167,7 +167,7 @@ mod tests {
             "-f",
             "csv",
         ]);
-        assert_eq!(out, "region,amount\nsouth,7.0\nnorth,10.5\neast,22.0\n");
+        assert_eq!(out, "region,amount\nsouth,7\nnorth,10.5\neast,22\n");
         assert!(err.is_empty(), "{err}");
     }
 
@@ -209,6 +209,38 @@ mod tests {
         ]);
         assert!(out.contains("Scan sales"), "{out}");
         assert!(out.contains("filter"), "{out}");
+    }
+
+    #[test]
+    fn decimal_outputs_preserve_precision() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("prices.csv"),
+            "v\n123456789012345678901234567890.123456\n",
+        )
+        .unwrap();
+        let (json, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT v FROM prices",
+            "-f",
+            "json",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert!(
+            json.contains("123456789012345678901234567890.123456"),
+            "{json}"
+        );
+
+        let (csv, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "-q",
+            "SELECT v FROM prices",
+            "-f",
+            "csv",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(csv, "v\n123456789012345678901234567890.123456\n");
     }
 
     #[test]

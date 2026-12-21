@@ -5,13 +5,18 @@
 //! - `Int64` and `Float64` compare exactly via [`compare_values`], including
 //!   mixed comparisons beyond `2^53`; a mixed comparison with `NaN` yields no
 //!   ordering, and `NULL` yields no ordering without being a type error.
-//! - Hashable [`Key`]s use the same exact equality for mixed `Int64` and
-//!   `Float64` values, so hash joins, grouping and distinct do not round
-//!   integers beyond `2^53`.
+//! - Hashable [`Key`]s use the same exact equality for mixed `Int64`,
+//!   `Float64` and `Decimal` values, so hash joins, grouping and distinct do
+//!   not round integers or decimals beyond `2^53`; decimal keys are
+//!   canonicalised across scales.
 //! - Widening `Int64` to `Float64` uses [`int64_to_float64`], which rounds to
 //!   the nearest representable value outside the exactly representable
 //!   `±2^53` range. Mixed numeric arithmetic and float columns use the same
 //!   widening helper.
+//! - `Decimal` values are exact fixed-precision numbers (see [`Decimal`]):
+//!   comparisons between `int64`, `decimal` and `float64` are exact, including
+//!   mixed decimal/float comparisons, while arithmetic uses the common numeric
+//!   type (`int64` -> `decimal` -> `float64`).
 //! - `CAST` uses [`Value::cast_to`], which may fail for out-of-range float to
 //!   integer conversions; see its documentation for the full conversion matrix.
 
@@ -19,6 +24,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 
 /// The set of data types supported by sqlson.
@@ -35,6 +41,9 @@ pub enum DataType {
     Int64,
     /// 64 bit IEEE 754 floating point.
     Float64,
+    /// Exact fixed-precision decimal (up to 38 significant digits and 18
+    /// fractional digits).
+    Decimal,
     /// UTF-8 text.
     Utf8,
 }
@@ -48,6 +57,7 @@ impl DataType {
             Self::Boolean => "boolean",
             Self::Int64 => "int64",
             Self::Float64 => "float64",
+            Self::Decimal => "decimal",
             Self::Utf8 => "utf8",
         }
     }
@@ -58,6 +68,7 @@ impl DataType {
     /// use sqlson_types::DataType;
     /// assert_eq!(DataType::parse("int").unwrap(), DataType::Int64);
     /// assert_eq!(DataType::parse("double").unwrap(), DataType::Float64);
+    /// assert_eq!(DataType::parse("decimal").unwrap(), DataType::Decimal);
     /// assert!(DataType::parse("uuid").is_none());
     /// ```
     #[must_use]
@@ -67,15 +78,16 @@ impl DataType {
             "bool" | "boolean" => Some(Self::Boolean),
             "int" | "int64" | "integer" | "bigint" | "long" => Some(Self::Int64),
             "float" | "float64" | "double" | "real" => Some(Self::Float64),
+            "decimal" | "dec" | "numeric" => Some(Self::Decimal),
             "text" | "utf8" | "string" | "varchar" => Some(Self::Utf8),
             _ => None,
         }
     }
 
-    /// Returns true for integer and floating point types.
+    /// Returns true for integer, decimal and floating point types.
     #[must_use]
     pub fn is_numeric(self) -> bool {
-        matches!(self, Self::Int64 | Self::Float64)
+        matches!(self, Self::Int64 | Self::Float64 | Self::Decimal)
     }
 
     /// The smallest type that can represent values of both inputs.
@@ -84,7 +96,11 @@ impl DataType {
         match (self, other) {
             (Self::Null, other) | (other, Self::Null) => Some(other),
             (Self::Utf8, _) | (_, Self::Utf8) => Some(Self::Utf8),
-            (Self::Int64, Self::Float64) | (Self::Float64, Self::Int64) => Some(Self::Float64),
+            (Self::Int64, Self::Decimal) | (Self::Decimal, Self::Int64) => Some(Self::Decimal),
+            (Self::Int64, Self::Float64)
+            | (Self::Float64, Self::Int64)
+            | (Self::Decimal, Self::Float64)
+            | (Self::Float64, Self::Decimal) => Some(Self::Float64),
             (a, b) if a == b => Some(a),
             _ => None,
         }
@@ -111,6 +127,8 @@ pub enum Value {
     Int64(i64),
     /// 64 bit floating point value.
     Float64(f64),
+    /// Exact fixed-precision decimal value.
+    Decimal(Decimal),
     /// UTF-8 text.
     Utf8(String),
 }
@@ -124,6 +142,7 @@ impl Value {
             Self::Boolean(_) => DataType::Boolean,
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
+            Self::Decimal(_) => DataType::Decimal,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -201,6 +220,15 @@ impl Value {
                     .map(Self::Float64)
                     .map_err(|_| Error::type_error(format!("'{trimmed}' is not a float64 value")))
             }
+            DataType::Decimal => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(Self::Null);
+                }
+                Decimal::parse(trimmed)
+                    .map(Self::Decimal)
+                    .map_err(|_| Error::type_error(format!("'{trimmed}' is not a decimal value")))
+            }
         }
     }
 
@@ -214,8 +242,15 @@ impl Value {
     /// - Same-type casts are identities.
     /// - `int64` widens to `float64`; integers outside the exactly
     ///   representable `±2^53` range are rounded to the nearest `f64`.
+    /// - `int64` converts exactly to `decimal`.
+    /// - `float64` casts to `decimal` using its shortest round-tripping
+    ///   decimal representation and fails for `NaN`, infinities or values
+    ///   outside the decimal precision/scale bounds.
     /// - `float64` casts to `int64` by truncating toward zero and fails for
     ///   `NaN` or values outside `[i64::MIN, 2^63)`.
+    /// - `decimal` casts to `float64` by rounding to the nearest `f64`, and to
+    ///   `int64` by truncating toward zero, failing when the result is outside
+    ///   the `int64` range.
     /// - Numbers and booleans format as `utf8`.
     /// - `utf8` parses as the target scalar with [`Value::parse_scalar`].
     /// - Boolean/number conversions are rejected; cast through `utf8` instead.
@@ -224,11 +259,12 @@ impl Value {
             (Self::Null, _) | (_, DataType::Null) => Ok(Self::Null),
             (Self::Boolean(value), DataType::Boolean) => Ok(Self::Boolean(*value)),
             (Self::Boolean(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
-            (Self::Boolean(_), DataType::Int64 | DataType::Float64) => Err(Error::type_error(
-                format!("cannot cast {} to {target}", self.data_type()),
-            )),
+            (Self::Boolean(_), DataType::Int64 | DataType::Float64 | DataType::Decimal) => Err(
+                Error::type_error(format!("cannot cast {} to {target}", self.data_type())),
+            ),
             (Self::Int64(value), DataType::Int64) => Ok(Self::Int64(*value)),
             (Self::Int64(value), DataType::Float64) => Ok(Self::Float64(int64_to_float64(*value))),
+            (Self::Int64(value), DataType::Decimal) => Ok(Self::Decimal(Decimal::from_i64(*value))),
             (Self::Int64(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
             (Self::Int64(_), DataType::Boolean) => Err(Error::type_error(format!(
                 "cannot cast {} to {target}",
@@ -247,8 +283,19 @@ impl Value {
                 }
                 Ok(Self::Int64(truncated as i64))
             }
+            (Self::Float64(value), DataType::Decimal) => {
+                Ok(Self::Decimal(Decimal::from_f64(*value)?))
+            }
             (Self::Float64(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
             (Self::Float64(_), DataType::Boolean) => Err(Error::type_error(format!(
+                "cannot cast {} to {target}",
+                self.data_type()
+            ))),
+            (Self::Decimal(value), DataType::Decimal) => Ok(Self::Decimal(*value)),
+            (Self::Decimal(value), DataType::Int64) => Ok(Self::Int64(value.to_i64()?)),
+            (Self::Decimal(value), DataType::Float64) => Ok(Self::Float64(value.to_f64())),
+            (Self::Decimal(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
+            (Self::Decimal(_), DataType::Boolean) => Err(Error::type_error(format!(
                 "cannot cast {} to {target}",
                 self.data_type()
             ))),
@@ -260,10 +307,11 @@ impl Value {
     /// A hashable representation used as a grouping and join key.
     ///
     /// Floating point values are canonicalised so that `0.0` and `-0.0` share
-    /// a key and all NaN bit patterns collapse to one key. Integer and float
-    /// keys are equal only when they represent the same numeric value exactly;
-    /// integers outside the exactly representable `±2^53` range are never
-    /// rounded to match a float key.
+    /// a key and all NaN bit patterns collapse to one key. Numeric keys
+    /// (`Int64`, `Float64` and `Decimal`) are equal only when they represent
+    /// the same numeric value exactly, and decimal keys ignore trailing
+    /// fractional zeros. Integers and decimals outside the exactly
+    /// representable `±2^53` range are never rounded to match a float key.
     #[must_use]
     pub fn to_key(&self) -> Key {
         match self {
@@ -271,6 +319,10 @@ impl Value {
             Self::Boolean(value) => Key::Boolean(*value),
             Self::Int64(value) => Key::Int64(*value),
             Self::Float64(value) => Key::Float64(canonical_float_bits(*value)),
+            Self::Decimal(value) => {
+                let (mantissa, scale) = value.canonical_parts();
+                Key::Decimal { mantissa, scale }
+            }
             Self::Utf8(value) => Key::Utf8(value.as_str().into()),
         }
     }
@@ -287,6 +339,8 @@ pub enum ValueRef<'a> {
     Int64(i64),
     /// 64 bit floating point value.
     Float64(f64),
+    /// Exact fixed-precision decimal value.
+    Decimal(Decimal),
     /// UTF-8 text.
     Utf8(&'a str),
 }
@@ -300,6 +354,7 @@ impl ValueRef<'_> {
             Self::Boolean(_) => DataType::Boolean,
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
+            Self::Decimal(_) => DataType::Decimal,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -312,6 +367,7 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
             Value::Boolean(value) => Self::Boolean(*value),
             Value::Int64(value) => Self::Int64(*value),
             Value::Float64(value) => Self::Float64(*value),
+            Value::Decimal(value) => Self::Decimal(*value),
             Value::Utf8(value) => Self::Utf8(value.as_str()),
         }
     }
@@ -339,6 +395,17 @@ pub fn compare_values(left: ValueRef<'_>, right: ValueRef<'_>) -> Result<Option<
         (ValueRef::Int64(left), ValueRef::Float64(right)) => Ok(compare_int_float(left, right)),
         (ValueRef::Float64(left), ValueRef::Int64(right)) => {
             Ok(compare_int_float(right, left).map(Ordering::reverse))
+        }
+        (ValueRef::Decimal(left), ValueRef::Decimal(right)) => Ok(Some(left.cmp(&right))),
+        (ValueRef::Decimal(left), ValueRef::Int64(right)) => {
+            Ok(Some(left.cmp(&Decimal::from_i64(right))))
+        }
+        (ValueRef::Int64(left), ValueRef::Decimal(right)) => {
+            Ok(Some(Decimal::from_i64(left).cmp(&right)))
+        }
+        (ValueRef::Decimal(left), ValueRef::Float64(right)) => Ok(left.compare_to_f64(right)),
+        (ValueRef::Float64(left), ValueRef::Decimal(right)) => {
+            Ok(right.compare_to_f64(left).map(Ordering::reverse))
         }
         (ValueRef::Utf8(left), ValueRef::Utf8(right)) => Ok(Some(left.cmp(right))),
         (left, right) => Err(Error::type_error(format!(
@@ -394,6 +461,22 @@ fn exact_int64(value: f64) -> Option<i64> {
     (int64_to_float64(integer) == truncated).then_some(integer)
 }
 
+/// Returns `value` as an `i64` when the decimal is an exact integer in range.
+fn decimal_exact_int64(value: Decimal) -> Option<i64> {
+    let integer = value.to_i64().ok()?;
+    (value.cmp(&Decimal::from_i64(integer)) == Ordering::Equal).then_some(integer)
+}
+
+/// Returns the exact `f64` equal to `value`, if one exists.
+fn decimal_exact_float64(value: Decimal) -> Option<f64> {
+    let candidate = value.to_f64();
+    (value.compare_to_f64(candidate) == Some(Ordering::Equal)).then_some(candidate)
+}
+
+fn key_decimal(mantissa: i128, scale: u8) -> Option<Decimal> {
+    Decimal::new(mantissa, scale).ok()
+}
+
 fn canonical_float_bits(value: f64) -> u64 {
     if value.is_nan() {
         f64::NAN.to_bits()
@@ -412,6 +495,7 @@ impl fmt::Display for Value {
             Self::Boolean(false) => f.write_str("false"),
             Self::Int64(value) => write!(f, "{value}"),
             Self::Float64(value) => write!(f, "{value}"),
+            Self::Decimal(value) => write!(f, "{value}"),
             Self::Utf8(value) => f.write_str(value),
         }
     }
@@ -420,9 +504,10 @@ impl fmt::Display for Value {
 /// Hashable, comparable form of a [`Value`].
 ///
 /// Grouping and hash joins need `Eq + Hash`, which SQL values deliberately do
-/// not implement because of floating point NaN. Keys canonicalise floats, and
-/// integer/float keys compare equal only when the float represents the integer
-/// exactly, matching [`compare_values`] equality for mixed numeric values.
+/// not implement because of floating point NaN. Keys canonicalise floats and
+/// decimal scales; numeric keys across `Int64`, `Float64` and `Decimal`
+/// compare equal only when they represent the same numeric value exactly,
+/// matching [`compare_values`] equality for mixed numeric values.
 #[derive(Debug, Clone)]
 pub enum Key {
     /// A null key. Null group keys are grouped together, like any other value.
@@ -433,6 +518,13 @@ pub enum Key {
     Int64(i64),
     /// Float key stored as canonical bits.
     Float64(u64),
+    /// Decimal key stored as canonical (scale-reduced) mantissa and scale.
+    Decimal {
+        /// Canonical signed mantissa.
+        mantissa: i128,
+        /// Canonical scale with trailing fractional zeros removed.
+        scale: u8,
+    },
     /// Text key.
     Utf8(Box<str>),
 }
@@ -451,6 +543,34 @@ impl PartialEq for Key {
             (Self::Int64(integer), Self::Float64(bits))
             | (Self::Float64(bits), Self::Int64(integer)) => {
                 exact_int64(f64::from_bits(*bits)) == Some(*integer)
+            }
+            (
+                Self::Decimal {
+                    mantissa: left_mantissa,
+                    scale: left_scale,
+                },
+                Self::Decimal {
+                    mantissa: right_mantissa,
+                    scale: right_scale,
+                },
+            ) => match (
+                key_decimal(*left_mantissa, *left_scale),
+                key_decimal(*right_mantissa, *right_scale),
+            ) {
+                (Some(left), Some(right)) => left == right,
+                _ => left_mantissa == right_mantissa && left_scale == right_scale,
+            },
+            (Self::Decimal { mantissa, scale }, Self::Int64(integer))
+            | (Self::Int64(integer), Self::Decimal { mantissa, scale }) => {
+                key_decimal(*mantissa, *scale).is_some_and(|decimal| {
+                    decimal.cmp(&Decimal::from_i64(*integer)) == Ordering::Equal
+                })
+            }
+            (Self::Decimal { mantissa, scale }, Self::Float64(bits))
+            | (Self::Float64(bits), Self::Decimal { mantissa, scale }) => {
+                key_decimal(*mantissa, *scale).is_some_and(|decimal| {
+                    decimal.compare_to_f64(f64::from_bits(*bits)) == Some(Ordering::Equal)
+                })
             }
             _ => false,
         }
@@ -482,6 +602,28 @@ impl Hash for Key {
                     canonical_float_bits(value).hash(state);
                 }
             }
+            Self::Decimal { mantissa, scale } => {
+                if let Some(decimal) = key_decimal(*mantissa, *scale) {
+                    if let Some(integer) = decimal_exact_int64(decimal) {
+                        // Integral decimals share the int64 class.
+                        2u8.hash(state);
+                        integer.hash(state);
+                    } else if let Some(float) = decimal_exact_float64(decimal) {
+                        // Decimals equal to an exact float share the float class.
+                        3u8.hash(state);
+                        canonical_float_bits(float).hash(state);
+                    } else {
+                        5u8.hash(state);
+                        let (mantissa, scale) = decimal.canonical_parts();
+                        mantissa.hash(state);
+                        scale.hash(state);
+                    }
+                } else {
+                    5u8.hash(state);
+                    mantissa.hash(state);
+                    scale.hash(state);
+                }
+            }
             Self::Utf8(value) => {
                 4u8.hash(state);
                 value.hash(state);
@@ -511,6 +653,7 @@ impl Key {
             Self::Boolean(_) => DataType::Boolean,
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
+            Self::Decimal { .. } => DataType::Decimal,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -679,7 +822,6 @@ mod tests {
         assert!(Value::Int64(1).cast_to(DataType::Boolean).is_err());
         assert!(Value::Null.cast_to(DataType::Int64).unwrap().is_null());
     }
-
     fn hash_key(key: &Key) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -777,5 +919,251 @@ mod tests {
             Value::Float64(f64::NAN).to_key(),
             Value::Float64(f64::from_bits(0x7ff8_0000_0000_0001)).to_key()
         );
+    }
+
+    #[test]
+    fn decimal_type_names_and_common_coercions() {
+        assert_eq!(DataType::parse("decimal"), Some(DataType::Decimal));
+        assert_eq!(DataType::parse("numeric"), Some(DataType::Decimal));
+        assert_eq!(DataType::parse("dec"), Some(DataType::Decimal));
+        assert_eq!(DataType::Decimal.name(), "decimal");
+        assert!(DataType::Decimal.is_numeric());
+        assert_eq!(
+            DataType::common(DataType::Int64, DataType::Decimal),
+            Some(DataType::Decimal)
+        );
+        assert_eq!(
+            DataType::common(DataType::Decimal, DataType::Float64),
+            Some(DataType::Float64)
+        );
+        assert_eq!(
+            DataType::common(DataType::Decimal, DataType::Utf8),
+            Some(DataType::Utf8)
+        );
+        assert_eq!(
+            DataType::common(DataType::Decimal, DataType::Null),
+            Some(DataType::Decimal)
+        );
+    }
+
+    #[test]
+    fn parse_scalar_handles_decimals() {
+        let parsed = Value::parse_scalar(" 12.50 ", DataType::Decimal).unwrap();
+        assert_eq!(parsed.to_string(), "12.50");
+        assert_eq!(
+            Value::parse_scalar("   ", DataType::Decimal).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            Value::parse_scalar("", DataType::Decimal).unwrap(),
+            Value::Null
+        );
+        let error = Value::parse_scalar("not-a-decimal", DataType::Decimal).unwrap_err();
+        assert!(error.to_string().contains("not a decimal value"), "{error}");
+        let error = Value::parse_scalar("0.0000000000000000001", DataType::Decimal).unwrap_err();
+        assert!(error.to_string().contains("not a decimal value"), "{error}");
+    }
+
+    #[test]
+    fn casts_decimals_across_the_numeric_types() {
+        let one_point_five = Value::Decimal(Decimal::parse("1.5").unwrap());
+        assert_eq!(
+            one_point_five.cast_to(DataType::Int64).unwrap(),
+            Value::Int64(1)
+        );
+        assert_eq!(
+            one_point_five.cast_to(DataType::Float64).unwrap(),
+            Value::Float64(1.5)
+        );
+        assert_eq!(
+            Value::Decimal(Decimal::parse("12.30").unwrap())
+                .cast_to(DataType::Utf8)
+                .unwrap(),
+            Value::Utf8("12.30".to_string())
+        );
+        assert_eq!(
+            Value::Int64(42).cast_to(DataType::Decimal).unwrap(),
+            Value::Decimal(Decimal::parse("42").unwrap())
+        );
+        assert_eq!(
+            Value::Float64(1.25).cast_to(DataType::Decimal).unwrap(),
+            Value::Decimal(Decimal::parse("1.25").unwrap())
+        );
+        assert_eq!(
+            Value::Utf8(" 12.50 ".to_string())
+                .cast_to(DataType::Decimal)
+                .unwrap(),
+            Value::Decimal(Decimal::parse("12.50").unwrap())
+        );
+        assert!(Value::Float64(f64::NAN).cast_to(DataType::Decimal).is_err());
+        assert!(
+            Value::Float64(f64::INFINITY)
+                .cast_to(DataType::Decimal)
+                .is_err()
+        );
+        assert!(
+            Value::Decimal(Decimal::parse("1.0").unwrap())
+                .cast_to(DataType::Boolean)
+                .is_err()
+        );
+        assert!(Value::Boolean(true).cast_to(DataType::Decimal).is_err());
+        assert_eq!(
+            Value::Decimal(Decimal::parse("1.0").unwrap())
+                .cast_to(DataType::Null)
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn compares_decimals_with_other_numeric_types() {
+        let one_five = Decimal::parse("1.5").unwrap();
+        assert_eq!(
+            compare_values(
+                ValueRef::Decimal(one_five),
+                ValueRef::Decimal(Decimal::parse("1.50").unwrap())
+            )
+            .unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values(
+                ValueRef::Decimal(Decimal::parse("9007199254740993").unwrap()),
+                ValueRef::Int64(9_007_199_254_740_992)
+            )
+            .unwrap(),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_values(
+                ValueRef::Decimal(Decimal::parse("0.5").unwrap()),
+                ValueRef::Float64(0.5)
+            )
+            .unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values(
+                ValueRef::Decimal(Decimal::parse("0.1").unwrap()),
+                ValueRef::Float64(0.1)
+            )
+            .unwrap(),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_values(
+                ValueRef::Decimal(Decimal::parse("1").unwrap()),
+                ValueRef::Float64(f64::NAN)
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            compare_values(ValueRef::Decimal(one_five), ValueRef::Utf8("1.5"))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot compare")
+        );
+    }
+
+    #[test]
+    fn decimal_keys_are_canonical_across_scales() {
+        let left = Value::Decimal(Decimal::parse("1.50").unwrap());
+        let right = Value::Decimal(Decimal::parse("1.5").unwrap());
+        assert_eq!(left.to_key(), right.to_key());
+        assert_eq!(left.to_key().data_type(), DataType::Decimal);
+        assert_eq!(
+            Value::Decimal(Decimal::parse("0.00").unwrap()).to_key(),
+            Value::Decimal(Decimal::parse("0").unwrap()).to_key()
+        );
+        assert_ne!(
+            left.to_key(),
+            Value::Decimal(Decimal::parse("1.51").unwrap()).to_key()
+        );
+        assert_eq!(
+            hash_key(&left.to_key()),
+            hash_key(&right.to_key()),
+            "canonical decimal keys must hash alike across scales"
+        );
+    }
+
+    #[test]
+    fn decimal_keys_match_compare_values_across_numeric_types() {
+        let decimals = [
+            "-9223372036854775808",
+            "-1.25",
+            "0",
+            "0.00",
+            "0.1",
+            "0.5",
+            "1",
+            "1.00",
+            "1.5",
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740994",
+            "9223372036854775807",
+            "9223372036854775808",
+            "9223372036854775808.0",
+        ];
+        let integers = [
+            i64::MIN,
+            -1,
+            0,
+            1,
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_994,
+            i64::MAX,
+        ];
+        let floats = [
+            f64::NEG_INFINITY,
+            -9_223_372_036_854_775_808.0,
+            -9_007_199_254_740_992.0,
+            -1.25,
+            -0.0,
+            0.0,
+            0.1,
+            0.5,
+            1.0,
+            1.5,
+            9_007_199_254_740_992.0,
+            9_007_199_254_740_994.0,
+            9_223_372_036_854_775_808.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for text in decimals {
+            let decimal = Decimal::parse(text).unwrap();
+            let decimal_key = Key::new(&Value::Decimal(decimal));
+            for integer in integers {
+                let int_key = Key::new(&Value::Int64(integer));
+                let compare_equal =
+                    compare_values(ValueRef::Decimal(decimal), ValueRef::Int64(integer)).unwrap()
+                        == Some(Ordering::Equal);
+                assert_eq!(
+                    decimal_key == int_key,
+                    compare_equal,
+                    "decimal/int key equality mismatch for {text} and {integer}"
+                );
+                if compare_equal {
+                    assert_eq!(hash_key(&decimal_key), hash_key(&int_key));
+                }
+            }
+            for float in floats {
+                let float_key = Key::new(&Value::Float64(float));
+                let compare_equal =
+                    compare_values(ValueRef::Decimal(decimal), ValueRef::Float64(float)).unwrap()
+                        == Some(Ordering::Equal);
+                assert_eq!(
+                    decimal_key == float_key,
+                    compare_equal,
+                    "decimal/float key equality mismatch for {text} and {float}"
+                );
+                if compare_equal {
+                    assert_eq!(hash_key(&decimal_key), hash_key(&float_key));
+                }
+            }
+        }
     }
 }
