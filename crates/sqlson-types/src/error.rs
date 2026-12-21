@@ -67,6 +67,16 @@ pub enum Error {
         message: String,
     },
 
+    /// A Parquet file is malformed, uses an unsupported type or could not be
+    /// decoded.
+    #[error("{}: {message}", path.display())]
+    Parquet {
+        /// File being read.
+        path: PathBuf,
+        /// Human readable description of the problem.
+        message: String,
+    },
+
     /// A value could not be converted to the requested type.
     #[error("type error: {0}")]
     Type(String),
@@ -113,6 +123,14 @@ impl Error {
         Self::Csv {
             path: path.into(),
             line,
+            message: message.into(),
+        }
+    }
+
+    /// Builds a Parquet error for `path`.
+    pub fn parquet(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+        Self::Parquet {
+            path: path.into(),
             message: message.into(),
         }
     }

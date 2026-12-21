@@ -5,7 +5,7 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
 
-Query a directory of CSV files with SQL. No server, no import step, no schema definitions. Plain and gzip-compressed CSV files and multi-file table directories are supported.
+Query a directory of CSV or Parquet files with SQL. No server, no import step, no schema definitions. Plain and gzip-compressed CSV files, multi-file table directories and read-only Parquet files are supported.
 
 ## Table of Contents
 
@@ -17,6 +17,7 @@ Query a directory of CSV files with SQL. No server, no import step, no schema de
 - [Layout](#layout)
 - [Development](#development)
 - [CSV conventions and limits](#csv-conventions-and-limits)
+- [Parquet tables](#parquet-tables)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
@@ -136,6 +137,18 @@ for row in result.rows() {
 batches for consumers that do not want to materialize the whole result.
 `Engine::plan` exposes the physical plan, and `Engine::explain` renders it.
 
+For a directory of `.parquet` files, use `Engine::open_parquet`:
+
+```rust
+use sqlson::Engine;
+
+let engine = Engine::open_parquet("examples/parquet_sales")?;
+let result = engine.query("SELECT region, sum(amount) AS total FROM sales GROUP BY region")?;
+for row in result.rows() {
+    println!("{}: {:?}", row[0], row[1]);
+}
+```
+
 ## SQL surface
 
 Supported:
@@ -168,12 +181,14 @@ graph TD
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
     storage["sqlson-storage<br/>retained mmap/buffered CSV, gzip/multi-file, inference, overrides, pushdown, statistics"]
+    parquet["sqlson-parquet<br/>Parquet catalog, schema mapping, projection scan"]
     types["sqlson-types<br/>values, decimals, schema, batches, Catalog trait"]
 
     cli --> facade
     facade --> executor
     facade --> planner
     facade --> storage
+    facade --> parquet
     executor --> planner
     executor --> types
     planner --> parser
@@ -182,13 +197,14 @@ graph TD
     parser --> types
     lexer --> types
     storage --> types
+    parquet --> types
 ```
 
 `sqlson-types` defines the shared vocabulary: values, schemas, errors, columnar
 batches and the two traits that keep storage and execution apart. Storage
-implements `Catalog`, which hands out schema information and a `BatchStream`
-per table; the executor only knows those traits, so a different file format can
-be added without touching the executor.
+backends implement `Catalog`, which hands out schema information and a
+`BatchStream` per table; the executor only knows those traits, so CSV and
+Parquet share the same execution path.
 
 A query goes through four stages:
 
@@ -198,8 +214,9 @@ A query goes through four stages:
    projection pruning so filters are attached to the earliest scan or join
    input and only referenced columns are decoded.
 3. **Bind** expressions to column positions, producing a physical plan.
-4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV scan,
-   filter stream, projection, hash join, hash aggregate, distinct, sort, limit.
+4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV or
+   Parquet scan, filter stream, projection, hash join, hash aggregate,
+   distinct, sort, limit.
 
 Predicate pushdown starts in the logical optimizer, which attaches `WHERE`
 conjuncts to the earliest scan or join input. Before scanning, the executor
@@ -225,11 +242,12 @@ function calls or arithmetic.
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
 | `sqlson-storage`           | Retained mmap/buffered CSV catalog, gzip/multi-file tables, inference, overrides, pushdown, statistics | types                                     |
+| `sqlson-parquet`           | Parquet catalog, schema mapping, projection scan | types                                     |
 | `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
 | `sqlson-executor`          | Vectorized operators                         | planner, types                            |
-| `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, planner, executor, parser, types |
+| `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, parquet, planner, executor, parser, types |
 | `sqlson-cli`               | clap CLI, REPL, output formats               | sqlson                                    |
-| `sqlson-integration-tests` | End-to-end tests over generated CSV fixtures | sqlson                                    |
+| `sqlson-integration-tests` | End-to-end tests over generated CSV and Parquet fixtures | sqlson                           |
 
 Only the facade and CLI depend on more than one layer; the dependency graph is
 acyclic and shallow. Storage and executor have no path to the CLI.
@@ -316,6 +334,48 @@ both Nix and rustup.
   decimals beyond `2^53` are not rounded to float keys. Arithmetic still
   widens through `int64` -> `decimal` -> `float64`.
 
+## Parquet tables
+
+Pass `--parquet` to the CLI or call `Engine::open_parquet` to read a directory
+of `.parquet` files instead of CSV:
+
+```console
+$ sqlson --parquet data/warehouse -q "
+    SELECT region, count(*) AS sales, sum(amount) AS total
+    FROM sales
+    GROUP BY region
+    ORDER BY total DESC"
+```
+
+Every `.parquet` file directly inside the directory becomes a table named
+after its file stem; subdirectories and non-Parquet files are ignored, and
+duplicate stems are rejected. The schema is read from the Parquet metadata
+rather than inferred:
+
+| Parquet / Arrow type | sqlson type |
+|----------------------|-------------|
+| `BOOLEAN` | `boolean` |
+| `INT8`/`INT16`/`INT32`/`INT64` | `int64` |
+| `UINT8`/`UINT16`/`UINT32` | `int64` |
+| `FLOAT`/`DOUBLE` | `float64` |
+| UTF-8 strings (`Utf8`/`LargeUtf8`/`Utf8View`) | `utf8` |
+| Arrow `Null` | `null` |
+
+Required fields become non-nullable sqlson columns and optional fields become
+nullable columns; null values are preserved in decoded batches. Unsupported
+types (for example timestamps, dates, Parquet decimal columns, binary,
+`uint64`, lists, structs and maps) are rejected when the catalog opens with a
+clear Parquet error.
+
+Scans push the projected column list into the Parquet reader, so unreferenced
+columns are not decoded. Predicate pushdown is still logical: pushed filters
+are evaluated by the executor's filter stream, and the `ScanRequest` limit and
+statistics hints are not yet used. Files are decoded by the Apache Arrow Rust
+`parquet` crate with its default codecs enabled (Snappy, brotli, gzip/zlib,
+LZ4 and Zstandard). CSV remains the default; `--delimiter`, `--sample-rows`,
+`--type`, `--headerless` and `--null-marker` apply to CSV directories only and
+are rejected together with `--parquet`.
+
 ## Roadmap
 
 Implemented in the current 0.1 line: `SELECT` projections and filters,
@@ -323,21 +383,20 @@ Implemented in the current 0.1 line: `SELECT` projections and filters,
 `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the
 scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil`
 and `coalesce`, the `decimal` type with full numeric coercion, gzip,
-multi-file directory, configurable-null-marker and headerless CSV storage, and
+multi-file directory, configurable-null-marker and headerless CSV storage,
 CSV-side predicate, limit and statistics pushdown through the `ScanRequest`
-seam.
+seam, and a read-only Parquet backend behind `Catalog`.
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
 1. Join-order selection.
-2. Parquet backend behind `Catalog`.
-3. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
-4. WAL and a buffer pool for write mode, with read snapshots.
-5. CTEs and subqueries, then correlated subqueries.
-6. Execution performance: selection vectors and late materialization, string
+2. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
+3. WAL and a buffer pool for write mode, with read snapshots.
+4. CTEs and subqueries, then correlated subqueries.
+5. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
-7. CLI quality of life: history, completion, `.mode`, writing results to files.
+6. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## Contributing
 

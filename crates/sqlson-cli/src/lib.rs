@@ -18,21 +18,26 @@ use sqlson::{CsvOptions, Engine};
 
 pub use crate::output::OutputFormat;
 
-/// Query directories of CSV files with SQL.
+/// Query directories of CSV or Parquet files with SQL.
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "sqlson",
     version,
-    about = "Query directories of CSV files with SQL",
-    long_about = "Runs SQL SELECT statements directly over the .csv and .csv.gz files in a directory. \
+    about = "Query directories of CSV or Parquet files with SQL",
+    long_about = "Runs SQL SELECT statements directly over the .csv, .csv.gz or .parquet files in a directory. \
                   There is no server and no loading step: point it at a directory and query \
                   the files as tables named after the file stems, or subdirectories of CSV \
-                  files as multi-file tables named after the directory."
+                  files as multi-file tables named after the directory. Pass --parquet to read \
+                  .parquet files instead of CSV."
 )]
 pub struct Cli {
-    /// Directory containing CSV files and multi-file table directories.
+    /// Directory containing CSV or Parquet files and multi-file table directories.
     #[arg(value_name = "DIRECTORY", default_value = ".")]
     pub directory: PathBuf,
+
+    /// Read .parquet files instead of CSV files from the directory.
+    #[arg(long)]
+    pub parquet: bool,
 
     /// Run one query and exit instead of starting the REPL.
     #[arg(short, long, value_name = "SQL")]
@@ -102,9 +107,22 @@ fn run_with_streams(
     input: &mut dyn BufRead,
     interactive: bool,
 ) -> anyhow::Result<()> {
-    let options = build_options(&cli)?;
-    let engine = Engine::open_with(&cli.directory, options)
-        .with_context(|| format!("failed to open {}", cli.directory.display()))?;
+    let engine = if cli.parquet {
+        if cli.delimiter.is_some()
+            || cli.sample_rows.is_some()
+            || !cli.types.is_empty()
+            || cli.headerless
+            || !cli.null_markers.is_empty()
+        {
+            anyhow::bail!(
+                "--delimiter, --sample-rows, --type, --headerless and --null-marker apply to CSV directories only"
+            );
+        }
+        Engine::open_parquet(&cli.directory)
+    } else {
+        Engine::open_with(&cli.directory, build_options(&cli)?)
+    }
+    .with_context(|| format!("failed to open {}", cli.directory.display()))?;
 
     if let Some(query) = &cli.query {
         if cli.explain {
@@ -147,8 +165,12 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use arrow_array::{Float64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
     use clap::Parser;
+    use parquet::arrow::ArrowWriter;
     use std::io::Cursor;
+    use std::sync::Arc;
 
     fn fixture() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
@@ -157,6 +179,31 @@ mod tests {
             "region,amount\nnorth,10.5\nsouth,7\neast,22\n",
         )
         .unwrap();
+        directory
+    }
+
+    fn parquet_fixture() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("region", ArrowDataType::Utf8, false),
+            ArrowField::new("amount", ArrowDataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["north", "south", "east"])),
+                Arc::new(Float64Array::from(vec![Some(10.5), Some(7.0), None])),
+            ],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(directory.path().join("sales.parquet")).unwrap(),
+            schema,
+            None,
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
         directory
     }
 
@@ -370,6 +417,46 @@ mod tests {
         ]);
         assert_eq!(out, "region,manager\nnorth,ada\nsouth,grace\n");
         assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn queries_parquet_directories_with_flag() {
+        let directory = parquet_fixture();
+        let (out, err) = run_cli(&[
+            directory.path().to_str().unwrap(),
+            "--parquet",
+            "-q",
+            "SELECT region, amount FROM sales ORDER BY amount",
+            "-f",
+            "csv",
+        ]);
+        assert_eq!(out, "region,amount\nsouth,7.0\nnorth,10.5\neast,\n");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn parquet_flag_rejects_csv_only_options() {
+        let directory = parquet_fixture();
+        for csv_only in [
+            vec!["--delimiter", ";"],
+            vec!["--sample-rows", "10"],
+            vec!["--type", "sales.amount=float64"],
+            vec!["--headerless"],
+            vec!["--null-marker", "NULL"],
+        ] {
+            let mut args = vec!["sqlson", directory.path().to_str().unwrap(), "--parquet"];
+            args.extend(csv_only);
+            args.extend(["-q", "SELECT count(*) FROM sales"]);
+            let cli = Cli::parse_from(args);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut input = Cursor::new(Vec::new());
+            let error = run_with(cli, &mut out, &mut err, &mut input).unwrap_err();
+            assert!(
+                error.to_string().contains("CSV directories only"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

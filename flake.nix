@@ -1,5 +1,5 @@
 {
-  description = "sqlson - SQL over directories of CSV files";
+  description = "sqlson - SQL over directories of CSV and Parquet files";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

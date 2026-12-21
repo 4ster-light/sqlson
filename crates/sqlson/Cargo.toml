@@ -1,6 +1,6 @@
 [package]
 name = "sqlson"
-description = "Embeddable SQL query engine over directories of CSV files"
+description = "Embeddable SQL query engine over directories of CSV and Parquet files"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 sqlson-types.workspace = true
 sqlson-storage.workspace = true
+sqlson-parquet.workspace = true
 sqlson-parser.workspace = true
 sqlson-planner.workspace = true
 sqlson-executor.workspace = true

@@ -37,6 +37,20 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Tests for gzip discovery/decompression errors, multi-file ordering, header
   validation and duplicate table names, null-marker inference and scanning,
   headerless inference/scan errors and overrides, and CLI/facade wiring.
+- Parquet backend crate `sqlson-parquet` implementing `Catalog` over
+  directories of `.parquet` files: metadata-driven schema and nullability
+  mapping, projection pushdown into the Parquet reader, nullable column
+  decoding into `Batch`/`Value`, and a dedicated `Error::Parquet` error for
+  malformed files and unsupported column types.
+- `Engine::open_parquet` and the CLI `--parquet` flag for querying Parquet
+  directories; CSV directories remain the default and CSV-only options
+  (`--delimiter`, `--sample-rows`, `--type`, `--headerless` and
+  `--null-marker`) are rejected with `--parquet`.
+- Generated Parquet fixture tests in `sqlson-parquet`, the integration suite
+  and the CLI, including a shared SQL smoke suite that compares CSV and
+  Parquet results. The `parquet` 59.3.3 crate with `arrow-array`/`arrow-schema`
+  is pinned to preserve the Rust 1.85 MSRV and bring in the default Parquet
+  compression codecs.
 - Parser expression-nesting depth limit and expression-node budget with tests,
   preventing stack overflow from deeply nested parentheses, unary operators,
   casts, functions and long flat binary chains.
@@ -118,6 +132,9 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   the facade docs now describe the suffix behavior.
 - The REPL derives interactivity from the passed stream/flag instead of
   inspecting process stdin.
+- The embedding `Engine` holds an `Arc<dyn Catalog>`, so CSV and Parquet
+  backends share the same execution path; `ParquetCatalog` is re-exported from
+  the facade and documented in the README and roadmap.
 
 ### Fixed
 

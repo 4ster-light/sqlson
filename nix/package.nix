@@ -29,7 +29,7 @@
                 runHook postInstall
               '';
               meta = {
-                description = "Query directories of CSV files with SQL";
+                description = "Query directories of CSV and Parquet files with SQL";
                 mainProgram = "sqlson";
               };
             }

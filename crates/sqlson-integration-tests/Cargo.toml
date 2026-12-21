@@ -1,6 +1,6 @@
 [package]
 name = "sqlson-integration-tests"
-description = "End-to-end query tests against generated CSV fixtures"
+description = "End-to-end query tests against generated CSV and Parquet fixtures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,9 @@ publish.workspace = true
 flate2.workspace = true
 sqlson.workspace = true
 sqlson-types.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
 tempfile.workspace = true
 
 [lints]
