@@ -460,7 +460,9 @@ pub trait Catalog: Send + Sync {
     ///
     /// The default implementation returns `Ok(None)`. Statistics are advisory
     /// and must not change query results; catalogs may use them when a scan
-    /// sets [`ScanRequest::statistics`].
+    /// sets [`ScanRequest::statistics`]. The planner also uses row counts to
+    /// choose inner-join order and hash build sides, falling back to
+    /// deterministic heuristics when statistics are unavailable.
     fn table_statistics(&self, _table: &str) -> Result<Option<TableStatistics>> {
         Ok(None)
     }
@@ -577,6 +579,7 @@ mod tests {
         let mut stream = catalog.scan_with("t", &request).unwrap();
         assert!(stream.next().is_none());
         assert_eq!(*catalog.projection.lock().unwrap(), vec![0, 2]);
+        assert_eq!(catalog.table_statistics("t").unwrap(), None);
     }
 
     #[test]

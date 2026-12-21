@@ -469,3 +469,97 @@ fn mixed_integer_float_join_keys_are_exact_beyond_two_pow_53() {
         .unwrap();
     assert_eq!(rows(&max_join), vec![vec![int(0)]]);
 }
+
+#[test]
+fn join_order_selection_preserves_residual_on_predicates() {
+    let (_directory, engine) = engine();
+    let result = engine
+        .query(
+            "SELECT s.sale_id, r.name, p.list_price \
+             FROM sales s \
+             JOIN products p ON s.product = p.product \
+             JOIN regions r ON s.region = r.code AND p.list_price > 4 \
+             WHERE s.sale_id <= 5 \
+             ORDER BY s.sale_id",
+        )
+        .unwrap();
+    assert_eq!(result.headers(), vec!["sale_id", "name", "list_price"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec![int(1), text("North"), decimal("9.99")],
+            vec![int(2), text("South"), decimal("12.5")],
+            vec![int(4), text("East"), decimal("12.5")],
+            vec![int(5), text("South"), decimal("9.99")],
+        ]
+    );
+}
+
+#[test]
+fn inner_join_reordering_does_not_change_left_join_semantics() {
+    let (_directory, engine) = engine();
+    let result = engine
+        .query(
+            "SELECT r.code, s.sale_id, p.list_price \
+             FROM regions r \
+             LEFT JOIN sales s ON r.code = s.region AND s.amount > 5 \
+             JOIN products p ON s.product = p.product \
+             ORDER BY r.code, s.sale_id",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec![text("east"), int(4), decimal("12.5")],
+            vec![text("east"), int(8), decimal("9.99")],
+            vec![text("north"), int(1), decimal("9.99")],
+            vec![text("north"), int(6), decimal("12.5")],
+            vec![text("south"), int(2), decimal("12.5")],
+            vec![text("south"), int(5), decimal("9.99")],
+        ]
+    );
+}
+
+#[test]
+fn wildcard_column_order_survives_inner_join_reordering() {
+    let (_directory, engine) = engine();
+    let result = engine
+        .query(
+            "SELECT * FROM regions r JOIN sales s ON r.code = s.region \
+             WHERE r.code = 'north' AND s.sale_id = 1",
+        )
+        .unwrap();
+    assert_eq!(
+        result.headers(),
+        vec![
+            "code", "name", "sale_id", "region", "product", "amount", "units"
+        ]
+    );
+    assert_eq!(
+        rows(&result),
+        vec![vec![
+            text("north"),
+            text("North"),
+            int(1),
+            text("north"),
+            text("widget"),
+            decimal("10.5"),
+            int(2),
+        ]]
+    );
+}
+
+#[test]
+fn explain_shows_selected_join_order_and_build_side() {
+    let (_directory, engine) = engine();
+    let plan = engine
+        .explain("SELECT s.sale_id FROM sales s JOIN regions r ON s.region = r.code")
+        .unwrap();
+    assert!(plan.contains("HashJoin (INNER) build=right"), "{plan}");
+    let sales = plan.find("Scan sales").unwrap();
+    let regions = plan.find("Scan regions").unwrap();
+    assert!(
+        sales < regions,
+        "expected the smaller regions input on the build side: {plan}"
+    );
+}

@@ -75,7 +75,10 @@ numeric boundary tests pass (including exact join keys).
       directory names define table names, parts scan in lexicographic order,
       null markers match decoded fields exactly, and headerless columns are
       named `column1`, `column2`, ...; see the README CSV conventions.
-- [ ] Join-order selection.
+- [x] Join-order and build-side selection for inner joins using catalog
+      row-count statistics with deterministic cardinality/selectivity fallbacks;
+      outer joins and `ON` predicates keep their semantics, and `EXPLAIN` shows
+      the chosen order and `build=right` side.
 - [x] Decimal type with full numeric coercion: scaled `i128` values with
       38-digit precision and 18-digit scale, decimal literal and CSV text
       parsing, inference and promotion rules, casts, display formatting,
@@ -85,8 +88,9 @@ numeric boundary tests pass (including exact join keys).
 
 Acceptance criteria: the same SQL smoke suite passes against CSV and Parquet
 fixtures; null markers and headerless options have documented CSV behavior;
-decimal arithmetic and casts have boundary tests (precision, scale, overflow,
-null propagation, exact mixed-type comparisons and casts).
+join-order tests cover build-side choice, reordering and outer-join/`ON`
+preservation; decimal arithmetic and casts have boundary tests (precision,
+scale, overflow, null propagation, exact mixed-type comparisons and casts).
 
 ## Milestone 0.5 - Write mode
 
@@ -138,6 +142,9 @@ command; interactive behavior remains optional when input is not a terminal.
 - Parquet scans push column projection into the Parquet reader. The default
   `Catalog::scan_with` delegates to `Catalog::scan`, so predicate, limit and
   statistics hints are ignored by the Parquet backend and remain executor-side.
+  `ParquetCatalog` does not expose `table_statistics`, so join-order estimates
+  use the deterministic fallback there; CSV catalogs, written tables and
+  snapshots report cached row/column statistics.
 - The Parquet backend decodes through Apache Arrow Rust and supports boolean,
   signed integers up to 64 bits, unsigned integers up to 32 bits, float/double,
   UTF-8 and null columns. Timestamp, date, Parquet decimal, binary, `uint64`

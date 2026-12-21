@@ -141,7 +141,9 @@ for row in result.rows() {
 
 `Engine::query_stream` returns the output schema and a stream of columnar
 batches for consumers that do not want to materialize the whole result.
-`Engine::plan` exposes the physical plan, and `Engine::explain` renders it.
+`Engine::plan` exposes the physical plan, and `Engine::explain` renders it,
+including the selected join order and hash build side (for example
+`HashJoin (INNER) build=right`).
 
 For a directory of `.parquet` files, use `Engine::open_parquet`:
 
@@ -274,7 +276,7 @@ graph TD
     cli["sqlson-cli<br/>clap CLI, REPL, output formats"]
     facade["sqlson<br/>Engine and QueryResult"]
     executor["sqlson-executor<br/>vectorized batch operators"]
-    planner["sqlson-planner<br/>logical to physical, logical pushdown, pruning"]
+    planner["sqlson-planner<br/>logical to physical, pushdown, join order, pruning"]
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
     storage["sqlson-storage<br/>retained mmap/buffered CSV, gzip/multi-file, inference, overrides, pushdown, statistics, WAL, checkpoints, buffer pool, snapshots"]
@@ -299,21 +301,24 @@ graph TD
 
 `sqlson-types` defines the shared vocabulary: values, schemas, errors, columnar
 batches and the `Catalog` trait that keeps storage and execution apart.
-Storage backends implement `Catalog`, which hands out schema information and a
-`BatchStream` per table; the executor only knows those traits, so CSV and
-Parquet share the same execution path. Optional write methods have default
-implementations returning an unsupported error for read-only catalogs, while
-`CsvCatalog` implements durable commits and read-only snapshots.
+Storage backends implement `Catalog`, which hands out schema information,
+optional row/column statistics and a `BatchStream` per table; the executor only
+knows those traits, so CSV and Parquet share the same execution path. Optional
+write methods have default implementations returning an unsupported error for
+read-only catalogs, while `CsvCatalog` implements durable commits and read-only
+snapshots.
 
 A query goes through four stages:
 
 1. **Parse** into an AST (hand-written lexer and recursive-descent parser, with
    expression-nesting, query-nesting and node-budget limits).
-2. **Plan** into a logical plan, then apply logical predicate pushdown and
-   projection pruning so filters are attached to the earliest scan or join
-   input and only referenced columns are decoded. CTEs and derived tables become
-   independently optimized aliased subplans; expression subqueries carry their
-   own logical plans and resolve enclosing column references by scope depth.
+2. **Plan** into a logical plan, then apply logical predicate pushdown,
+   inner-join ordering/build-side selection and projection pruning so filters
+   are attached to the earliest scan or join input, only referenced columns are
+   decoded, and the smaller estimated inner-join input is the hash build side.
+   CTEs and derived tables become independently optimized aliased subplans;
+   expression subqueries carry their own logical plans and resolve enclosing
+   column references by scope depth.
 3. **Bind** expressions to column positions, producing a physical plan. Outer
    references inside a correlated subquery become correlation parameters of
    that subquery.
@@ -323,6 +328,14 @@ A query goes through four stages:
    batch; correlated subqueries run per outer row with the bound parameter
    values. Write statements plan their source query and atomically commit
    through the catalog; `COPY TO` streams rows to a temporary CSV file.
+
+Join-order selection treats maximal inner-join regions as reorderable and
+estimates leaf cardinalities from `Catalog::table_statistics` when available
+(CSV catalogs report lazily cached exact row/column statistics over all parts)
+or deterministic selectivity heuristics otherwise. Outer joins stay barriers:
+their operands and `ON` predicates keep their semantic order, while inner joins
+nested inside either input can still be optimized. The chosen order and
+`build=right` hash side are shown by `Engine::explain`.
 
 Predicate pushdown starts in the logical optimizer, which attaches `WHERE`
 conjuncts to the earliest scan or join input. Before scanning, the executor
@@ -349,7 +362,7 @@ function calls, arithmetic or subquery/correlated expressions.
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
 | `sqlson-storage`           | Retained mmap/buffered CSV catalog, gzip/multi-file tables, inference, overrides, pushdown, statistics, WAL, checkpoints, buffer pool, snapshots | types                                     |
 | `sqlson-parquet`           | Parquet catalog, schema mapping, projection scan | types                                     |
-| `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
+| `sqlson-planner`           | Logical/physical plans, logical pushdown, join order, pruning | parser, types                             |
 | `sqlson-executor`          | Vectorized operators and write execution     | planner, types                            |
 | `sqlson`                   | Embedding facade (`Engine`, `Snapshot`, `QueryResult`) | storage, parquet, planner, executor, parser, types |
 | `sqlson-cli`               | clap CLI, REPL, output formats               | sqlson                                    |
@@ -490,10 +503,11 @@ are rejected together with `--parquet`.
 ## Roadmap
 
 Implemented in the current 0.1 line: `SELECT` projections and filters,
-`INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates, aggregates,
-`GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the
-scalar functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil`
-and `coalesce`, the `decimal` type with full numeric coercion, `WITH` CTEs,
+`INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates and
+join-order/build-side selection for inner joins, aggregates, `GROUP BY`,
+`HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the scalar
+functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil` and
+`coalesce`, the `decimal` type with full numeric coercion, `WITH` CTEs,
 derived tables, and scalar/`IN`/`EXISTS` subqueries including correlated
 subqueries, gzip, multi-file directory, configurable-null-marker and headerless
 CSV storage, CSV-side predicate, limit and statistics pushdown through the
@@ -504,10 +518,9 @@ with WAL recovery, table checkpoints, a buffer pool and read snapshots.
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
-1. Join-order selection.
-2. Execution performance: selection vectors and late materialization, string
+1. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
-3. CLI quality of life: history, completion, `.mode`, writing results to files.
+2. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## Contributing
 

@@ -1,4 +1,8 @@
 //! Hash join with a materialized build side.
+//!
+//! The right input is materialized and hashed; the left input streams as the
+//! probe side. The planner puts the smaller estimated input on the right for
+//! inner joins and leaves outer-join inputs in their semantic order.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

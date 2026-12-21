@@ -1362,6 +1362,29 @@ mod tests {
     }
 
     #[test]
+    fn reports_exact_row_counts_as_table_statistics() {
+        let dir = write_fixture();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        let statistics = catalog.table_statistics("sales").unwrap().unwrap();
+        assert_eq!(statistics.row_count, 3);
+        assert_eq!(statistics.columns.len(), 3);
+        assert!(catalog.table_statistics("missing").is_err());
+    }
+
+    #[test]
+    fn row_counts_ignore_blank_lines_and_quoted_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("notes.csv"),
+            "name,note\n\"line\none\",x\n\n2,y\n",
+        )
+        .unwrap();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        let statistics = catalog.table_statistics("notes").unwrap().unwrap();
+        assert_eq!(statistics.row_count, 2);
+    }
+
+    #[test]
     fn scans_only_projected_columns() {
         let dir = write_fixture();
         let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
