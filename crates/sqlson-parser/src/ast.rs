@@ -5,9 +5,22 @@
 
 use std::fmt;
 
+/// A common table expression from a `WITH` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    /// Name the CTE is referenced by in `FROM`.
+    pub name: String,
+    /// Optional explicit output column names, empty when omitted.
+    pub columns: Vec<String>,
+    /// Query producing the CTE rows.
+    pub query: Box<Select>,
+}
+
 /// A complete `SELECT` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    /// `WITH` common table expressions, in definition order.
+    pub ctes: Vec<Cte>,
     /// `SELECT DISTINCT` was requested. The planner adds a `Distinct` node and
     /// the executor deduplicates output rows.
     pub distinct: bool,
@@ -38,13 +51,45 @@ pub struct SelectItem {
     pub alias: Option<String>,
 }
 
-/// A table reference with an optional alias.
+/// A relation in a `FROM` or `JOIN` clause.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TableRef {
-    /// Table name, matching a CSV file stem.
-    pub name: String,
-    /// Relation name used for qualification; defaults to the table name.
-    pub alias: Option<String>,
+pub enum TableRef {
+    /// A named table or CTE, with an optional alias.
+    Table {
+        /// Table or CTE name.
+        name: String,
+        /// Relation name used for qualification; defaults to the table name.
+        alias: Option<String>,
+    },
+    /// A derived table: a parenthesized subquery with an alias.
+    Subquery {
+        /// The subquery producing the relation rows.
+        query: Box<Select>,
+        /// Relation name used for qualification.
+        alias: String,
+        /// Optional explicit output column names, empty when omitted.
+        columns: Vec<String>,
+    },
+}
+
+impl TableRef {
+    /// The written name for a named table; `None` for a derived table.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Table { name, .. } => Some(name.as_str()),
+            Self::Subquery { .. } => None,
+        }
+    }
+
+    /// The explicit alias, if any. Derived tables always carry one.
+    #[must_use]
+    pub fn alias(&self) -> Option<&str> {
+        match self {
+            Self::Table { alias, .. } => alias.as_deref(),
+            Self::Subquery { alias, .. } => Some(alias.as_str()),
+        }
+    }
 }
 
 /// Supported join types.
@@ -343,6 +388,25 @@ pub enum Expr {
         /// Arguments, with [`Expr::Wildcard`] representing `*`.
         args: Vec<Expr>,
     },
+    /// Scalar subquery: `(SELECT ...)`.
+    ScalarSubquery {
+        /// The subquery query block.
+        query: Box<Select>,
+    },
+    /// `expr [NOT] IN (SELECT ...)`.
+    InSubquery {
+        /// Left hand expression.
+        expr: Box<Expr>,
+        /// Subquery producing candidate values.
+        query: Box<Select>,
+        /// True for `NOT IN`.
+        negated: bool,
+    },
+    /// `EXISTS (SELECT ...)`.
+    Exists {
+        /// The subquery query block.
+        query: Box<Select>,
+    },
 }
 
 impl Expr {
@@ -379,6 +443,15 @@ impl fmt::Display for Expr {
                 }
                 f.write_str(")")
             }
+            Self::ScalarSubquery { .. } => f.write_str("(subquery)"),
+            Self::InSubquery { expr, negated, .. } => {
+                write!(
+                    f,
+                    "({expr} {}IN (subquery))",
+                    if *negated { "NOT " } else { "" }
+                )
+            }
+            Self::Exists { .. } => f.write_str("EXISTS (subquery)"),
         }
     }
 }

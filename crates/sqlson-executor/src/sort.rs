@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sqlson_planner::{PhysicalSortKey, SortDirection};
 use sqlson_types::{BATCH_SIZE, Batch, BatchBuilder, BatchStream, Result, Schema, Value};
 
+use crate::EvalContext;
 use crate::eval::evaluate;
 use crate::operators::row_values;
 
@@ -27,6 +28,7 @@ impl SortStream {
         keys: &[PhysicalSortKey],
         dropped: usize,
         schema: Arc<Schema>,
+        ctx: EvalContext,
     ) -> Result<Self> {
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut key_values: Vec<Vec<Value>> = Vec::new();
@@ -35,7 +37,7 @@ impl SortStream {
             let batch = batch?;
             let mut key_arrays = Vec::with_capacity(keys.len());
             for key in keys {
-                key_arrays.push(evaluate(&key.expr, &batch)?);
+                key_arrays.push(evaluate(&key.expr, &batch, &ctx)?);
             }
             for row in 0..batch.num_rows() {
                 rows.push(row_values(&batch, row)?);
@@ -186,7 +188,8 @@ mod tests {
             key(0, DataType::Int64, SortDirection::Asc),
             key(1, DataType::Utf8, SortDirection::Asc),
         ];
-        let mut sort = SortStream::new(input, &keys, 0, schema()).unwrap();
+        let mut sort =
+            SortStream::new(input, &keys, 0, schema(), crate::runtime::test_context()).unwrap();
         let batch = sort.next().unwrap().unwrap();
         assert_eq!(
             batch.rows().collect::<Vec<_>>(),
@@ -211,7 +214,8 @@ mod tests {
         )]);
         let keys = vec![key(0, DataType::Int64, SortDirection::Asc)];
         let output = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let mut sort = SortStream::new(input, &keys, 1, output).unwrap();
+        let mut sort =
+            SortStream::new(input, &keys, 1, output, crate::runtime::test_context()).unwrap();
         let batch = sort.next().unwrap().unwrap();
         assert_eq!(batch.num_columns(), 1);
         assert_eq!(
@@ -235,7 +239,8 @@ mod tests {
             ],
         )]);
         let keys = vec![key(0, DataType::Int64, SortDirection::Desc)];
-        let mut sort = SortStream::new(input, &keys, 0, schema()).unwrap();
+        let mut sort =
+            SortStream::new(input, &keys, 0, schema(), crate::runtime::test_context()).unwrap();
         let batch = sort.next().unwrap().unwrap();
         let ids: Vec<Value> = batch.rows().map(|row| row[0].clone()).collect();
         assert_eq!(ids, vec![Value::Null, Value::Int64(2), Value::Int64(1)]);

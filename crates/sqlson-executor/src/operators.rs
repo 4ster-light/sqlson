@@ -6,17 +6,27 @@ use std::sync::Arc;
 use sqlson_planner::ScalarExpr;
 use sqlson_types::{Batch, BatchStream, Key, Result, Schema, Value};
 
+use crate::EvalContext;
 use crate::eval::evaluate;
 
 /// Applies one or more predicates to every batch.
 pub(crate) struct FilterStream {
     input: Box<dyn BatchStream>,
     predicates: Vec<ScalarExpr>,
+    ctx: EvalContext,
 }
 
 impl FilterStream {
-    pub(crate) fn new(input: Box<dyn BatchStream>, predicates: Vec<ScalarExpr>) -> Self {
-        Self { input, predicates }
+    pub(crate) fn new(
+        input: Box<dyn BatchStream>,
+        predicates: Vec<ScalarExpr>,
+        ctx: EvalContext,
+    ) -> Self {
+        Self {
+            input,
+            predicates,
+            ctx,
+        }
     }
 }
 
@@ -36,7 +46,7 @@ impl Iterator for FilterStream {
 
             let mut keep = vec![true; batch.num_rows()];
             for predicate in &self.predicates {
-                let mask = match evaluate(predicate, &batch) {
+                let mask = match evaluate(predicate, &batch, &self.ctx) {
                     Ok(mask) => mask,
                     Err(error) => return Some(Err(error)),
                 };
@@ -65,6 +75,7 @@ pub(crate) struct ProjectStream {
     input: Box<dyn BatchStream>,
     exprs: Vec<ScalarExpr>,
     schema: Arc<Schema>,
+    ctx: EvalContext,
 }
 
 impl ProjectStream {
@@ -72,11 +83,13 @@ impl ProjectStream {
         input: Box<dyn BatchStream>,
         exprs: Vec<ScalarExpr>,
         schema: Arc<Schema>,
+        ctx: EvalContext,
     ) -> Self {
         Self {
             input,
             exprs,
             schema,
+            ctx,
         }
     }
 }
@@ -92,7 +105,7 @@ impl Iterator for ProjectStream {
         };
         let mut columns = Vec::with_capacity(self.exprs.len());
         for expr in &self.exprs {
-            match evaluate(expr, &batch) {
+            match evaluate(expr, &batch, &self.ctx) {
                 Ok(column) => columns.push(column),
                 Err(error) => return Some(Err(error)),
             }

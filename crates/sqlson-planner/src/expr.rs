@@ -6,8 +6,10 @@
 
 use std::fmt;
 
-use sqlson_parser::{BinaryOp, CastTarget, Expr, Literal, UnaryOp};
+use sqlson_parser::{BinaryOp, CastTarget, ColumnRef, Literal, UnaryOp};
 use sqlson_types::{DataType, Error, Result, Schema, Value};
+
+use crate::physical::PhysicalPlan;
 
 /// Aggregate functions understood by the planner and executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +194,242 @@ pub fn scalar_function_names() -> &'static str {
     "lower, upper, length, abs, round, floor, ceil, coalesce"
 }
 
+/// An expression in a logical plan.
+///
+/// Logical expressions keep column references symbolic (as names) and carry
+/// planned subqueries directly. Outer column references are resolved when the
+/// expression is lowered inside a subquery: `levels_up` counts query-block
+/// boundaries, with `1` meaning the immediate enclosing query scope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogicalExpr {
+    /// Literal value.
+    Literal(Literal),
+    /// Column reference resolved against the current query scope at bind time.
+    Column(ColumnRef),
+    /// Reference to a column of an enclosing query scope.
+    OuterColumn {
+        /// Number of query-block boundaries to walk outwards.
+        levels_up: usize,
+        /// Column reference as written (or canonically qualified).
+        column: ColumnRef,
+        /// Type of the referenced column.
+        data_type: DataType,
+    },
+    /// `*`, only valid as a projection item or inside `count(*)`.
+    Wildcard,
+    /// Unary operation.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        expr: Box<LogicalExpr>,
+    },
+    /// Binary operation.
+    Binary {
+        /// Operator.
+        op: BinaryOp,
+        /// Left operand.
+        left: Box<LogicalExpr>,
+        /// Right operand.
+        right: Box<LogicalExpr>,
+    },
+    /// `expr IS [NOT] NULL`.
+    IsNull {
+        /// Tested expression.
+        expr: Box<LogicalExpr>,
+        /// True for `IS NOT NULL`.
+        negated: bool,
+    },
+    /// `CAST(expr AS type)`.
+    Cast {
+        /// Expression to convert.
+        expr: Box<LogicalExpr>,
+        /// Requested type.
+        target: CastTarget,
+    },
+    /// Scalar or aggregate function call.
+    Function {
+        /// Function name as written.
+        name: String,
+        /// Arguments, with [`LogicalExpr::Wildcard`] representing `*`.
+        args: Vec<LogicalExpr>,
+    },
+    /// Scalar subquery that must produce exactly one column and at most one row.
+    ScalarSubquery {
+        /// Planned subquery.
+        plan: Box<crate::logical::LogicalPlan>,
+        /// Type of the single output column.
+        data_type: DataType,
+    },
+    /// `expr [NOT] IN (SELECT ...)`.
+    InSubquery {
+        /// Left hand expression evaluated by the enclosing query.
+        expr: Box<LogicalExpr>,
+        /// Planned subquery, which must produce exactly one column.
+        plan: Box<crate::logical::LogicalPlan>,
+        /// True for `NOT IN`.
+        negated: bool,
+        /// Type of the subquery's single output column.
+        value_type: DataType,
+    },
+    /// `EXISTS (SELECT ...)`.
+    Exists {
+        /// Planned subquery.
+        plan: Box<crate::logical::LogicalPlan>,
+    },
+}
+
+impl LogicalExpr {
+    /// Default output column name when no alias is given.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Column(column) => column.name.clone(),
+            Self::Wildcard => "*".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for LogicalExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(literal) => write!(f, "{literal}"),
+            Self::Column(column) => write!(f, "{column}"),
+            Self::OuterColumn { column, .. } => write!(f, "{column}"),
+            Self::Wildcard => f.write_str("*"),
+            Self::Unary { op, expr } => write!(f, "{}{expr}", op.as_str()),
+            Self::Binary { op, left, right } => {
+                write!(f, "({left} {} {right})", op.as_str())
+            }
+            Self::Cast { expr, target } => write!(f, "CAST({expr} AS {target})"),
+            Self::IsNull { expr, negated } => {
+                write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
+            }
+            Self::Function { name, args } => {
+                write!(f, "{name}(")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
+            }
+            Self::ScalarSubquery { .. } => f.write_str("(subquery)"),
+            Self::InSubquery { expr, negated, .. } => {
+                write!(
+                    f,
+                    "({expr} {}IN (subquery))",
+                    if *negated { "NOT " } else { "" }
+                )
+            }
+            Self::Exists { .. } => f.write_str("EXISTS (subquery)"),
+        }
+    }
+}
+
+/// Validates a `CAST` from `data_type` to `target`.
+pub(crate) fn validate_cast(data_type: DataType, target: CastTarget) -> Result<()> {
+    match (data_type, target) {
+        (DataType::Boolean, CastTarget::Int64 | CastTarget::Float64 | CastTarget::Decimal) => {
+            Err(Error::type_error(
+                "cannot cast a boolean to a number; use CAST(... AS utf8) first if the value is text",
+            ))
+        }
+        (DataType::Int64 | DataType::Float64 | DataType::Decimal, CastTarget::Boolean) => Err(
+            Error::type_error("cannot cast a number to a boolean; compare with 0 instead"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Computes and validates the type of a logical expression against `schema`.
+///
+/// Outer column references and subqueries already carry their types from
+/// lowering; local column references are resolved against `schema`.
+pub(crate) fn logical_type(expr: &LogicalExpr, schema: &Schema) -> Result<DataType> {
+    match expr {
+        LogicalExpr::Literal(literal) => Ok(literal_to_value(literal).data_type()),
+        LogicalExpr::Column(column) => {
+            let index = schema.index_of(column.relation.as_deref(), &column.name)?;
+            let field = schema.field(index).ok_or_else(|| {
+                Error::Internal(format!("column index {index} is not in the schema"))
+            })?;
+            Ok(field.data_type)
+        }
+        LogicalExpr::OuterColumn { data_type, .. } => Ok(*data_type),
+        LogicalExpr::Wildcard => Err(Error::semantic(
+            "'*' is only allowed as a select item or inside count(*)",
+        )),
+        LogicalExpr::Unary { op, expr } => {
+            let data_type = logical_type(expr, schema)?;
+            match op {
+                UnaryOp::Not => require_boolean_type(data_type, "NOT")?,
+                UnaryOp::Negate | UnaryOp::Plus => require_numeric_type(data_type, "a sign")?,
+            }
+            Ok(match op {
+                UnaryOp::Not => DataType::Boolean,
+                UnaryOp::Negate | UnaryOp::Plus => data_type,
+            })
+        }
+        LogicalExpr::Binary { op, left, right } => {
+            let left_type = logical_type(left, schema)?;
+            let right_type = logical_type(right, schema)?;
+            validate_binary_types(*op, left_type, right_type)?;
+            Ok(
+                if op.is_comparison() || matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    DataType::Boolean
+                } else {
+                    DataType::common(left_type, right_type).unwrap_or(DataType::Null)
+                },
+            )
+        }
+        LogicalExpr::IsNull { expr, .. } => {
+            logical_type(expr, schema)?;
+            Ok(DataType::Boolean)
+        }
+        LogicalExpr::Cast { expr, target } => {
+            let inner = logical_type(expr, schema)?;
+            validate_cast(inner, *target)?;
+            Ok(target.data_type())
+        }
+        LogicalExpr::Function { name, args } => {
+            if is_aggregate_name(name) {
+                return Err(Error::semantic(format!(
+                    "aggregate function '{}' is not allowed in this position",
+                    name.to_ascii_lowercase()
+                )));
+            }
+            let Some(function) = ScalarFunction::parse(name) else {
+                return Err(Error::unsupported(format!(
+                    "function '{}' is not implemented; scalar functions: {}; aggregates: count, sum, avg, min, max",
+                    name.to_ascii_lowercase(),
+                    scalar_function_names()
+                )));
+            };
+            let mut types = Vec::with_capacity(args.len());
+            for arg in args {
+                types.push(logical_type(arg, schema)?);
+            }
+            function.result_type(&types)
+        }
+        LogicalExpr::ScalarSubquery { data_type, .. } => Ok(*data_type),
+        LogicalExpr::InSubquery {
+            expr, value_type, ..
+        } => {
+            let left_type = logical_type(expr, schema)?;
+            if !comparable(left_type, *value_type) {
+                return Err(Error::type_error(format!(
+                    "cannot compare {left_type} with {value_type} in IN subquery"
+                )));
+            }
+            Ok(DataType::Boolean)
+        }
+        LogicalExpr::Exists { .. } => Ok(DataType::Boolean),
+    }
+}
+
 /// An expression with every column reference resolved to a position.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarExpr {
@@ -243,6 +481,43 @@ pub enum ScalarExpr {
         /// Bound arguments.
         args: Vec<ScalarExpr>,
     },
+    /// Correlation parameter supplied by the enclosing query.
+    Parameter {
+        /// Position in the current query's correlation parameter vector.
+        index: usize,
+        /// Type of the parameter.
+        data_type: DataType,
+        /// Human readable parameter name for plan displays.
+        name: String,
+    },
+    /// Scalar subquery evaluated per row (or once when uncorrelated).
+    ScalarSubquery {
+        /// Physical plan of the subquery.
+        plan: Box<PhysicalPlan>,
+        /// Expressions in the current context producing the subquery's
+        /// correlation parameters.
+        outer_args: Vec<ScalarExpr>,
+        /// Declared type of the subquery output.
+        data_type: DataType,
+    },
+    /// `expr [NOT] IN (subquery)`.
+    InSubquery {
+        /// Left hand expression.
+        expr: Box<ScalarExpr>,
+        /// Physical plan of the subquery.
+        plan: Box<PhysicalPlan>,
+        /// Correlation parameter providers in the current context.
+        outer_args: Vec<ScalarExpr>,
+        /// True for `NOT IN`.
+        negated: bool,
+    },
+    /// `EXISTS (subquery)`.
+    Exists {
+        /// Physical plan of the subquery.
+        plan: Box<PhysicalPlan>,
+        /// Correlation parameter providers in the current context.
+        outer_args: Vec<ScalarExpr>,
+    },
 }
 
 impl ScalarExpr {
@@ -268,6 +543,10 @@ impl ScalarExpr {
             Self::Function { function, args } => function
                 .result_type(&args.iter().map(ScalarExpr::data_type).collect::<Vec<_>>())
                 .unwrap_or(DataType::Null),
+            Self::Parameter { data_type, .. } | Self::ScalarSubquery { data_type, .. } => {
+                *data_type
+            }
+            Self::InSubquery { .. } | Self::Exists { .. } => DataType::Boolean,
         }
     }
 
@@ -301,106 +580,21 @@ impl fmt::Display for ScalarExpr {
                 }
                 f.write_str(")")
             }
+            Self::Parameter { name, index, .. } => write!(f, "param({name}#{index})"),
+            Self::ScalarSubquery { .. } => f.write_str("(subquery)"),
+            Self::InSubquery { expr, negated, .. } => {
+                write!(
+                    f,
+                    "({expr} {}IN (subquery))",
+                    if *negated { "NOT " } else { "" }
+                )
+            }
+            Self::Exists { .. } => f.write_str("EXISTS (subquery)"),
         }
     }
 }
 
-/// Binds `expr` against `schema`, converting names into indices and checking
-/// that operators receive compatible types.
-pub fn bind(expr: &Expr, schema: &Schema) -> Result<ScalarExpr> {
-    match expr {
-        Expr::Literal(literal) => Ok(ScalarExpr::Literal(literal_to_value(literal))),
-        Expr::Column(column) => {
-            let index = schema.index_of(column.relation.as_deref(), &column.name)?;
-            let field = schema.field(index).ok_or_else(|| {
-                Error::Internal(format!("column index {index} is not in the schema"))
-            })?;
-            Ok(ScalarExpr::Column {
-                index,
-                data_type: field.data_type,
-                name: field.name.clone(),
-            })
-        }
-        Expr::Wildcard => Err(Error::semantic(
-            "'*' is only allowed as a select item or inside count(*)",
-        )),
-        Expr::Unary { op, expr } => {
-            let inner = bind(expr, schema)?;
-            match op {
-                UnaryOp::Not => require_boolean(&inner, "NOT")?,
-                UnaryOp::Negate | UnaryOp::Plus => require_numeric(&inner, "a sign")?,
-            }
-            Ok(ScalarExpr::Unary {
-                op: *op,
-                expr: Box::new(inner),
-            })
-        }
-        Expr::Binary { op, left, right } => {
-            let left = bind(left, schema)?;
-            let right = bind(right, schema)?;
-            validate_binary(*op, &left, &right)?;
-            Ok(ScalarExpr::Binary {
-                op: *op,
-                left: Box::new(left),
-                right: Box::new(right),
-            })
-        }
-        Expr::IsNull { expr, negated } => Ok(ScalarExpr::IsNull {
-            expr: Box::new(bind(expr, schema)?),
-            negated: *negated,
-        }),
-        Expr::Cast { expr, target } => {
-            let inner = bind(expr, schema)?;
-            match (inner.data_type(), *target) {
-                (
-                    DataType::Boolean,
-                    CastTarget::Int64 | CastTarget::Float64 | CastTarget::Decimal,
-                ) => {
-                    return Err(Error::type_error(
-                        "cannot cast a boolean to a number; use CAST(... AS utf8) first if the value is text",
-                    ));
-                }
-                (DataType::Int64 | DataType::Float64 | DataType::Decimal, CastTarget::Boolean) => {
-                    return Err(Error::type_error(
-                        "cannot cast a number to a boolean; compare with 0 instead",
-                    ));
-                }
-                _ => {}
-            }
-            Ok(ScalarExpr::Cast {
-                expr: Box::new(inner),
-                target: *target,
-            })
-        }
-        Expr::Function { name, args } => {
-            if is_aggregate_name(name) {
-                return Err(Error::semantic(format!(
-                    "aggregate function '{}' is not allowed in this position",
-                    name.to_ascii_lowercase()
-                )));
-            }
-            let Some(function) = ScalarFunction::parse(name) else {
-                return Err(Error::unsupported(format!(
-                    "function '{}' is not implemented; scalar functions: {}; aggregates: count, sum, avg, min, max",
-                    name.to_ascii_lowercase(),
-                    scalar_function_names()
-                )));
-            };
-            let mut bound = Vec::with_capacity(args.len());
-            for arg in args {
-                bound.push(bind(arg, schema)?);
-            }
-            let types: Vec<DataType> = bound.iter().map(ScalarExpr::data_type).collect();
-            function.result_type(&types)?;
-            Ok(ScalarExpr::Function {
-                function,
-                args: bound,
-            })
-        }
-    }
-}
-
-fn literal_to_value(literal: &Literal) -> Value {
+pub(crate) fn literal_to_value(literal: &Literal) -> Value {
     match literal {
         Literal::Null => Value::Null,
         Literal::Boolean(value) => Value::Boolean(*value),
@@ -412,8 +606,8 @@ fn literal_to_value(literal: &Literal) -> Value {
 }
 
 /// Rejects expressions that are neither boolean nor null.
-pub(crate) fn require_boolean(expr: &ScalarExpr, context: &str) -> Result<()> {
-    match expr.data_type() {
+pub(crate) fn require_boolean_type(data_type: DataType, context: &str) -> Result<()> {
+    match data_type {
         DataType::Boolean | DataType::Null => Ok(()),
         other => Err(Error::type_error(format!(
             "{context} expects a boolean, found {other}"
@@ -421,8 +615,8 @@ pub(crate) fn require_boolean(expr: &ScalarExpr, context: &str) -> Result<()> {
     }
 }
 
-fn require_numeric(expr: &ScalarExpr, context: &str) -> Result<()> {
-    match expr.data_type() {
+pub(crate) fn require_numeric_type(data_type: DataType, context: &str) -> Result<()> {
+    match data_type {
         DataType::Int64 | DataType::Float64 | DataType::Decimal | DataType::Null => Ok(()),
         other => Err(Error::type_error(format!(
             "{context} expects a numeric value, found {other}"
@@ -439,27 +633,25 @@ pub fn comparable(left: DataType, right: DataType) -> bool {
         || (left.is_numeric() && right.is_numeric())
 }
 
-fn validate_binary(op: BinaryOp, left: &ScalarExpr, right: &ScalarExpr) -> Result<()> {
-    let left_type = left.data_type();
-    let right_type = right.data_type();
+pub(crate) fn validate_binary_types(op: BinaryOp, left: DataType, right: DataType) -> Result<()> {
     if matches!(op, BinaryOp::And | BinaryOp::Or) {
-        require_boolean(left, op.as_str())?;
-        require_boolean(right, op.as_str())?;
+        require_boolean_type(left, op.as_str())?;
+        require_boolean_type(right, op.as_str())?;
         return Ok(());
     }
     if op.is_comparison() {
-        if comparable(left_type, right_type) {
+        if comparable(left, right) {
             return Ok(());
         }
         return Err(Error::type_error(format!(
-            "cannot compare {left_type} with {right_type}"
+            "cannot compare {left} with {right}"
         )));
     }
-    require_numeric(left, op.as_str())?;
-    require_numeric(right, op.as_str())?;
-    if DataType::common(left_type, right_type).is_none() {
+    require_numeric_type(left, op.as_str())?;
+    require_numeric_type(right, op.as_str())?;
+    if DataType::common(left, right).is_none() {
         return Err(Error::type_error(format!(
-            "arithmetic on {left_type} and {right_type} is not supported"
+            "arithmetic on {left} and {right} is not supported"
         )));
     }
     Ok(())
@@ -481,42 +673,73 @@ mod tests {
         ])
     }
 
+    fn lower(expr: &sqlson_parser::Expr) -> LogicalExpr {
+        use sqlson_parser::Expr;
+        match expr {
+            Expr::Literal(literal) => LogicalExpr::Literal(literal.clone()),
+            Expr::Column(column) => LogicalExpr::Column(column.clone()),
+            Expr::Wildcard => LogicalExpr::Wildcard,
+            Expr::Unary { op, expr } => LogicalExpr::Unary {
+                op: *op,
+                expr: Box::new(lower(expr)),
+            },
+            Expr::Binary { op, left, right } => LogicalExpr::Binary {
+                op: *op,
+                left: Box::new(lower(left)),
+                right: Box::new(lower(right)),
+            },
+            Expr::IsNull { expr, negated } => LogicalExpr::IsNull {
+                expr: Box::new(lower(expr)),
+                negated: *negated,
+            },
+            Expr::Cast { expr, target } => LogicalExpr::Cast {
+                expr: Box::new(lower(expr)),
+                target: *target,
+            },
+            Expr::Function { name, args } => LogicalExpr::Function {
+                name: name.clone(),
+                args: args.iter().map(lower).collect(),
+            },
+            other => panic!("unexpected expression in scalar test: {other}"),
+        }
+    }
+
     #[test]
     fn binds_columns_and_literals() {
         let select = parse_sql("SELECT region FROM t WHERE amount > 10").unwrap();
         let predicate = select.selection.unwrap();
-        let bound = bind(&predicate, &schema()).unwrap();
-        assert_eq!(bound.data_type(), DataType::Boolean);
-        assert!(format!("{bound}").contains("amount"));
+        let bound = logical_type(&lower(&predicate), &schema()).unwrap();
+        assert_eq!(bound, DataType::Boolean);
+        assert!(format!("{}", lower(&predicate)).contains("amount"));
     }
 
     #[test]
     fn rejects_incompatible_comparisons() {
         let select = parse_sql("SELECT region FROM t WHERE region > 10").unwrap();
-        let error = bind(&select.selection.unwrap(), &schema()).unwrap_err();
+        let error = logical_type(&lower(&select.selection.unwrap()), &schema()).unwrap_err();
         assert!(error.to_string().contains("cannot compare"), "{error}");
     }
 
     #[test]
     fn rejects_non_boolean_filters_after_binding() {
         let select = parse_sql("SELECT region FROM t WHERE amount").unwrap();
-        let bound = bind(&select.selection.unwrap(), &schema()).unwrap();
-        assert_eq!(bound.data_type(), DataType::Float64);
+        let bound = logical_type(&lower(&select.selection.unwrap()), &schema()).unwrap();
+        assert_eq!(bound, DataType::Float64);
     }
 
     #[test]
     fn binds_cast_and_scalar_functions() {
         let select = parse_sql("SELECT CAST(amount AS int64), upper(region) FROM t").unwrap();
-        let cast = bind(&select.projection[0].expr, &schema()).unwrap();
-        assert_eq!(cast.data_type(), DataType::Int64);
-        let upper = bind(&select.projection[1].expr, &schema()).unwrap();
-        assert_eq!(upper.data_type(), DataType::Utf8);
+        let cast = logical_type(&lower(&select.projection[0].expr), &schema()).unwrap();
+        assert_eq!(cast, DataType::Int64);
+        let upper = logical_type(&lower(&select.projection[1].expr), &schema()).unwrap();
+        assert_eq!(upper, DataType::Utf8);
     }
 
     #[test]
     fn rejects_text_arguments_to_numeric_functions() {
         let select = parse_sql("SELECT abs(region) FROM t").unwrap();
-        let error = bind(&select.projection[0].expr, &schema()).unwrap_err();
+        let error = logical_type(&lower(&select.projection[0].expr), &schema()).unwrap_err();
         assert!(
             error.to_string().contains("abs expects a numeric argument"),
             "{error}"
@@ -526,8 +749,8 @@ mod tests {
     #[test]
     fn coalesce_takes_the_common_type() {
         let select = parse_sql("SELECT coalesce(amount, 0) FROM t").unwrap();
-        let bound = bind(&select.projection[0].expr, &schema()).unwrap();
-        assert_eq!(bound.data_type(), DataType::Float64);
+        let bound = logical_type(&lower(&select.projection[0].expr), &schema()).unwrap();
+        assert_eq!(bound, DataType::Float64);
     }
 
     #[test]
@@ -538,16 +761,16 @@ mod tests {
             Field::qualified("t", "ratio", DataType::Float64, true),
         ]);
         let select = parse_sql("SELECT price + qty, price * ratio, round(price) FROM t").unwrap();
-        let add = bind(&select.projection[0].expr, &schema).unwrap();
-        assert_eq!(add.data_type(), DataType::Decimal);
-        let mixed = bind(&select.projection[1].expr, &schema).unwrap();
-        assert_eq!(mixed.data_type(), DataType::Float64);
-        let rounded = bind(&select.projection[2].expr, &schema).unwrap();
-        assert_eq!(rounded.data_type(), DataType::Decimal);
+        let add = logical_type(&lower(&select.projection[0].expr), &schema).unwrap();
+        assert_eq!(add, DataType::Decimal);
+        let mixed = logical_type(&lower(&select.projection[1].expr), &schema).unwrap();
+        assert_eq!(mixed, DataType::Float64);
+        let rounded = logical_type(&lower(&select.projection[2].expr), &schema).unwrap();
+        assert_eq!(rounded, DataType::Decimal);
 
         let select = parse_sql("SELECT price FROM t WHERE price > qty AND price > ratio").unwrap();
-        let bound = bind(&select.selection.unwrap(), &schema).unwrap();
-        assert_eq!(bound.data_type(), DataType::Boolean);
+        let bound = logical_type(&lower(&select.selection.unwrap()), &schema).unwrap();
+        assert_eq!(bound, DataType::Boolean);
 
         assert_eq!(
             AggregateFunction::Sum
@@ -588,13 +811,13 @@ mod tests {
     fn rejects_casting_booleans_to_decimal() {
         let schema = Schema::new(vec![Field::qualified("t", "flag", DataType::Boolean, true)]);
         let select = parse_sql("SELECT CAST(flag AS decimal) FROM t").unwrap();
-        let error = bind(&select.projection[0].expr, &schema).unwrap_err();
+        let error = logical_type(&lower(&select.projection[0].expr), &schema).unwrap_err();
         assert!(
             error.to_string().contains("cannot cast a boolean"),
             "{error}"
         );
         let select = parse_sql("SELECT CAST(1 AS boolean) FROM t").unwrap();
-        let error = bind(&select.projection[0].expr, &schema).unwrap_err();
+        let error = logical_type(&lower(&select.projection[0].expr), &schema).unwrap_err();
         assert!(
             error.to_string().contains("cannot cast a number"),
             "{error}"
@@ -604,7 +827,7 @@ mod tests {
     #[test]
     fn rejects_casting_booleans_to_numbers() {
         let select = parse_sql("SELECT CAST(closed AS int64) FROM t").unwrap();
-        let error = bind(&select.projection[0].expr, &schema()).unwrap_err();
+        let error = logical_type(&lower(&select.projection[0].expr), &schema()).unwrap_err();
         assert!(
             error.to_string().contains("cannot cast a boolean"),
             "{error}"

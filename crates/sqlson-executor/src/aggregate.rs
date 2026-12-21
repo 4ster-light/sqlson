@@ -9,6 +9,7 @@ use sqlson_types::{
     Value, int64_to_float64,
 };
 
+use crate::EvalContext;
 use crate::eval::evaluate;
 
 /// Groups its input and emits one row per group.
@@ -33,6 +34,7 @@ impl HashAggregateStream {
         group_exprs: &[ScalarExpr],
         specs: &[AggregateSpec],
         schema: Arc<Schema>,
+        ctx: EvalContext,
     ) -> Result<Self> {
         let mut groups: Vec<GroupEntry> = Vec::new();
         let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
@@ -41,12 +43,12 @@ impl HashAggregateStream {
             let batch = batch?;
             let mut group_arrays = Vec::with_capacity(group_exprs.len());
             for expr in group_exprs {
-                group_arrays.push(evaluate(expr, &batch)?);
+                group_arrays.push(evaluate(expr, &batch, &ctx)?);
             }
             let mut argument_arrays = Vec::with_capacity(specs.len());
             for spec in specs {
                 argument_arrays.push(match &spec.argument {
-                    Some(argument) => Some(evaluate(argument, &batch)?),
+                    Some(argument) => Some(evaluate(argument, &batch, &ctx)?),
                     None => None,
                 });
             }
@@ -364,7 +366,14 @@ mod tests {
             column(vec![Some(1), Some(2), None]),
             column(vec![Some(3), Some(4)]),
         ]);
-        let mut aggregate = HashAggregateStream::new(input, &[], &specs, output_schema).unwrap();
+        let mut aggregate = HashAggregateStream::new(
+            input,
+            &[],
+            &specs,
+            output_schema,
+            crate::runtime::test_context(),
+        )
+        .unwrap();
         let batch = aggregate.next().unwrap().unwrap();
         assert_eq!(
             batch.row(0).unwrap(),
@@ -385,8 +394,14 @@ mod tests {
             argument: None,
             data_type: DataType::Int64,
         }];
-        let mut aggregate =
-            HashAggregateStream::new(stream(Vec::new()), &[], &specs, output_schema).unwrap();
+        let mut aggregate = HashAggregateStream::new(
+            stream(Vec::new()),
+            &[],
+            &specs,
+            output_schema,
+            crate::runtime::test_context(),
+        )
+        .unwrap();
         let batch = aggregate.next().unwrap().unwrap();
         assert_eq!(batch.row(0).unwrap(), vec![Value::Int64(0)]);
     }
@@ -423,8 +438,14 @@ mod tests {
                 data_type: DataType::Decimal,
             },
         ];
-        let mut aggregate =
-            HashAggregateStream::new(stream(vec![input]), &[], &specs, output_schema).unwrap();
+        let mut aggregate = HashAggregateStream::new(
+            stream(vec![input]),
+            &[],
+            &specs,
+            output_schema,
+            crate::runtime::test_context(),
+        )
+        .unwrap();
         let batch = aggregate.next().unwrap().unwrap();
         let row = batch.row(0).unwrap();
         assert_eq!(row[0], Value::Decimal(Decimal::parse("4.00").unwrap()));
@@ -454,8 +475,14 @@ mod tests {
             }),
             data_type: DataType::Decimal,
         }];
-        let error =
-            HashAggregateStream::new(stream(vec![input]), &[], &specs, output_schema).unwrap_err();
+        let error = HashAggregateStream::new(
+            stream(vec![input]),
+            &[],
+            &specs,
+            output_schema,
+            crate::runtime::test_context(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("overflow"), "{error}");
     }
 }

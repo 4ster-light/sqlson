@@ -13,13 +13,16 @@ mod eval;
 mod join;
 mod operators;
 mod pushdown;
+mod runtime;
 mod sort;
 
 use std::fmt;
 use std::sync::Arc;
 
-use sqlson_planner::{PhysicalPlan, ScalarExpr};
-use sqlson_types::{Batch, BatchStream, Catalog, Result, ScanExpr, ScanPredicate, ScanRequest};
+use sqlson_planner::PhysicalPlan;
+use sqlson_types::{Batch, BatchStream, Catalog, Result, Value};
+
+pub(crate) use runtime::{EvalContext, Runtime};
 
 /// Runs physical plans against a catalog.
 pub struct Executor {
@@ -34,182 +37,8 @@ impl Executor {
 
     /// Builds the operator tree for `plan` and returns its output stream.
     pub fn execute(&self, plan: &PhysicalPlan) -> Result<Box<dyn BatchStream>> {
-        self.build(plan, None)
-    }
-
-    fn build(&self, plan: &PhysicalPlan, limit: Option<usize>) -> Result<Box<dyn BatchStream>> {
-        match plan {
-            PhysicalPlan::Scan {
-                table,
-                projection,
-                filters,
-                ..
-            } => self.build_scan(table, projection, filters, limit),
-            PhysicalPlan::Filter {
-                input, predicate, ..
-            } => {
-                let stream = self.build(input, None)?;
-                let filtered: Box<dyn BatchStream> = Box::new(operators::FilterStream::new(
-                    stream,
-                    vec![predicate.clone()],
-                ));
-                Ok(self.apply_limit(filtered, limit))
-            }
-            PhysicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } => {
-                // Limit can move below a pure column projection without
-                // changing which rows or expression errors are observed.
-                let pure_projection = exprs
-                    .iter()
-                    .all(|expr| matches!(expr, ScalarExpr::Column { .. }));
-                let stream = self.build(input, if pure_projection { limit } else { None })?;
-                let projected: Box<dyn BatchStream> = Box::new(operators::ProjectStream::new(
-                    stream,
-                    exprs.clone(),
-                    Arc::clone(schema),
-                ));
-                if pure_projection {
-                    Ok(projected)
-                } else {
-                    Ok(self.apply_limit(projected, limit))
-                }
-            }
-            PhysicalPlan::HashAggregate {
-                input,
-                group_exprs,
-                aggregates,
-                schema,
-            } => {
-                let stream = self.build(input, None)?;
-                let aggregate: Box<dyn BatchStream> =
-                    Box::new(aggregate::HashAggregateStream::new(
-                        stream,
-                        group_exprs,
-                        aggregates,
-                        Arc::clone(schema),
-                    )?);
-                Ok(self.apply_limit(aggregate, limit))
-            }
-            PhysicalPlan::HashJoin {
-                left,
-                right,
-                join_type,
-                left_keys,
-                right_keys,
-                filter,
-                schema,
-            } => {
-                let left_stream = self.build(left, None)?;
-                let right_stream = self.build(right, None)?;
-                let right_width = schema.len().saturating_sub(left.schema().len());
-                let join: Box<dyn BatchStream> = Box::new(join::HashJoinStream::new(
-                    left_stream,
-                    right_stream,
-                    *join_type,
-                    left_keys.clone(),
-                    right_keys.clone(),
-                    filter.clone(),
-                    Arc::clone(schema),
-                    right_width,
-                )?);
-                Ok(self.apply_limit(join, limit))
-            }
-            PhysicalPlan::Sort {
-                input,
-                keys,
-                dropped,
-                schema,
-            } => {
-                let stream = self.build(input, None)?;
-                let sorted: Box<dyn BatchStream> = Box::new(sort::SortStream::new(
-                    stream,
-                    keys,
-                    *dropped,
-                    Arc::clone(schema),
-                )?);
-                Ok(self.apply_limit(sorted, limit))
-            }
-            PhysicalPlan::Distinct { input, .. } => {
-                let stream = self.build(input, None)?;
-                let distinct: Box<dyn BatchStream> =
-                    Box::new(operators::DistinctStream::new(stream));
-                Ok(self.apply_limit(distinct, limit))
-            }
-            PhysicalPlan::Limit {
-                input,
-                limit: inner_limit,
-                ..
-            } => {
-                let combined = match limit {
-                    Some(outer) => outer.min(*inner_limit),
-                    None => *inner_limit,
-                };
-                self.build(input, Some(combined))
-            }
-        }
-    }
-
-    fn build_scan(
-        &self,
-        table: &str,
-        projection: &[usize],
-        filters: &[ScalarExpr],
-        limit: Option<usize>,
-    ) -> Result<Box<dyn BatchStream>> {
-        let pushdown_enabled = self.catalog.supports_scan_pushdown();
-        let mut pushable = Vec::new();
-        let mut residual = Vec::new();
-        for filter in filters {
-            match pushdown::to_scan_expr(filter) {
-                Some(expr) => pushable.push(expr),
-                None => residual.push(filter.clone()),
-            }
-        }
-        let predicate = pushable.into_iter().reduce(|left, right| ScanExpr::And {
-            left: Box::new(left),
-            right: Box::new(right),
-        });
-        // Storage may only apply a limit after every filter has been applied,
-        // so a residual filter prevents pushing the limit into the scan.
-        let pushed_limit = if residual.is_empty() { limit } else { None };
-        let request = ScanRequest {
-            projection: projection.to_vec(),
-            predicate: predicate.map(ScanPredicate::from_expr),
-            limit: pushed_limit,
-            statistics: true,
-        };
-        let stream = self.catalog.scan_with(table, &request)?;
-        let filters_above = if pushdown_enabled {
-            residual
-        } else {
-            // Catalogs that do not apply hints still need the executor's full
-            // filter stream for correctness.
-            filters.to_vec()
-        };
-        let stream: Box<dyn BatchStream> = if filters_above.is_empty() {
-            stream
-        } else {
-            Box::new(operators::FilterStream::new(stream, filters_above))
-        };
-        if pushdown_enabled && pushed_limit.is_some() {
-            Ok(stream)
-        } else {
-            Ok(self.apply_limit(stream, limit))
-        }
-    }
-
-    fn apply_limit(
-        &self,
-        stream: Box<dyn BatchStream>,
-        limit: Option<usize>,
-    ) -> Box<dyn BatchStream> {
-        match limit {
-            Some(limit) => Box::new(operators::LimitStream::new(stream, limit)),
-            None => stream,
-        }
+        let runtime = Runtime::new(Arc::clone(&self.catalog));
+        runtime.build(plan, Arc::from(Vec::<Value>::new()))
     }
 }
 
@@ -238,9 +67,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use sqlson_planner::{BinaryOp, ScalarFunction};
+    use sqlson_planner::{BinaryOp, ScalarExpr, ScalarFunction};
     use sqlson_types::{
-        BatchBuilder, DataType, Field, ScanComparison, ScanExpr, ScanOperand, Schema, Value,
+        BatchBuilder, DataType, Field, ScanComparison, ScanExpr, ScanOperand, ScanPredicate,
+        ScanRequest, Schema, Value,
     };
 
     struct RecordingCatalog {

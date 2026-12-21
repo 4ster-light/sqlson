@@ -4,20 +4,24 @@
 //! turned into positions only when a physical plan is produced, which lets the
 //! optimizer rewrite the tree without rewriting indices.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use sqlson_parser::{BinaryOp, ColumnRef, Expr, JoinType, OrderBy, Select, SortDirection};
+use sqlson_parser::{
+    BinaryOp, ColumnRef, Expr, JoinType, Literal, OrderBy, Select, SelectItem, SortDirection,
+    TableRef,
+};
 use sqlson_types::{Catalog, DataType, Error, Field, Result, Schema};
 
-use crate::expr::{AggregateFunction, bind, comparable, is_aggregate_name};
+pub use crate::expr::LogicalExpr;
+use crate::expr::{AggregateFunction, is_aggregate_name, logical_type};
 
 /// One item of a logical projection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionItem {
     /// Expression to evaluate.
-    pub expr: Expr,
+    pub expr: LogicalExpr,
     /// Output column name.
     pub name: String,
 }
@@ -28,13 +32,13 @@ pub struct AggregateCall {
     /// Aggregate function.
     pub function: AggregateFunction,
     /// Argument expression, or `None` for `count(*)`.
-    pub argument: Option<Expr>,
+    pub argument: Option<LogicalExpr>,
 }
 
 impl AggregateCall {
     /// Builds a call from an aggregate function expression.
-    fn from_expr(expr: &Expr) -> Result<Self> {
-        let Expr::Function { name, args } = expr else {
+    fn from_expr(expr: &LogicalExpr) -> Result<Self> {
+        let LogicalExpr::Function { name, args } = expr else {
             return Err(Error::Internal(
                 "aggregate call must be a function expression".to_string(),
             ));
@@ -43,8 +47,8 @@ impl AggregateCall {
             .ok_or_else(|| Error::Internal(format!("'{name}' is not an aggregate function")))?;
         let argument = match (function, args.as_slice()) {
             (AggregateFunction::Count, []) => None,
-            (AggregateFunction::Count, [Expr::Wildcard]) => None,
-            (_, [Expr::Wildcard]) => {
+            (AggregateFunction::Count, [LogicalExpr::Wildcard]) => None,
+            (_, [LogicalExpr::Wildcard]) => {
                 return Err(Error::semantic(format!(
                     "'*' is only allowed as count(*), not {}",
                     function.as_str()
@@ -84,7 +88,7 @@ pub enum OrderKey {
     /// One-based position in the select list, stored zero-based.
     Ordinal(usize),
     /// Expression over output columns.
-    Expression(Expr),
+    Expression(LogicalExpr),
 }
 
 /// One logical sort key.
@@ -109,16 +113,26 @@ pub enum LogicalPlan {
         /// Indices into the table schema that the scan must produce.
         projection: Vec<usize>,
         /// Filters attached by logical predicate pushdown. The executor
+        /// Filters attached by logical predicate pushdown. The executor
         /// forwards supported conjuncts to storage through `ScanRequest` and
         /// keeps residual predicates in a filter stream above the scan.
-        filters: Vec<Expr>,
+        filters: Vec<LogicalExpr>,
+    },
+    /// Rename the output columns of a derived table or CTE reference.
+    SubqueryAlias {
+        /// Input plan producing the relation rows.
+        input: Box<LogicalPlan>,
+        /// Relation alias exposed to enclosing expressions.
+        alias: String,
+        /// Optional explicit output column names, empty when omitted.
+        columns: Vec<String>,
     },
     /// Filter rows by a predicate.
     Filter {
         /// Input plan.
         input: Box<LogicalPlan>,
         /// Predicate, which must be boolean.
-        predicate: Expr,
+        predicate: LogicalExpr,
     },
     /// Evaluate a list of expressions, one output column each.
     Project {
@@ -132,7 +146,7 @@ pub enum LogicalPlan {
         /// Input plan.
         input: Box<LogicalPlan>,
         /// Grouping expressions.
-        group_by: Vec<Expr>,
+        group_by: Vec<LogicalExpr>,
         /// Aggregate calls, deduplicated.
         aggregates: Vec<AggregateCall>,
     },
@@ -145,11 +159,11 @@ pub enum LogicalPlan {
         /// Inner or left outer.
         join_type: JoinType,
         /// Keys evaluated against the left input.
-        left_keys: Vec<Expr>,
+        left_keys: Vec<LogicalExpr>,
         /// Keys evaluated against the right input.
-        right_keys: Vec<Expr>,
+        right_keys: Vec<LogicalExpr>,
         /// Residual `ON` conjuncts evaluated over each joined pair.
-        filters: Vec<Expr>,
+        filters: Vec<LogicalExpr>,
     },
     /// Sort all rows, then drop trailing hidden sort columns.
     Sort {
@@ -174,6 +188,58 @@ pub enum LogicalPlan {
     },
 }
 
+/// Schema of a scan with the given projection, with fields renamed to the
+/// scan alias.
+pub(crate) fn scan_schema(
+    catalog: &dyn Catalog,
+    table: &str,
+    alias: &str,
+    projection: &[usize],
+) -> Result<Arc<Schema>> {
+    let full = catalog.table_schema(table)?;
+    let mut fields = Vec::with_capacity(projection.len());
+    for index in projection {
+        let field = full.field(*index).ok_or_else(|| {
+            Error::Internal(format!(
+                "projection index {index} is out of bounds for table '{table}'"
+            ))
+        })?;
+        fields.push(field.clone().with_relation(alias));
+    }
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+/// Applies an alias relation and optional explicit column names to a schema.
+pub(crate) fn aliased_schema(
+    input: &Schema,
+    alias: &str,
+    columns: &[String],
+) -> Result<Arc<Schema>> {
+    if !columns.is_empty() && columns.len() != input.len() {
+        return Err(Error::semantic(format!(
+            "subquery alias '{alias}' has {} column names but the subquery returns {} columns",
+            columns.len(),
+            input.len()
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut fields = Vec::with_capacity(input.len());
+    for (index, field) in input.fields().iter().enumerate() {
+        let mut renamed = field.clone();
+        renamed.relation = Some(alias.to_string());
+        if let Some(name) = columns.get(index) {
+            if !seen.insert(name.clone()) {
+                return Err(Error::semantic(format!(
+                    "duplicate column name '{name}' in alias list for '{alias}'"
+                )));
+            }
+            renamed.name = name.clone();
+        }
+        fields.push(renamed);
+    }
+    Ok(Arc::new(Schema::new(fields)))
+}
+
 impl LogicalPlan {
     /// Schema produced by this node.
     pub fn schema(&self, catalog: &dyn Catalog) -> Result<Arc<Schema>> {
@@ -184,6 +250,14 @@ impl LogicalPlan {
                 projection,
                 ..
             } => scan_schema(catalog, table, alias, projection),
+            Self::SubqueryAlias {
+                input,
+                alias,
+                columns,
+            } => {
+                let input = input.schema(catalog)?;
+                aliased_schema(&input, alias, columns)
+            }
             Self::Filter { input, .. } => input.schema(catalog),
             Self::Project { input, items } => {
                 let input_schema = input.schema(catalog)?;
@@ -230,7 +304,8 @@ impl LogicalPlan {
     pub fn children(&self) -> Vec<&LogicalPlan> {
         match self {
             Self::Scan { .. } => Vec::new(),
-            Self::Filter { input, .. }
+            Self::SubqueryAlias { input, .. }
+            | Self::Filter { input, .. }
             | Self::Project { input, .. }
             | Self::Aggregate { input, .. }
             | Self::Distinct { input }
@@ -266,6 +341,17 @@ impl LogicalPlan {
                     f,
                     "{indent}Scan table={table} alias={alias} projection={projection:?} filters=[{filters}]"
                 )?;
+            }
+            Self::SubqueryAlias { alias, columns, .. } => {
+                if columns.is_empty() {
+                    writeln!(f, "{indent}SubqueryAlias {alias}")?;
+                } else {
+                    writeln!(
+                        f,
+                        "{indent}SubqueryAlias {alias} columns={}",
+                        columns.join(",")
+                    )?;
+                }
             }
             Self::Filter { predicate, .. } => writeln!(f, "{indent}Filter {predicate}")?,
             Self::Project { items, .. } => {
@@ -349,45 +435,23 @@ impl LogicalPlan {
     }
 }
 
-/// Schema of a scan with the given projection, with fields renamed to the
-/// scan alias.
-pub(crate) fn scan_schema(
-    catalog: &dyn Catalog,
-    table: &str,
-    alias: &str,
-    projection: &[usize],
-) -> Result<Arc<Schema>> {
-    let full = catalog.table_schema(table)?;
-    let mut fields = Vec::with_capacity(projection.len());
-    for index in projection {
-        let field = full.field(*index).ok_or_else(|| {
-            Error::Internal(format!(
-                "projection index {index} is out of bounds for table '{table}'"
-            ))
-        })?;
-        fields.push(field.clone().with_relation(alias));
-    }
-    Ok(Arc::new(Schema::new(fields)))
-}
-
 /// Schema of an aggregate node over `input_schema`.
 fn aggregate_schema(
     input_schema: &Schema,
-    group_by: &[Expr],
+    group_by: &[LogicalExpr],
     aggregates: &[AggregateCall],
 ) -> Result<Arc<Schema>> {
     let mut fields = Vec::with_capacity(group_by.len() + aggregates.len());
     for (index, key) in group_by.iter().enumerate() {
-        let bound = bind(key, input_schema)?;
         fields.push(Field::new(
             format!("__group_{index}"),
-            bound.data_type(),
+            logical_type(key, input_schema)?,
             true,
         ));
     }
     for (index, aggregate) in aggregates.iter().enumerate() {
         let argument_type = match &aggregate.argument {
-            Some(argument) => bind(argument, input_schema)?.data_type(),
+            Some(argument) => logical_type(argument, input_schema)?,
             None => DataType::Null,
         };
         fields.push(Field::new(
@@ -399,89 +463,353 @@ fn aggregate_schema(
     Ok(Arc::new(Schema::new(fields)))
 }
 
-/// Builds the logical plan for a parsed statement.
 /// Schema produced by projecting `items` over `input_schema`.
 fn project_schema(input_schema: &Schema, items: &[ProjectionItem]) -> Result<Arc<Schema>> {
     let mut fields = Vec::with_capacity(items.len());
     for item in items {
-        let bound = bind(&item.expr, input_schema)?;
-        fields.push(Field::new(item.name.clone(), bound.data_type(), true));
+        fields.push(Field::new(
+            item.name.clone(),
+            logical_type(&item.expr, input_schema)?,
+            true,
+        ));
     }
     Ok(Arc::new(Schema::new(fields)))
 }
 
+#[derive(Debug, Clone)]
+struct CteDef {
+    name: String,
+    plan: Arc<LogicalPlan>,
+}
+
+/// Planning context for one query block.
+struct BuildContext<'a> {
+    catalog: &'a dyn Catalog,
+    ctes: Vec<CteDef>,
+    /// Outer query scopes visible to correlated subqueries, nearest first.
+    outer: Vec<Arc<Schema>>,
+}
+
+impl<'a> BuildContext<'a> {
+    fn lookup_cte(&self, name: &str) -> Option<&CteDef> {
+        self.ctes.iter().rev().find(|cte| cte.name == name)
+    }
+
+    fn lower_expr(&self, expr: &Expr, scope: &Schema) -> Result<LogicalExpr> {
+        match expr {
+            Expr::Literal(literal) => Ok(LogicalExpr::Literal(literal.clone())),
+            Expr::Column(column) => {
+                if let Some(relation) = column.relation.as_deref() {
+                    // A range-table alias in an inner scope hides an outer
+                    // alias with the same name, even if the column is missing.
+                    if has_relation(scope, relation) {
+                        let _ = scope.index_of(Some(relation), &column.name)?;
+                        return Ok(LogicalExpr::Column(column.clone()));
+                    }
+                } else if try_resolve(scope, column)?.is_some() {
+                    return Ok(LogicalExpr::Column(column.clone()));
+                }
+                for (index, outer_schema) in self.outer.iter().enumerate() {
+                    let field_index = if let Some(relation) = column.relation.as_deref() {
+                        if has_relation(outer_schema, relation) {
+                            Some(outer_schema.index_of(Some(relation), &column.name)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        try_resolve(outer_schema, column)?
+                    };
+                    if let Some(field_index) = field_index {
+                        let field = outer_schema.field(field_index).ok_or_else(|| {
+                            Error::Internal(format!(
+                                "column index {field_index} is not in the outer scope"
+                            ))
+                        })?;
+                        return Ok(LogicalExpr::OuterColumn {
+                            levels_up: index + 1,
+                            column: column.clone(),
+                            data_type: field.data_type,
+                        });
+                    }
+                }
+                match scope.index_of(column.relation.as_deref(), &column.name) {
+                    Err(error) => Err(error),
+                    Ok(_) => Err(Error::Internal(
+                        "column resolution lost its target".to_string(),
+                    )),
+                }
+            }
+            Expr::Wildcard => Ok(LogicalExpr::Wildcard),
+            Expr::Unary { op, expr } => Ok(LogicalExpr::Unary {
+                op: *op,
+                expr: Box::new(self.lower_expr(expr, scope)?),
+            }),
+            Expr::Binary { op, left, right } => Ok(LogicalExpr::Binary {
+                op: *op,
+                left: Box::new(self.lower_expr(left, scope)?),
+                right: Box::new(self.lower_expr(right, scope)?),
+            }),
+            Expr::IsNull { expr, negated } => Ok(LogicalExpr::IsNull {
+                expr: Box::new(self.lower_expr(expr, scope)?),
+                negated: *negated,
+            }),
+            Expr::Cast { expr, target } => Ok(LogicalExpr::Cast {
+                expr: Box::new(self.lower_expr(expr, scope)?),
+                target: *target,
+            }),
+            Expr::Function { name, args } => {
+                let mut lowered = Vec::with_capacity(args.len());
+                for arg in args {
+                    lowered.push(self.lower_expr(arg, scope)?);
+                }
+                Ok(LogicalExpr::Function {
+                    name: name.clone(),
+                    args: lowered,
+                })
+            }
+            Expr::ScalarSubquery { query } => {
+                let plan = self.lower_subquery(query, scope)?;
+                let schema = plan.schema(self.catalog)?;
+                if schema.len() != 1 {
+                    return Err(Error::semantic(format!(
+                        "scalar subquery must return exactly one column, found {}",
+                        schema.len()
+                    )));
+                }
+                let data_type = schema
+                    .field(0)
+                    .map(|field| field.data_type)
+                    .ok_or_else(|| Error::Internal("subquery column is missing".to_string()))?;
+                Ok(LogicalExpr::ScalarSubquery {
+                    plan: Box::new(plan),
+                    data_type,
+                })
+            }
+            Expr::InSubquery {
+                expr,
+                query,
+                negated,
+            } => {
+                let left = self.lower_expr(expr, scope)?;
+                let plan = self.lower_subquery(query, scope)?;
+                let schema = plan.schema(self.catalog)?;
+                if schema.len() != 1 {
+                    return Err(Error::semantic(format!(
+                        "IN subquery must return exactly one column, found {}",
+                        schema.len()
+                    )));
+                }
+                let value_type = schema
+                    .field(0)
+                    .map(|field| field.data_type)
+                    .ok_or_else(|| Error::Internal("subquery column is missing".to_string()))?;
+                Ok(LogicalExpr::InSubquery {
+                    expr: Box::new(left),
+                    plan: Box::new(plan),
+                    negated: *negated,
+                    value_type,
+                })
+            }
+            Expr::Exists { query } => {
+                let plan = self.lower_subquery(query, scope)?;
+                Ok(LogicalExpr::Exists {
+                    plan: Box::new(plan),
+                })
+            }
+        }
+    }
+
+    fn lower_subquery(&self, query: &Select, scope: &Schema) -> Result<LogicalPlan> {
+        let mut outer = Vec::with_capacity(1 + self.outer.len());
+        outer.push(Arc::new(scope.clone()));
+        outer.extend(self.outer.iter().cloned());
+        build_select_internal(query, self.catalog, &self.ctes, &outer)
+    }
+
+    fn build_table_ref(&self, table: &TableRef) -> Result<(LogicalPlan, Arc<Schema>)> {
+        match table {
+            TableRef::Table { name, alias } => {
+                if let Some(cte) = self.lookup_cte(name) {
+                    let alias = alias.clone().unwrap_or_else(|| name.clone());
+                    let plan = LogicalPlan::SubqueryAlias {
+                        input: Box::new((*cte.plan).clone()),
+                        alias,
+                        columns: Vec::new(),
+                    };
+                    let schema = plan.schema(self.catalog)?;
+                    return Ok((plan, schema));
+                }
+                let alias = alias.clone().unwrap_or_else(|| name.clone());
+                let full = self.catalog.table_schema(name)?;
+                let plan = LogicalPlan::Scan {
+                    table: name.clone(),
+                    alias: alias.clone(),
+                    projection: (0..full.len()).collect(),
+                    filters: Vec::new(),
+                };
+                let schema = plan.schema(self.catalog)?;
+                Ok((plan, schema))
+            }
+            TableRef::Subquery {
+                query,
+                alias,
+                columns,
+            } => {
+                // Derived tables are not lateral, so they do not see outer
+                // query scopes. They do see the CTE scope in effect.
+                let body = build_select_internal(query, self.catalog, &self.ctes, &[])?;
+                let plan = LogicalPlan::SubqueryAlias {
+                    input: Box::new(body),
+                    alias: alias.clone(),
+                    columns: columns.clone(),
+                };
+                let schema = plan.schema(self.catalog)?;
+                Ok((plan, schema))
+            }
+        }
+    }
+}
+
+fn has_relation(schema: &Schema, relation: &str) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| field.relation.as_deref() == Some(relation))
+}
+
+fn try_resolve(schema: &Schema, column: &ColumnRef) -> Result<Option<usize>> {
+    let matches = schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            field.name == column.name
+                && column
+                    .relation
+                    .as_deref()
+                    .is_none_or(|relation| field.relation.as_deref() == Some(relation))
+        })
+        .count();
+    if matches == 0 {
+        Ok(None)
+    } else {
+        schema
+            .index_of(column.relation.as_deref(), &column.name)
+            .map(Some)
+    }
+}
+
+/// Builds the logical plan for a parsed statement.
 pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
-    let (mut plan, scope) = build_from(select, catalog)?;
+    build_select_internal(select, catalog, &[], &[])
+}
+
+fn build_select_internal(
+    select: &Select,
+    catalog: &dyn Catalog,
+    parent_ctes: &[CteDef],
+    outer_scopes: &[Arc<Schema>],
+) -> Result<LogicalPlan> {
+    let mut ctes = parent_ctes.to_vec();
+    let mut local_names = HashSet::new();
+    for cte in &select.ctes {
+        if !local_names.insert(cte.name.clone()) {
+            return Err(Error::semantic(format!(
+                "duplicate CTE name '{}'",
+                cte.name
+            )));
+        }
+        let body = build_select_internal(&cte.query, catalog, &ctes, &[])?;
+        let wrapped = LogicalPlan::SubqueryAlias {
+            input: Box::new(body),
+            alias: cte.name.clone(),
+            columns: cte.columns.clone(),
+        };
+        // Validate the definition even when the CTE is never referenced.
+        let _ = wrapped.schema(catalog)?;
+        ctes.push(CteDef {
+            name: cte.name.clone(),
+            plan: Arc::new(wrapped),
+        });
+    }
+    let ctx = BuildContext {
+        catalog,
+        ctes,
+        outer: outer_scopes.to_vec(),
+    };
+
+    let (mut plan, scope) = build_from(select, &ctx)?;
 
     if let Some(selection) = &select.selection {
-        let bound = bind(selection, &scope)?;
-        if bound.data_type() != DataType::Boolean {
+        let predicate = ctx.lower_expr(selection, &scope)?;
+        let data_type = logical_type(&predicate, &scope)?;
+        if data_type != DataType::Boolean {
             return Err(Error::type_error(format!(
-                "WHERE expects a boolean predicate, found {}",
-                bound.data_type()
+                "WHERE expects a boolean predicate, found {data_type}"
             )));
         }
         plan = LogicalPlan::Filter {
             input: Box::new(plan),
-            predicate: selection.clone(),
+            predicate,
         };
     }
 
-    let items = expand_projection(&select.projection, &scope)?;
+    let items = lower_projection(&select.projection, &scope, &ctx)?;
     let ordinal_items = items.clone();
 
-    let has_aggregates = !select.group_by.is_empty()
-        || select.having.is_some()
-        || items.iter().any(|item| contains_aggregate(&item.expr))
-        || select
-            .order_by
-            .iter()
-            .any(|order_by| contains_aggregate(&order_by.expr));
+    let mut group_by = Vec::with_capacity(select.group_by.len());
+    for key in &select.group_by {
+        let lowered = ctx.lower_expr(key, &scope)?;
+        if contains_aggregate(&lowered) {
+            return Err(Error::semantic(
+                "aggregate functions are not allowed in GROUP BY".to_string(),
+            ));
+        }
+        let _ = logical_type(&lowered, &scope)?;
+        group_by.push(lowered);
+    }
+
+    let having = match &select.having {
+        Some(having) => Some(ctx.lower_expr(having, &scope)?),
+        None => None,
+    };
+
+    let items_have_aggregate = items.iter().any(|item| contains_aggregate(&item.expr));
+    let having_has_aggregate = having.as_ref().is_some_and(contains_aggregate);
+    let order_has_aggregate = select
+        .order_by
+        .iter()
+        .any(|order_by| parser_contains_aggregate(&order_by.expr));
+    let has_aggregates =
+        !group_by.is_empty() || having.is_some() || items_have_aggregate || order_has_aggregate;
 
     if select.having.is_some()
-        && select.group_by.is_empty()
-        && !select.having.as_ref().is_some_and(contains_aggregate)
-        && !items.iter().any(|item| contains_aggregate(&item.expr))
-        && !select
-            .order_by
-            .iter()
-            .any(|order_by| contains_aggregate(&order_by.expr))
+        && group_by.is_empty()
+        && !having_has_aggregate
+        && !items_have_aggregate
+        && !order_has_aggregate
     {
         return Err(Error::semantic(
             "HAVING requires GROUP BY or an aggregate function".to_string(),
         ));
     }
 
-    // Build the input of the projection and remember the schema that hidden
-    // ORDER BY keys resolve against.
     let (input_plan, hidden_context, visible_items) = if has_aggregates {
-        for key in &select.group_by {
-            if contains_aggregate(key) {
-                return Err(Error::semantic(
-                    "aggregate functions are not allowed in GROUP BY".to_string(),
-                ));
-            }
-            bind(key, &scope)?;
-        }
-
-        // Aggregates may be referenced from the select list, HAVING or
-        // ORDER BY; collect them all before rewriting.
         let mut aggregates = Vec::new();
         for item in &items {
             collect_aggregates(&item.expr, &mut aggregates)?;
         }
-        if let Some(having) = &select.having {
+        if let Some(having) = &having {
             collect_aggregates(having, &mut aggregates)?;
         }
         for order_by in &select.order_by {
-            collect_aggregates(&order_by.expr, &mut aggregates)?;
+            collect_parser_aggregates(&order_by.expr, &ctx, &scope, &mut aggregates)?;
         }
-        let aggregate_schema = aggregate_schema(&scope, &select.group_by, &aggregates)?;
+        let aggregate_schema = aggregate_schema(&scope, &group_by, &aggregates)?;
 
         let mut rewritten = Vec::with_capacity(items.len());
         for item in items {
-            let expr = rewrite_aggregate_expr(&item.expr, &select.group_by, &aggregates)?;
-            bind(&expr, &aggregate_schema)?;
+            let expr = rewrite_aggregate_expr(&item.expr, &group_by, &aggregates, &scope)?;
+            let _ = logical_type(&expr, &aggregate_schema)?;
             rewritten.push(ProjectionItem {
                 expr,
                 name: item.name,
@@ -490,17 +818,16 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
 
         let aggregate = LogicalPlan::Aggregate {
             input: Box::new(plan),
-            group_by: select.group_by.clone(),
+            group_by: group_by.clone(),
             aggregates: aggregates.clone(),
         };
-        let aggregate_plan = match &select.having {
+        let aggregate_plan = match &having {
             Some(having) => {
-                let predicate = rewrite_aggregate_expr(having, &select.group_by, &aggregates)?;
-                let bound = bind(&predicate, &aggregate_schema)?;
-                if bound.data_type() != DataType::Boolean {
+                let predicate = rewrite_aggregate_expr(having, &group_by, &aggregates, &scope)?;
+                let data_type = logical_type(&predicate, &aggregate_schema)?;
+                if data_type != DataType::Boolean {
                     return Err(Error::type_error(format!(
-                        "HAVING expects a boolean predicate, found {}",
-                        bound.data_type()
+                        "HAVING expects a boolean predicate, found {data_type}"
                     )));
                 }
                 LogicalPlan::Filter {
@@ -514,21 +841,20 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
         (
             aggregate_plan,
             HiddenContext::Aggregate {
-                group_by: select.group_by.clone(),
+                group_by: group_by.clone(),
                 aggregates,
                 schema: aggregate_schema,
+                scope: Arc::clone(&scope),
             },
             rewritten,
         )
     } else {
         for item in &items {
-            bind(&item.expr, &scope)?;
+            let _ = logical_type(&item.expr, &scope)?;
         }
         (plan, HiddenContext::Scope(Arc::clone(&scope)), items)
     };
 
-    // Resolve ORDER BY. Keys that need columns outside the select list become
-    // hidden projection items that the sort drops again.
     let visible_schema = project_schema(hidden_context.input_schema(), &visible_items)?;
     let mut all_items = visible_items;
     let mut keys = Vec::with_capacity(select.order_by.len());
@@ -540,6 +866,8 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
             &visible_schema,
             &hidden_context,
             select.distinct,
+            &ctx,
+            &scope,
         )?;
         let key = match resolved {
             ResolvedKey::Ordinal(index) => OrderKey::Ordinal(index),
@@ -589,33 +917,46 @@ pub fn build(select: &Select, catalog: &dyn Catalog) -> Result<LogicalPlan> {
     Ok(plan)
 }
 
-fn build_from(select: &Select, catalog: &dyn Catalog) -> Result<(LogicalPlan, Arc<Schema>)> {
-    let from = &select.from;
-    let alias = from.alias.clone().unwrap_or_else(|| from.name.clone());
-    let full = catalog.table_schema(&from.name)?;
-    let mut plan = LogicalPlan::Scan {
-        table: from.name.clone(),
-        alias: alias.clone(),
-        projection: (0..full.len()).collect(),
-        filters: Vec::new(),
-    };
-    let mut schema = plan.schema(catalog)?;
+fn lower_projection(
+    projection: &[SelectItem],
+    scope: &Schema,
+    ctx: &BuildContext<'_>,
+) -> Result<Vec<ProjectionItem>> {
+    let mut expanded = Vec::new();
+    for item in projection {
+        if item.expr == Expr::Wildcard {
+            if item.alias.is_some() {
+                return Err(Error::semantic("'*' cannot have an alias".to_string()));
+            }
+            for field in scope.fields() {
+                expanded.push(ProjectionItem {
+                    expr: LogicalExpr::Column(ColumnRef {
+                        relation: field.relation.clone(),
+                        name: field.name.clone(),
+                    }),
+                    name: field.name.clone(),
+                });
+            }
+        } else {
+            let expr = ctx.lower_expr(&item.expr, scope)?;
+            let name = item.alias.clone().unwrap_or_else(|| item.expr.label());
+            expanded.push(ProjectionItem { expr, name });
+        }
+    }
+    if expanded.is_empty() {
+        return Err(Error::semantic("the select list is empty".to_string()));
+    }
+    Ok(expanded)
+}
+
+fn build_from(select: &Select, ctx: &BuildContext<'_>) -> Result<(LogicalPlan, Arc<Schema>)> {
+    let (mut plan, mut schema) = ctx.build_table_ref(&select.from)?;
 
     for join in &select.joins {
-        let right_alias = join
-            .table
-            .alias
-            .clone()
-            .unwrap_or_else(|| join.table.name.clone());
-        let right_full = catalog.table_schema(&join.table.name)?;
-        let right = LogicalPlan::Scan {
-            table: join.table.name.clone(),
-            alias: right_alias,
-            projection: (0..right_full.len()).collect(),
-            filters: Vec::new(),
-        };
-        let right_schema = right.schema(catalog)?;
-        let (left_keys, right_keys, filters) = extract_join_keys(&join.on, &schema, &right_schema)?;
+        let (right, right_schema) = ctx.build_table_ref(&join.table)?;
+        let combined_scope = schema.concat(&right_schema);
+        let on = ctx.lower_expr(&join.on, &combined_scope)?;
+        let (left_keys, right_keys, filters) = extract_join_keys(&on, &schema, &right_schema)?;
         let combined = match join.join_type {
             JoinType::Inner => schema.concat(&right_schema),
             JoinType::Left => schema.concat(&right_schema.nullable_all()),
@@ -636,47 +977,14 @@ fn build_from(select: &Select, catalog: &dyn Catalog) -> Result<(LogicalPlan, Ar
     Ok((plan, schema))
 }
 
-fn expand_projection(
-    items: &[sqlson_parser::SelectItem],
-    scope: &Schema,
-) -> Result<Vec<ProjectionItem>> {
-    let mut expanded = Vec::new();
-    for item in items {
-        if item.expr == Expr::Wildcard {
-            if item.alias.is_some() {
-                return Err(Error::semantic("'*' cannot have an alias".to_string()));
-            }
-            for field in scope.fields() {
-                expanded.push(ProjectionItem {
-                    expr: Expr::Column(ColumnRef {
-                        relation: field.relation.clone(),
-                        name: field.name.clone(),
-                    }),
-                    name: field.name.clone(),
-                });
-            }
-        } else {
-            let name = item.alias.clone().unwrap_or_else(|| item.expr.label());
-            expanded.push(ProjectionItem {
-                expr: item.expr.clone(),
-                name,
-            });
-        }
-    }
-    if expanded.is_empty() {
-        return Err(Error::semantic("the select list is empty".to_string()));
-    }
-    Ok(expanded)
-}
-
 /// How a resolved `ORDER BY` key addresses the rows being sorted.
 enum ResolvedKey {
     /// Position in the select list, zero based.
     Ordinal(usize),
     /// Expression over output columns.
-    Expression(Expr),
+    Expression(LogicalExpr),
     /// Expression over input columns, materialized as a hidden sort column.
-    Hidden(Expr),
+    Hidden(LogicalExpr),
 }
 
 /// The schema hidden `ORDER BY` keys resolve against.
@@ -686,11 +994,13 @@ enum HiddenContext {
     /// Grouped query: keys are rewritten against the aggregate schema first.
     Aggregate {
         /// Grouping expressions.
-        group_by: Vec<Expr>,
+        group_by: Vec<LogicalExpr>,
         /// Aggregate calls collected from the whole query.
         aggregates: Vec<AggregateCall>,
         /// Output schema of the aggregate node.
         schema: Arc<Schema>,
+        /// FROM scope used for aggregate rewriting.
+        scope: Arc<Schema>,
     },
 }
 
@@ -709,8 +1019,10 @@ fn resolve_order_key(
     visible_schema: &Schema,
     hidden: &HiddenContext,
     distinct: bool,
+    ctx: &BuildContext<'_>,
+    scope: &Schema,
 ) -> Result<ResolvedKey> {
-    if let Expr::Literal(sqlson_parser::Literal::Int64(ordinal)) = &order_by.expr {
+    if let Expr::Literal(Literal::Int64(ordinal)) = &order_by.expr {
         let index = usize::try_from(*ordinal)
             .ok()
             .and_then(|value| value.checked_sub(1))
@@ -724,12 +1036,20 @@ fn resolve_order_key(
         return Ok(ResolvedKey::Ordinal(index));
     }
 
-    if let Some(index) = items.iter().position(|item| item.expr == order_by.expr) {
-        return Ok(ResolvedKey::Ordinal(index));
-    }
+    let lowered_input = match ctx.lower_expr(&order_by.expr, scope) {
+        Ok(expr) => {
+            if let Some(index) = items.iter().position(|item| item.expr == expr) {
+                return Ok(ResolvedKey::Ordinal(index));
+            }
+            Some(expr)
+        }
+        Err(_) => None,
+    };
 
-    if bind(&order_by.expr, visible_schema).is_ok() {
-        return Ok(ResolvedKey::Expression(order_by.expr.clone()));
+    if let Ok(lowered_visible) = ctx.lower_expr(&order_by.expr, visible_schema) {
+        if logical_type(&lowered_visible, visible_schema).is_ok() {
+            return Ok(ResolvedKey::Expression(lowered_visible));
+        }
     }
 
     if distinct {
@@ -740,14 +1060,30 @@ fn resolve_order_key(
     }
 
     let expr = match hidden {
-        HiddenContext::Scope(_) => order_by.expr.clone(),
+        HiddenContext::Scope(_) => lowered_input.ok_or_else(|| {
+            Error::unsupported(
+                "ORDER BY must reference an output column, an output alias, an ordinal, \
+                 or an expression over the query inputs"
+                    .to_string(),
+            )
+        })?,
         HiddenContext::Aggregate {
             group_by,
             aggregates,
+            scope: aggregate_scope,
             ..
-        } => rewrite_aggregate_expr(&order_by.expr, group_by, aggregates)?,
+        } => {
+            let base = lowered_input.ok_or_else(|| {
+                Error::unsupported(
+                    "ORDER BY must reference an output column, an output alias, an ordinal, \
+                     or an expression over the query inputs"
+                        .to_string(),
+                )
+            })?;
+            rewrite_aggregate_expr(&base, group_by, aggregates, aggregate_scope)?
+        }
     };
-    bind(&expr, hidden.input_schema()).map_err(|error| {
+    logical_type(&expr, hidden.input_schema()).map_err(|error| {
         Error::unsupported(format!(
             "ORDER BY must reference an output column, an output alias, an ordinal, \
              or an expression over the query inputs: {error}"
@@ -757,17 +1093,17 @@ fn resolve_order_key(
 }
 
 fn extract_join_keys(
-    on: &Expr,
+    on: &LogicalExpr,
     left: &Schema,
     right: &Schema,
-) -> Result<(Vec<Expr>, Vec<Expr>, Vec<Expr>)> {
+) -> Result<(Vec<LogicalExpr>, Vec<LogicalExpr>, Vec<LogicalExpr>)> {
     let combined = left.concat(&right.nullable_all());
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
     let mut filters = Vec::new();
 
     for conjunct in split_conjuncts(on) {
-        if let Expr::Binary {
+        if let LogicalExpr::Binary {
             op: BinaryOp::Eq,
             left: left_expr,
             right: right_expr,
@@ -796,9 +1132,9 @@ fn extract_join_keys(
     }
 
     for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
-        let left_type = bind(left_key, left)?.data_type();
-        let right_type = bind(right_key, right)?.data_type();
-        if !comparable(left_type, right_type) {
+        let left_type = logical_type(left_key, left)?;
+        let right_type = logical_type(right_key, right)?;
+        if !crate::expr::comparable(left_type, right_type) {
             return Err(Error::type_error(format!(
                 "join keys have incomparable types {left_type} and {right_type}"
             )));
@@ -818,7 +1154,7 @@ pub(crate) enum Side {
 
 /// Classifies an expression by the join input it reads from.
 pub(crate) fn side_use(
-    expr: &Expr,
+    expr: &LogicalExpr,
     left: &Schema,
     right: &Schema,
     combined: &Schema,
@@ -858,132 +1194,646 @@ pub(crate) fn side_use(
     })
 }
 
-fn collect_columns(expr: &Expr) -> Vec<&ColumnRef> {
+/// Collects columns of the current query scope referenced by `expr`,
+/// including columns referenced from inside nested subqueries.
+fn collect_columns(expr: &LogicalExpr) -> Vec<ColumnRef> {
     let mut columns = Vec::new();
-    collect_columns_into(expr, &mut columns);
+    collect_current_expr_columns(expr, &mut columns);
     columns
 }
 
-fn collect_columns_into<'a>(expr: &'a Expr, columns: &mut Vec<&'a ColumnRef>) {
+fn collect_current_expr_columns(expr: &LogicalExpr, columns: &mut Vec<ColumnRef>) {
     match expr {
-        Expr::Column(column) => columns.push(column),
-        Expr::Literal(_) | Expr::Wildcard => {}
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => {
-            collect_columns_into(expr, columns);
+        LogicalExpr::Column(column) => columns.push(column.clone()),
+        LogicalExpr::OuterColumn { .. } => {}
+        LogicalExpr::Literal(_) | LogicalExpr::Wildcard => {}
+        LogicalExpr::Unary { expr, .. }
+        | LogicalExpr::IsNull { expr, .. }
+        | LogicalExpr::Cast { expr, .. } => collect_current_expr_columns(expr, columns),
+        LogicalExpr::Binary { left, right, .. } => {
+            collect_current_expr_columns(left, columns);
+            collect_current_expr_columns(right, columns);
         }
-        Expr::Cast { expr, .. } => collect_columns_into(expr, columns),
-        Expr::Binary { left, right, .. } => {
-            collect_columns_into(left, columns);
-            collect_columns_into(right, columns);
-        }
-        Expr::Function { args, .. } => {
+        LogicalExpr::Function { args, .. } => {
             for arg in args {
-                collect_columns_into(arg, columns);
+                collect_current_expr_columns(arg, columns);
             }
         }
+        LogicalExpr::ScalarSubquery { plan, .. } | LogicalExpr::Exists { plan } => {
+            collect_plan_parent_columns(plan, 0, columns);
+        }
+        LogicalExpr::InSubquery { expr, plan, .. } => {
+            collect_current_expr_columns(expr, columns);
+            collect_plan_parent_columns(plan, 0, columns);
+        }
     }
 }
 
-fn contains_aggregate(expr: &Expr) -> bool {
+fn collect_plan_parent_columns(
+    plan: &LogicalPlan,
+    block_depth: usize,
+    columns: &mut Vec<ColumnRef>,
+) {
+    match plan {
+        LogicalPlan::Scan { filters, .. } => {
+            for filter in filters {
+                collect_subquery_expr_columns(filter, block_depth, columns);
+            }
+        }
+        LogicalPlan::SubqueryAlias { .. } => {
+            // Derived tables and CTE bodies cannot correlate with this scope.
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            collect_subquery_expr_columns(predicate, block_depth, columns);
+            collect_plan_parent_columns(input, block_depth, columns);
+        }
+        LogicalPlan::Project { input, items } => {
+            for item in items {
+                collect_subquery_expr_columns(&item.expr, block_depth, columns);
+            }
+            collect_plan_parent_columns(input, block_depth, columns);
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggregates,
+        } => {
+            for key in group_by {
+                collect_subquery_expr_columns(key, block_depth, columns);
+            }
+            for aggregate in aggregates {
+                if let Some(argument) = &aggregate.argument {
+                    collect_subquery_expr_columns(argument, block_depth, columns);
+                }
+            }
+            collect_plan_parent_columns(input, block_depth, columns);
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            filters,
+            ..
+        } => {
+            for key in left_keys.iter().chain(right_keys) {
+                collect_subquery_expr_columns(key, block_depth, columns);
+            }
+            for filter in filters {
+                collect_subquery_expr_columns(filter, block_depth, columns);
+            }
+            collect_plan_parent_columns(left, block_depth, columns);
+            collect_plan_parent_columns(right, block_depth, columns);
+        }
+        LogicalPlan::Sort { input, keys, .. } => {
+            for key in keys {
+                if let OrderKey::Expression(expr) = &key.key {
+                    collect_subquery_expr_columns(expr, block_depth, columns);
+                }
+            }
+            collect_plan_parent_columns(input, block_depth, columns);
+        }
+        LogicalPlan::Distinct { input } | LogicalPlan::Limit { input, .. } => {
+            collect_plan_parent_columns(input, block_depth, columns);
+        }
+    }
+}
+
+fn collect_subquery_expr_columns(
+    expr: &LogicalExpr,
+    block_depth: usize,
+    columns: &mut Vec<ColumnRef>,
+) {
     match expr {
-        Expr::Function { name, args } => {
+        LogicalExpr::OuterColumn {
+            levels_up, column, ..
+        } => {
+            if *levels_up == block_depth + 1 {
+                columns.push(column.clone());
+            }
+        }
+        LogicalExpr::Column(_) => {}
+        LogicalExpr::Literal(_) | LogicalExpr::Wildcard => {}
+        LogicalExpr::Unary { expr, .. }
+        | LogicalExpr::IsNull { expr, .. }
+        | LogicalExpr::Cast { expr, .. } => {
+            collect_subquery_expr_columns(expr, block_depth, columns);
+        }
+        LogicalExpr::Binary { left, right, .. } => {
+            collect_subquery_expr_columns(left, block_depth, columns);
+            collect_subquery_expr_columns(right, block_depth, columns);
+        }
+        LogicalExpr::Function { args, .. } => {
+            for arg in args {
+                collect_subquery_expr_columns(arg, block_depth, columns);
+            }
+        }
+        LogicalExpr::ScalarSubquery { plan, .. } | LogicalExpr::Exists { plan } => {
+            collect_plan_parent_columns(plan, block_depth + 1, columns);
+        }
+        LogicalExpr::InSubquery { expr, plan, .. } => {
+            collect_subquery_expr_columns(expr, block_depth, columns);
+            collect_plan_parent_columns(plan, block_depth + 1, columns);
+        }
+    }
+}
+
+fn contains_aggregate(expr: &LogicalExpr) -> bool {
+    match expr {
+        LogicalExpr::Function { name, args } => {
             is_aggregate_name(name) || args.iter().any(contains_aggregate)
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            contains_aggregate(expr)
+        LogicalExpr::Unary { expr, .. }
+        | LogicalExpr::IsNull { expr, .. }
+        | LogicalExpr::Cast { expr, .. } => contains_aggregate(expr),
+        LogicalExpr::Binary { left, right, .. } => {
+            contains_aggregate(left) || contains_aggregate(right)
         }
-        Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
-        Expr::Literal(_) | Expr::Column(_) | Expr::Wildcard => false,
+        LogicalExpr::InSubquery { expr, .. } => contains_aggregate(expr),
+        LogicalExpr::Literal(_)
+        | LogicalExpr::Column(_)
+        | LogicalExpr::OuterColumn { .. }
+        | LogicalExpr::Wildcard
+        | LogicalExpr::ScalarSubquery { .. }
+        | LogicalExpr::Exists { .. } => false,
     }
 }
 
-fn collect_aggregates(expr: &Expr, aggregates: &mut Vec<AggregateCall>) -> Result<()> {
+fn parser_contains_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Function { name, args } if is_aggregate_name(name) => {
+        Expr::Function { name, args } => {
+            is_aggregate_name(name) || args.iter().any(parser_contains_aggregate)
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            parser_contains_aggregate(expr)
+        }
+        Expr::Binary { left, right, .. } => {
+            parser_contains_aggregate(left) || parser_contains_aggregate(right)
+        }
+        Expr::InSubquery { expr, .. } => parser_contains_aggregate(expr),
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::Wildcard
+        | Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. } => false,
+    }
+}
+
+fn collect_aggregates(expr: &LogicalExpr, aggregates: &mut Vec<AggregateCall>) -> Result<()> {
+    match expr {
+        LogicalExpr::Function { name, args } if is_aggregate_name(name) => {
             let call = AggregateCall::from_expr(expr)?;
             if !aggregates.contains(&call) {
                 aggregates.push(call);
             }
             Ok(())
         }
-        Expr::Function { args, .. } => {
+        LogicalExpr::Function { args, .. } => {
             for arg in args {
                 collect_aggregates(arg, aggregates)?;
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            collect_aggregates(expr, aggregates)
-        }
-        Expr::Binary { left, right, .. } => {
+        LogicalExpr::Unary { expr, .. }
+        | LogicalExpr::IsNull { expr, .. }
+        | LogicalExpr::Cast { expr, .. } => collect_aggregates(expr, aggregates),
+        LogicalExpr::Binary { left, right, .. } => {
             collect_aggregates(left, aggregates)?;
             collect_aggregates(right, aggregates)
         }
-        Expr::Literal(_) | Expr::Column(_) | Expr::Wildcard => Ok(()),
+        LogicalExpr::InSubquery { expr, .. } => collect_aggregates(expr, aggregates),
+        LogicalExpr::Literal(_)
+        | LogicalExpr::Column(_)
+        | LogicalExpr::OuterColumn { .. }
+        | LogicalExpr::Wildcard
+        | LogicalExpr::ScalarSubquery { .. }
+        | LogicalExpr::Exists { .. } => Ok(()),
+    }
+}
+
+fn collect_parser_aggregates(
+    expr: &Expr,
+    ctx: &BuildContext<'_>,
+    scope: &Schema,
+    aggregates: &mut Vec<AggregateCall>,
+) -> Result<()> {
+    match expr {
+        Expr::Function { name, args } if is_aggregate_name(name) => {
+            let lowered = ctx.lower_expr(expr, scope)?;
+            collect_aggregates(&lowered, aggregates)
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_parser_aggregates(arg, ctx, scope, aggregates)?;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            collect_parser_aggregates(expr, ctx, scope, aggregates)
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_parser_aggregates(left, ctx, scope, aggregates)?;
+            collect_parser_aggregates(right, ctx, scope, aggregates)
+        }
+        Expr::InSubquery { expr, .. } => collect_parser_aggregates(expr, ctx, scope, aggregates),
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::Wildcard
+        | Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. } => Ok(()),
+    }
+}
+
+fn find_group_index(expr: &LogicalExpr, group_by: &[LogicalExpr], scope: &Schema) -> Option<usize> {
+    if let Some(index) = group_by.iter().position(|key| key == expr) {
+        return Some(index);
+    }
+    if let LogicalExpr::Column(column) = expr {
+        let target = scope
+            .index_of(column.relation.as_deref(), &column.name)
+            .ok()?;
+        group_by.iter().position(|key| match key {
+            LogicalExpr::Column(candidate) => {
+                scope
+                    .index_of(candidate.relation.as_deref(), &candidate.name)
+                    .ok()
+                    == Some(target)
+            }
+            _ => false,
+        })
+    } else {
+        None
     }
 }
 
 fn rewrite_aggregate_expr(
-    expr: &Expr,
-    group_by: &[Expr],
+    expr: &LogicalExpr,
+    group_by: &[LogicalExpr],
     aggregates: &[AggregateCall],
-) -> Result<Expr> {
-    if let Some(index) = group_by.iter().position(|key| key == expr) {
-        return Ok(Expr::Column(ColumnRef {
+    scope: &Schema,
+) -> Result<LogicalExpr> {
+    if let Some(index) = find_group_index(expr, group_by, scope) {
+        return Ok(LogicalExpr::Column(ColumnRef {
             relation: None,
             name: format!("__group_{index}"),
         }));
     }
     match expr {
-        Expr::Function { name, .. } if is_aggregate_name(name) => {
+        LogicalExpr::Function { name, .. } if is_aggregate_name(name) => {
             let call = AggregateCall::from_expr(expr)?;
             let index = aggregates
                 .iter()
                 .position(|candidate| *candidate == call)
                 .ok_or_else(|| Error::Internal("aggregate call was not collected".to_string()))?;
-            Ok(Expr::Column(ColumnRef {
+            Ok(LogicalExpr::Column(ColumnRef {
                 relation: None,
                 name: format!("__agg_{index}"),
             }))
         }
-        Expr::Column(column) => Err(Error::semantic(format!(
+        LogicalExpr::Column(column) => Err(Error::semantic(format!(
             "column '{column}' must appear in GROUP BY or be used in an aggregate function"
         ))),
-        Expr::Wildcard => Err(Error::semantic(
+        LogicalExpr::Wildcard => Err(Error::semantic(
             "'*' is not allowed in a grouped select list".to_string(),
         )),
-        Expr::Literal(_) => Ok(expr.clone()),
-        Expr::Cast { expr, target } => Ok(Expr::Cast {
-            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates)?),
+        LogicalExpr::Literal(_) | LogicalExpr::OuterColumn { .. } => Ok(expr.clone()),
+        LogicalExpr::Cast { expr, target } => Ok(LogicalExpr::Cast {
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
             target: *target,
         }),
-        Expr::Unary { op, expr } => Ok(Expr::Unary {
+        LogicalExpr::Unary { op, expr } => Ok(LogicalExpr::Unary {
             op: *op,
-            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates)?),
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
         }),
-        Expr::Binary { op, left, right } => Ok(Expr::Binary {
+        LogicalExpr::Binary { op, left, right } => Ok(LogicalExpr::Binary {
             op: *op,
-            left: Box::new(rewrite_aggregate_expr(left, group_by, aggregates)?),
-            right: Box::new(rewrite_aggregate_expr(right, group_by, aggregates)?),
+            left: Box::new(rewrite_aggregate_expr(left, group_by, aggregates, scope)?),
+            right: Box::new(rewrite_aggregate_expr(right, group_by, aggregates, scope)?),
         }),
-        Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
-            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates)?),
+        LogicalExpr::IsNull { expr, negated } => Ok(LogicalExpr::IsNull {
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
             negated: *negated,
         }),
-        Expr::Function { name, args } => Ok(Expr::Function {
+        LogicalExpr::Function { name, args } => Ok(LogicalExpr::Function {
             name: name.clone(),
             args: args
                 .iter()
-                .map(|arg| rewrite_aggregate_expr(arg, group_by, aggregates))
+                .map(|arg| rewrite_aggregate_expr(arg, group_by, aggregates, scope))
                 .collect::<Result<Vec<_>>>()?,
+        }),
+        LogicalExpr::ScalarSubquery { plan, data_type } => {
+            let plan = rewrite_outer_plan((**plan).clone(), group_by, aggregates, scope, 0)?;
+            Ok(LogicalExpr::ScalarSubquery {
+                plan: Box::new(plan),
+                data_type: *data_type,
+            })
+        }
+        LogicalExpr::Exists { plan } => {
+            let plan = rewrite_outer_plan((**plan).clone(), group_by, aggregates, scope, 0)?;
+            Ok(LogicalExpr::Exists {
+                plan: Box::new(plan),
+            })
+        }
+        LogicalExpr::InSubquery {
+            expr,
+            plan,
+            negated,
+            value_type,
+        } => {
+            let expr = rewrite_aggregate_expr(expr, group_by, aggregates, scope)?;
+            let plan = rewrite_outer_plan((**plan).clone(), group_by, aggregates, scope, 0)?;
+            Ok(LogicalExpr::InSubquery {
+                expr: Box::new(expr),
+                plan: Box::new(plan),
+                negated: *negated,
+                value_type: *value_type,
+            })
+        }
+    }
+}
+
+fn rewrite_outer_plan(
+    plan: LogicalPlan,
+    group_by: &[LogicalExpr],
+    aggregates: &[AggregateCall],
+    scope: &Schema,
+    depth: usize,
+) -> Result<LogicalPlan> {
+    match plan {
+        LogicalPlan::Scan {
+            table,
+            alias,
+            projection,
+            filters,
+        } => {
+            let mut rewritten = Vec::with_capacity(filters.len());
+            for filter in filters {
+                rewritten.push(rewrite_outer_expr(
+                    filter, group_by, aggregates, scope, depth,
+                )?);
+            }
+            Ok(LogicalPlan::Scan {
+                table,
+                alias,
+                projection,
+                filters: rewritten,
+            })
+        }
+        LogicalPlan::SubqueryAlias {
+            input,
+            alias,
+            columns,
+        } => Ok(LogicalPlan::SubqueryAlias {
+            input,
+            alias,
+            columns,
+        }),
+        LogicalPlan::Filter { input, predicate } => Ok(LogicalPlan::Filter {
+            input: Box::new(rewrite_outer_plan(
+                *input, group_by, aggregates, scope, depth,
+            )?),
+            predicate: rewrite_outer_expr(predicate, group_by, aggregates, scope, depth)?,
+        }),
+        LogicalPlan::Project { input, items } => {
+            let mut rewritten = Vec::with_capacity(items.len());
+            for item in items {
+                rewritten.push(ProjectionItem {
+                    expr: rewrite_outer_expr(item.expr, group_by, aggregates, scope, depth)?,
+                    name: item.name,
+                });
+            }
+            Ok(LogicalPlan::Project {
+                input: Box::new(rewrite_outer_plan(
+                    *input, group_by, aggregates, scope, depth,
+                )?),
+                items: rewritten,
+            })
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_by: inner_group_by,
+            aggregates: inner_aggregates,
+        } => {
+            let mut rewritten_group = Vec::with_capacity(inner_group_by.len());
+            for key in inner_group_by {
+                rewritten_group.push(rewrite_outer_expr(key, group_by, aggregates, scope, depth)?);
+            }
+            let mut rewritten_aggregates = Vec::with_capacity(inner_aggregates.len());
+            for call in inner_aggregates {
+                rewritten_aggregates.push(AggregateCall {
+                    function: call.function,
+                    argument: match call.argument {
+                        Some(argument) => Some(rewrite_outer_expr(
+                            argument, group_by, aggregates, scope, depth,
+                        )?),
+                        None => None,
+                    },
+                });
+            }
+            Ok(LogicalPlan::Aggregate {
+                input: Box::new(rewrite_outer_plan(
+                    *input, group_by, aggregates, scope, depth,
+                )?),
+                group_by: rewritten_group,
+                aggregates: rewritten_aggregates,
+            })
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            filters,
+        } => {
+            let mut rewritten_left = Vec::with_capacity(left_keys.len());
+            let mut rewritten_right = Vec::with_capacity(right_keys.len());
+            for (left_key, right_key) in left_keys.into_iter().zip(right_keys) {
+                rewritten_left.push(rewrite_outer_expr(
+                    left_key, group_by, aggregates, scope, depth,
+                )?);
+                rewritten_right.push(rewrite_outer_expr(
+                    right_key, group_by, aggregates, scope, depth,
+                )?);
+            }
+            let mut rewritten_filters = Vec::with_capacity(filters.len());
+            for filter in filters {
+                rewritten_filters.push(rewrite_outer_expr(
+                    filter, group_by, aggregates, scope, depth,
+                )?);
+            }
+            Ok(LogicalPlan::Join {
+                left: Box::new(rewrite_outer_plan(
+                    *left, group_by, aggregates, scope, depth,
+                )?),
+                right: Box::new(rewrite_outer_plan(
+                    *right, group_by, aggregates, scope, depth,
+                )?),
+                join_type,
+                left_keys: rewritten_left,
+                right_keys: rewritten_right,
+                filters: rewritten_filters,
+            })
+        }
+        LogicalPlan::Sort {
+            input,
+            keys,
+            dropped,
+        } => {
+            let mut rewritten = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key_expr = match key.key {
+                    OrderKey::Ordinal(index) => OrderKey::Ordinal(index),
+                    OrderKey::Expression(expr) => OrderKey::Expression(rewrite_outer_expr(
+                        expr, group_by, aggregates, scope, depth,
+                    )?),
+                };
+                rewritten.push(SortKey {
+                    key: key_expr,
+                    direction: key.direction,
+                });
+            }
+            Ok(LogicalPlan::Sort {
+                input: Box::new(rewrite_outer_plan(
+                    *input, group_by, aggregates, scope, depth,
+                )?),
+                keys: rewritten,
+                dropped,
+            })
+        }
+        LogicalPlan::Distinct { input } => Ok(LogicalPlan::Distinct {
+            input: Box::new(rewrite_outer_plan(
+                *input, group_by, aggregates, scope, depth,
+            )?),
+        }),
+        LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
+            input: Box::new(rewrite_outer_plan(
+                *input, group_by, aggregates, scope, depth,
+            )?),
+            limit,
         }),
     }
 }
 
-/// Splits a predicate into its `AND` conjuncts.
-pub(crate) fn split_conjuncts(expr: &Expr) -> Vec<Expr> {
+fn rewrite_outer_expr(
+    expr: LogicalExpr,
+    group_by: &[LogicalExpr],
+    aggregates: &[AggregateCall],
+    scope: &Schema,
+    depth: usize,
+) -> Result<LogicalExpr> {
     match expr {
-        Expr::Binary {
+        LogicalExpr::OuterColumn {
+            levels_up,
+            column,
+            data_type,
+        } => {
+            if levels_up == depth + 1 {
+                let target = LogicalExpr::Column(column.clone());
+                let index = find_group_index(&target, group_by, scope).ok_or_else(|| {
+                    Error::semantic(format!(
+                        "column '{column}' must appear in GROUP BY or be used in an aggregate function"
+                    ))
+                })?;
+                Ok(LogicalExpr::OuterColumn {
+                    levels_up,
+                    column: ColumnRef {
+                        relation: None,
+                        name: format!("__group_{index}"),
+                    },
+                    data_type,
+                })
+            } else {
+                Ok(LogicalExpr::OuterColumn {
+                    levels_up,
+                    column,
+                    data_type,
+                })
+            }
+        }
+        LogicalExpr::ScalarSubquery { plan, data_type } => Ok(LogicalExpr::ScalarSubquery {
+            plan: Box::new(rewrite_outer_plan(
+                *plan,
+                group_by,
+                aggregates,
+                scope,
+                depth + 1,
+            )?),
+            data_type,
+        }),
+        LogicalExpr::Exists { plan } => Ok(LogicalExpr::Exists {
+            plan: Box::new(rewrite_outer_plan(
+                *plan,
+                group_by,
+                aggregates,
+                scope,
+                depth + 1,
+            )?),
+        }),
+        LogicalExpr::InSubquery {
+            expr,
+            plan,
+            negated,
+            value_type,
+        } => Ok(LogicalExpr::InSubquery {
+            expr: Box::new(rewrite_outer_expr(
+                *expr, group_by, aggregates, scope, depth,
+            )?),
+            plan: Box::new(rewrite_outer_plan(
+                *plan,
+                group_by,
+                aggregates,
+                scope,
+                depth + 1,
+            )?),
+            negated,
+            value_type,
+        }),
+        LogicalExpr::Unary { op, expr } => Ok(LogicalExpr::Unary {
+            op,
+            expr: Box::new(rewrite_outer_expr(
+                *expr, group_by, aggregates, scope, depth,
+            )?),
+        }),
+        LogicalExpr::Binary { op, left, right } => Ok(LogicalExpr::Binary {
+            op,
+            left: Box::new(rewrite_outer_expr(
+                *left, group_by, aggregates, scope, depth,
+            )?),
+            right: Box::new(rewrite_outer_expr(
+                *right, group_by, aggregates, scope, depth,
+            )?),
+        }),
+        LogicalExpr::IsNull { expr, negated } => Ok(LogicalExpr::IsNull {
+            expr: Box::new(rewrite_outer_expr(
+                *expr, group_by, aggregates, scope, depth,
+            )?),
+            negated,
+        }),
+        LogicalExpr::Cast { expr, target } => Ok(LogicalExpr::Cast {
+            expr: Box::new(rewrite_outer_expr(
+                *expr, group_by, aggregates, scope, depth,
+            )?),
+            target,
+        }),
+        LogicalExpr::Function { name, args } => {
+            let mut rewritten = Vec::with_capacity(args.len());
+            for arg in args {
+                rewritten.push(rewrite_outer_expr(arg, group_by, aggregates, scope, depth)?);
+            }
+            Ok(LogicalExpr::Function {
+                name,
+                args: rewritten,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+/// Splits a predicate into its `AND` conjuncts.
+pub(crate) fn split_conjuncts(expr: &LogicalExpr) -> Vec<LogicalExpr> {
+    match expr {
+        LogicalExpr::Binary {
             op: BinaryOp::And,
             left,
             right,
@@ -997,12 +1847,14 @@ pub(crate) fn split_conjuncts(expr: &Expr) -> Vec<Expr> {
 }
 
 /// Joins conjuncts back together with `AND`.
-pub(crate) fn and_all(conjuncts: Vec<Expr>) -> Option<Expr> {
-    conjuncts.into_iter().reduce(|left, right| Expr::Binary {
-        op: BinaryOp::And,
-        left: Box::new(left),
-        right: Box::new(right),
-    })
+pub(crate) fn and_all(conjuncts: Vec<LogicalExpr>) -> Option<LogicalExpr> {
+    conjuncts
+        .into_iter()
+        .reduce(|left, right| LogicalExpr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        })
 }
 
 /// A column identity used by projection pruning.
@@ -1013,7 +1865,10 @@ pub(crate) struct ColumnId {
 }
 
 /// Collects the columns referenced by `expr`, resolved against `schema`.
-pub(crate) fn collect_column_ids(expr: &Expr, schema: &Schema) -> Result<BTreeSet<ColumnId>> {
+pub(crate) fn collect_column_ids(
+    expr: &LogicalExpr,
+    schema: &Schema,
+) -> Result<BTreeSet<ColumnId>> {
     let mut ids = BTreeSet::new();
     for column in collect_columns(expr) {
         let index = schema.index_of(column.relation.as_deref(), &column.name)?;
@@ -1066,7 +1921,7 @@ mod tests {
         };
         assert_eq!(
             items[1].expr,
-            Expr::Column(ColumnRef {
+            LogicalExpr::Column(ColumnRef {
                 relation: None,
                 name: "__agg_0".to_string()
             })

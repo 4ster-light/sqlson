@@ -20,12 +20,20 @@ use sqlson_types::{Error, Location, Result};
 pub enum Keyword {
     /// `SELECT`
     Select,
+    /// `WITH`
+    With,
+    /// `RECURSIVE`
+    Recursive,
     /// `DISTINCT`
     Distinct,
     /// `FROM`
     From,
     /// `WHERE`
     Where,
+    /// `IN`
+    In,
+    /// `EXISTS`
+    Exists,
     /// `GROUP`
     Group,
     /// `BY`
@@ -80,9 +88,13 @@ impl Keyword {
     pub fn parse(identifier: &str) -> Option<Self> {
         let keyword = match identifier.to_ascii_uppercase().as_str() {
             "SELECT" => Self::Select,
+            "WITH" => Self::With,
+            "RECURSIVE" => Self::Recursive,
             "DISTINCT" => Self::Distinct,
             "FROM" => Self::From,
             "WHERE" => Self::Where,
+            "IN" => Self::In,
+            "EXISTS" => Self::Exists,
             "GROUP" => Self::Group,
             "BY" => Self::By,
             "ORDER" => Self::Order,
@@ -116,9 +128,13 @@ impl Keyword {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Select => "SELECT",
+            Self::With => "WITH",
+            Self::Recursive => "RECURSIVE",
             Self::Distinct => "DISTINCT",
             Self::From => "FROM",
             Self::Where => "WHERE",
+            Self::In => "IN",
+            Self::Exists => "EXISTS",
             Self::Group => "GROUP",
             Self::By => "BY",
             Self::Order => "ORDER",
