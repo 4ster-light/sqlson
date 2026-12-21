@@ -90,11 +90,21 @@ null propagation, exact mixed-type comparisons and casts).
 
 ## Milestone 0.5 - Write mode
 
-- [ ] `CREATE TABLE AS`, `INSERT` and `COPY` with a mutable catalog.
-- [ ] WAL and a buffer pool with read snapshots.
+- [x] `CREATE TABLE AS`, `CREATE TABLE`, `INSERT` (values and query),
+      `COPY` (CSV from/to) and `DROP TABLE` with a mutable catalog.
+- [x] Durable write-ahead log and atomic table checkpoints under `.sqlson`,
+      with checksummed WAL records, partial-tail recovery and LSN-based replay.
+- [x] Bounded LRU buffer pool for decoded written-table pages.
+- [x] Immutable catalog read snapshots with `Engine::snapshot` and per-statement
+      snapshots for consistent concurrent readers.
+- [x] Integration tests for write statements, reopen durability, interrupted
+      WAL/temp-file recovery, stale checkpoints and concurrent snapshot reads.
 
-Acceptance criteria: committed writes survive reopen, interrupted writes do not
-corrupt readable snapshots, and concurrent readers see a consistent snapshot.
+Acceptance criteria met: committed writes survive reopen, interrupted writes do
+not corrupt readable snapshots, and concurrent readers see a consistent
+snapshot. Implemented with one writer per directory, an append-only WAL (no
+compaction yet) and full-table internal checkpoints; residual limits are noted
+under deferred notes.
 
 ## Milestone 0.6 - Query language and performance
 
@@ -121,9 +131,10 @@ command; interactive behavior remains optional when input is not a terminal.
 - CSV scan pushdown is implemented for comparisons, `IS [NOT] NULL`, boolean
   combinations, limits and statistics hints through `ScanRequest`/`ScanExpr`
   across single-file, multi-part, gzip/buffered, headerless and
-  configured-null-marker tables, with statistics covering every part.
-  `FilterStream` remains for residual predicates (functions, casts, arithmetic)
-  and for catalogs that do not advertise pushdown support.
+  configured-null-marker tables, with statistics covering every part; written
+  tables honor the same scan hints and statistics. `FilterStream` remains for
+  residual predicates (functions, casts, arithmetic) and for catalogs that do
+  not advertise pushdown support.
 - Parquet scans push column projection into the Parquet reader. The default
   `Catalog::scan_with` delegates to `Catalog::scan`, so predicate, limit and
   statistics hints are ignored by the Parquet backend and remain executor-side.
@@ -137,6 +148,16 @@ command; interactive behavior remains optional when input is not a terminal.
   environments where mapping is unavailable. Plain files must still not be
   modified or truncated while an engine is open; buffered mode is not a
   snapshot-isolation mechanism for write mode.
+- Write mode is intentionally a safe single-writer design: writes from multiple
+  processes to one directory are not coordinated, the WAL is append-only with
+  no compaction, and each checkpoint stores a full table image rather than
+  incremental pages. Write statements never modify root CSVs: they write
+  internal tables under `.sqlson/tables` that shadow a root CSV of the same
+  name, and `DROP TABLE` is recorded in the WAL. `UPDATE`, `DELETE`, `ALTER
+  TABLE` and multi-statement transactions are not implemented.
+- Type overrides still apply to CSV discovery; written tables retain the types
+  stored when they were created, and internal checkpoints are not a stable
+  user-editable format.
 - Query-language limits: `WITH` is non-recursive (`WITH RECURSIVE` is rejected),
   `IN` accepts a subquery rather than a value list, and derived tables/CTE
   bodies cannot correlate with enclosing query columns (`LATERAL` is not

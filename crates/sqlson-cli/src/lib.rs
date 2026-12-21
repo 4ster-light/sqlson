@@ -14,7 +14,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use sqlson::{CsvOptions, Engine};
+use sqlson::{CsvOptions, Engine, ExecutionResult};
 
 pub use crate::output::OutputFormat;
 
@@ -23,12 +23,14 @@ pub use crate::output::OutputFormat;
 #[command(
     name = "sqlson",
     version,
-    about = "Query directories of CSV or Parquet files with SQL",
-    long_about = "Runs SQL SELECT statements directly over the .csv, .csv.gz or .parquet files in a directory. \
+    about = "Query and write directories of CSV or Parquet files with SQL",
+    long_about = "Runs SQL statements directly over the .csv, .csv.gz or .parquet files in a directory. \
                   There is no server and no loading step: point it at a directory and query \
                   the files as tables named after the file stems, or subdirectories of CSV \
                   files as multi-file tables named after the directory. Pass --parquet to read \
-                  .parquet files instead of CSV."
+                  .parquet files instead of CSV. Write statements (CREATE TABLE AS, INSERT, \
+                  COPY, DROP TABLE) persist into the directory's .sqlson folder for CSV \
+                  directories."
 )]
 pub struct Cli {
     /// Directory containing CSV or Parquet files and multi-file table directories.
@@ -129,8 +131,14 @@ fn run_with_streams(
             let plan = engine.explain(query)?;
             writeln!(out, "{plan}")?;
         } else {
-            let result = engine.query(query)?;
-            output::write_result(out, &result, cli.format)?;
+            match engine.execute(query)? {
+                ExecutionResult::Query(result) => {
+                    output::write_result(out, &result, cli.format)?;
+                }
+                ExecutionResult::Write { rows_affected } => {
+                    writeln!(out, "{rows_affected} row(s) affected")?;
+                }
+            }
         }
         return Ok(());
     }
@@ -471,6 +479,62 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("east"), "{out}");
         assert!(out.contains("sales"), "{out}");
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    }
+
+    #[test]
+    fn write_statements_persist_across_cli_invocations() {
+        let directory = fixture();
+        let path = directory.path().to_str().unwrap();
+        let (create_out, err) = run_cli(&[
+            path,
+            "-q",
+            "CREATE TABLE north AS SELECT region, amount FROM sales WHERE region = 'north'",
+        ]);
+        assert!(create_out.contains("1 row(s) affected"), "{create_out}");
+        assert!(err.is_empty(), "{err}");
+
+        let (insert_out, err) = run_cli(&[path, "-q", "INSERT INTO north VALUES ('north', 99.5)"]);
+        assert!(insert_out.contains("1 row(s) affected"), "{insert_out}");
+        assert!(err.is_empty(), "{err}");
+
+        let (out, err) = run_cli(&[
+            path,
+            "-f",
+            "csv",
+            "-q",
+            "SELECT region, amount FROM north ORDER BY amount",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "region,amount\nnorth,10.5\nnorth,99.5\n");
+
+        let (explain_out, err) = run_cli(&[
+            path,
+            "--explain",
+            "-q",
+            "INSERT INTO north VALUES ('north', 1.0)",
+        ]);
+        assert!(explain_out.contains("InsertValues north"), "{explain_out}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn repl_executes_write_statements() {
+        let directory = fixture();
+        let cli = Cli::parse_from(["sqlson", directory.path().to_str().unwrap(), "-f", "csv"]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(
+            b"CREATE TABLE repl AS SELECT region FROM sales LIMIT 1;\n\
+              INSERT INTO repl VALUES ('added');\n\
+              SELECT region FROM repl ORDER BY region;\n.quit\n"
+                .to_vec(),
+        );
+        run_with(cli, &mut out, &mut err, &mut input).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("1 row(s) affected"), "{out}");
+        assert!(out.contains("added"), "{out}");
+        assert!(out.contains("north"), "{out}");
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     }
 }

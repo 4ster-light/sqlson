@@ -64,6 +64,27 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   Parquet results. The `parquet` 59.3.3 crate with `arrow-array`/`arrow-schema`
   is pinned to preserve the Rust 1.85 MSRV and bring in the default Parquet
   compression codecs.
+- Durable write mode: `CREATE TABLE [IF NOT EXISTS] ... AS SELECT`,
+  `CREATE TABLE ... (columns...)`, `INSERT ... VALUES`, `INSERT ... SELECT`,
+  `COPY table [(columns)] FROM|TO 'file.csv' [WITH (FORMAT CSV, DELIMITER,
+  HEADER)]`, `COPY (SELECT ...) TO` and `DROP TABLE [IF EXISTS]` with a mutable
+  catalog. Written tables are stored under `.sqlson` and shadow a root CSV of
+  the same name without modifying root CSV files.
+- Checksummed append-only WAL (`.sqlson/wal.log`), atomic temporary+rename
+  table checkpoints with LSNs, interruption-safe recovery/truncation of partial
+  WAL tails, stale-checkpoint replay and durability across reopen.
+- Bounded LRU buffer pool for decoded written-table pages
+  (`CsvOptions::buffer_pool_pages`) and immutable catalog read snapshots exposed
+  through `Engine::snapshot` with consistent per-statement snapshots for
+  concurrent readers.
+- Facade and CLI support for write statements: `Engine::execute` reports
+  affected rows, `Engine::query` accepts writes, `Engine::plan_statement` plans
+  them, CLI one-shot and REPL runs execute writes, and `--explain` renders write
+  plans.
+- Integration and unit tests covering write statements, reopen durability,
+  root-CSV overlay inserts, COPY round trips, DROP behavior, interrupted WAL
+  tails, stray checkpoint temp files, stale checkpoint replay, buffer pool
+  eviction and concurrent snapshot reads.
 - Parser expression-nesting depth limit and expression-node budget with tests,
   preventing stack overflow from deeply nested parentheses, unary operators,
   casts, functions and long flat binary chains.
@@ -137,6 +158,13 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   their current limits (non-recursive CTEs, subquery-only `IN`, uncorrelated
   derived tables/CTE bodies, inlined/uncached subquery execution), alongside
   storage-side CSV pushdown through `Catalog::scan_with`.
+- `Catalog` gained optional write methods with default implementations that
+  return an unsupported error, keeping existing read-only catalogs compatible;
+  `CsvCatalog` implements them with durable commits and `CatalogSnapshot`
+  provides read-only snapshot scans.
+- Documentation now covers write statements, `.sqlson` durability and recovery
+  guarantees, buffer pool and snapshots, root-CSV overlay semantics and
+  remaining single-writer/WAL-compaction limits.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
 - CSV mappings or buffered copies are retained by the table and scan streams,

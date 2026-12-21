@@ -5,7 +5,12 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
 
-Query a directory of CSV or Parquet files with SQL. No server, no import step, no schema definitions. Plain and gzip-compressed CSV files, multi-file table directories and read-only Parquet files are supported.
+Query and write a directory of CSV or Parquet files with SQL. No server, no import
+step, no schema definitions. Plain and gzip-compressed CSV files, multi-file
+table directories, configurable null markers, headerless files and read-only
+Parquet files are supported. Write statements create durable internal tables
+under `.sqlson`, and read snapshots keep concurrent queries consistent while
+root CSV files remain untouched.
 
 ## Table of Contents
 
@@ -13,6 +18,7 @@ Query a directory of CSV or Parquet files with SQL. No server, no import step, n
 - [Install and run](#install-and-run)
 - [Embedding](#embedding)
 - [SQL surface](#sql-surface)
+- [Write mode and snapshots](#write-mode-and-snapshots)
 - [How it works](#how-it-works)
 - [Layout](#layout)
 - [Development](#development)
@@ -149,6 +155,26 @@ for row in result.rows() {
 }
 ```
 
+`Engine::execute` runs either a query or a write statement and reports the
+affected row count for writes. `Engine::query` also accepts write statements,
+returning an empty result after the write commits. `Engine::snapshot` captures
+an immutable read version for consistent multi-query reads:
+
+```rust
+use sqlson::{Engine, ExecutionResult};
+
+let engine = Engine::open("examples/sales")?;
+let before = engine.snapshot()?;
+match engine.execute("CREATE TABLE north AS SELECT region, amount FROM sales WHERE region = 'north'")? {
+    ExecutionResult::Write { rows_affected } => println!("created with {rows_affected} rows"),
+    ExecutionResult::Query(_) => unreachable!(),
+}
+let still_empty = before.query("SELECT count(*) FROM north");
+assert!(still_empty.is_err()); // the table did not exist in the old snapshot
+let rows = engine.query("SELECT count(*) FROM north")?;
+println!("{:?}", rows.rows().next());
+```
+
 ## SQL surface
 
 Supported:
@@ -172,13 +198,74 @@ Supported:
   `floor`, `ceil`, `coalesce`
 - Exact `decimal` values with decimal literals, `CAST(... AS decimal)`,
   arithmetic, comparisons, aggregate functions and `ORDER BY`
+- `CREATE TABLE [IF NOT EXISTS] name AS SELECT ...` and
+  `CREATE TABLE [IF NOT EXISTS] name (column type [NOT NULL], ...)`
+- `INSERT INTO name [(columns)] VALUES (...), ...` and
+  `INSERT INTO name [(columns)] SELECT ...`
+- `COPY name [(columns)] FROM 'file.csv' [WITH (...)]`,
+  `COPY name [(columns)] TO 'file.csv' [WITH (...)]` and
+  `COPY (SELECT ...) TO 'file.csv' [WITH (...)]`
+- `DROP TABLE [IF EXISTS] name`
 
-Not implemented: `WITH RECURSIVE`, `UNION`, write statements, `IN` value lists
-(`IN` takes a subquery), and correlated derived tables/`LATERAL` (derived table
-and CTE bodies can use visible CTEs but cannot reference outer query columns).
-These are rejected with a clear message. Scalar and `IN` subqueries must return
-one column, and a scalar subquery returns `NULL` for zero rows and raises an
-error for more than one row.
+`COPY` supports `WITH (FORMAT CSV, DELIMITER 'x', HEADER true|false)`; CSV is
+the only supported format and the delimiter must be a single ASCII character.
+
+Not implemented: `WITH RECURSIVE`, `UNION`, `UPDATE`, `DELETE`, `ALTER TABLE`,
+multi-statement transactions, `IN` value lists (`IN` takes a subquery), and
+correlated derived tables/`LATERAL` (derived table and CTE bodies can use
+visible CTEs but cannot reference outer query columns). These are rejected with
+a clear message. Scalar and `IN` subqueries must return one column, and a
+scalar subquery returns `NULL` for zero rows and raises an error for more than
+one row.
+
+## Write mode and snapshots
+
+Writes are durable and directory-local. Root `.csv` files are never modified
+by write statements: new and updated tables are stored in `.sqlson/tables`,
+using a compact internal format that preserves exact column types, nullability
+and values. A written table shadows a root CSV with the same name, so
+`INSERT INTO sales ...` overlays `sales.csv` without altering it; `DROP TABLE`
+is also recorded durably. Removing the `.sqlson` directory returns the
+directory to its original read-only CSV view. Parquet engines are read-only and
+reject write statements.
+
+```console
+$ sqlson examples/sales -q "CREATE TABLE north AS
+    SELECT region, amount FROM sales WHERE region = 'north'"
+$ sqlson examples/sales -q "INSERT INTO north VALUES ('north', 99.5)"
+$ sqlson examples/sales -q "SELECT count(*) FROM north"
+```
+
+Durability works as follows:
+
+- Each write statement is one atomic commit. Its change is appended to
+  `.sqlson/wal.log`, checksummed and `fsync`ed before it becomes visible.
+- Table checkpoints under `.sqlson/tables` are written through a synced
+  temporary file and atomic rename. They record the WAL LSN they include.
+- On open, checkpoint LSNs and the WAL are replayed in order. A partial or
+  corrupt trailing WAL record from an interrupted write is ignored and
+  truncated, and temporary checkpoint files are ignored. Committed statements
+  survive reopen; an interrupted statement never becomes visible.
+- `.sqlson/wal.log` is append-only in this release (there is no WAL compaction
+  or background checkpointing). Each table checkpoint is a full table image,
+  which is simple and safe but rewrites the table on each insert.
+- Decoded pages of written tables are kept in a bounded LRU buffer pool
+  (`CsvOptions::buffer_pool_pages`). Active scans hold an `Arc` to their page,
+  so eviction does not affect in-flight reads.
+
+Every query runs against an immutable catalog snapshot. `Engine::snapshot`
+exposes this directly, and normal `Engine::query`/`execute` calls capture a
+snapshot at statement start. A statement that scans a table after another
+statement commits sees either the old committed version or the new one, never
+a partially applied write. Multiple readers can run concurrently with one
+writer; writes from multiple processes against the same directory are not
+coordinated, so use a single writer process per directory.
+
+`COPY FROM` matches CSV columns to an existing table by header name (or
+positionally with `HEADER false` or an explicit column list). When the target
+table does not exist, `COPY FROM` creates it from the CSV header and inferred
+types; `HEADER true` is required in that case. `COPY TO` writes atomically
+through a temporary file and rename.
 
 ## How it works
 
@@ -190,7 +277,7 @@ graph TD
     planner["sqlson-planner<br/>logical to physical, logical pushdown, pruning"]
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
-    storage["sqlson-storage<br/>retained mmap/buffered CSV, gzip/multi-file, inference, overrides, pushdown, statistics"]
+    storage["sqlson-storage<br/>retained mmap/buffered CSV, gzip/multi-file, inference, overrides, pushdown, statistics, WAL, checkpoints, buffer pool, snapshots"]
     parquet["sqlson-parquet<br/>Parquet catalog, schema mapping, projection scan"]
     types["sqlson-types<br/>values, decimals, schema, batches, Catalog trait"]
 
@@ -211,10 +298,12 @@ graph TD
 ```
 
 `sqlson-types` defines the shared vocabulary: values, schemas, errors, columnar
-batches and the two traits that keep storage and execution apart. Storage
-backends implement `Catalog`, which hands out schema information and a
+batches and the `Catalog` trait that keeps storage and execution apart.
+Storage backends implement `Catalog`, which hands out schema information and a
 `BatchStream` per table; the executor only knows those traits, so CSV and
-Parquet share the same execution path.
+Parquet share the same execution path. Optional write methods have default
+implementations returning an unsupported error for read-only catalogs, while
+`CsvCatalog` implements durable commits and read-only snapshots.
 
 A query goes through four stages:
 
@@ -228,10 +317,12 @@ A query goes through four stages:
 3. **Bind** expressions to column positions, producing a physical plan. Outer
    references inside a correlated subquery become correlation parameters of
    that subquery.
-4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV or
-   Parquet scan, filter stream, projection, hash join, hash aggregate,
-   distinct, sort, limit. Uncorrelated subqueries run once per outer batch;
-   correlated subqueries run per outer row with the bound parameter values.
+4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV,
+   written-table or Parquet scan, filter stream, projection, hash join, hash
+   aggregate, distinct, sort, limit. Uncorrelated subqueries run once per outer
+   batch; correlated subqueries run per outer row with the bound parameter
+   values. Write statements plan their source query and atomically commit
+   through the catalog; `COPY TO` streams rows to a temporary CSV file.
 
 Predicate pushdown starts in the logical optimizer, which attaches `WHERE`
 conjuncts to the earliest scan or join input. Before scanning, the executor
@@ -256,11 +347,11 @@ function calls, arithmetic or subquery/correlated expressions.
 | `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
-| `sqlson-storage`           | Retained mmap/buffered CSV catalog, gzip/multi-file tables, inference, overrides, pushdown, statistics | types                                     |
+| `sqlson-storage`           | Retained mmap/buffered CSV catalog, gzip/multi-file tables, inference, overrides, pushdown, statistics, WAL, checkpoints, buffer pool, snapshots | types                                     |
 | `sqlson-parquet`           | Parquet catalog, schema mapping, projection scan | types                                     |
 | `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
-| `sqlson-executor`          | Vectorized operators                         | planner, types                            |
-| `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, parquet, planner, executor, parser, types |
+| `sqlson-executor`          | Vectorized operators and write execution     | planner, types                            |
+| `sqlson`                   | Embedding facade (`Engine`, `Snapshot`, `QueryResult`) | storage, parquet, planner, executor, parser, types |
 | `sqlson-cli`               | clap CLI, REPL, output formats               | sqlson                                    |
 | `sqlson-integration-tests` | End-to-end tests over generated CSV and Parquet fixtures | sqlson                           |
 
@@ -308,6 +399,11 @@ both Nix and rustup.
   decompressed into memory once when the catalog opens. Do not modify or
   truncate plain backing files while an engine is open; concurrent truncation
   can fault mapped pages.
+- Write statements never modify root CSV files; they store written tables under
+  `.sqlson/tables`, shadowing a root CSV of the same name. Written tables use
+  the internal `.sqlson` format and are not meant to be edited by hand.
+  `--type` overrides still apply to CSV discovery; written tables retain the
+  types stored when they were created.
 
 ### Headers, nulls and types
 
@@ -401,17 +497,17 @@ and `coalesce`, the `decimal` type with full numeric coercion, `WITH` CTEs,
 derived tables, and scalar/`IN`/`EXISTS` subqueries including correlated
 subqueries, gzip, multi-file directory, configurable-null-marker and headerless
 CSV storage, CSV-side predicate, limit and statistics pushdown through the
-`ScanRequest` seam, and a read-only Parquet backend behind `Catalog`.
+`ScanRequest` seam, a read-only Parquet backend behind `Catalog`, and durable
+write mode (`CREATE TABLE AS`, `CREATE TABLE`, `INSERT`, `COPY`, `DROP TABLE`)
+with WAL recovery, table checkpoints, a buffer pool and read snapshots.
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
 1. Join-order selection.
-2. Write mode (`CREATE TABLE AS`, `INSERT`, `COPY`) with a mutable catalog.
-3. WAL and a buffer pool for write mode, with read snapshots.
-4. Execution performance: selection vectors and late materialization, string
+2. Execution performance: selection vectors and late materialization, string
    dictionaries, parallel morsel-driven execution, radix joins, statistics.
-5. CLI quality of life: history, completion, `.mode`, writing results to files.
+3. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## Contributing
 

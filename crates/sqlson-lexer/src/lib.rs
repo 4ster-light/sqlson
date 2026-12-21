@@ -80,6 +80,24 @@ pub enum Keyword {
     Cast,
     /// `HAVING`
     Having,
+    /// `CREATE`
+    Create,
+    /// `TABLE`
+    Table,
+    /// `IF`
+    If,
+    /// `INSERT`
+    Insert,
+    /// `INTO`
+    Into,
+    /// `VALUES`
+    Values,
+    /// `COPY`
+    Copy,
+    /// `TO`
+    To,
+    /// `DROP`
+    Drop,
 }
 
 impl Keyword {
@@ -118,6 +136,15 @@ impl Keyword {
             "IS" => Self::Is,
             "CAST" => Self::Cast,
             "HAVING" => Self::Having,
+            "CREATE" => Self::Create,
+            "TABLE" => Self::Table,
+            "IF" => Self::If,
+            "INSERT" => Self::Insert,
+            "INTO" => Self::Into,
+            "VALUES" => Self::Values,
+            "COPY" => Self::Copy,
+            "TO" => Self::To,
+            "DROP" => Self::Drop,
             _ => return None,
         };
         Some(keyword)
@@ -158,6 +185,15 @@ impl Keyword {
             Self::Is => "IS",
             Self::Cast => "CAST",
             Self::Having => "HAVING",
+            Self::Create => "CREATE",
+            Self::Table => "TABLE",
+            Self::If => "IF",
+            Self::Insert => "INSERT",
+            Self::Into => "INTO",
+            Self::Values => "VALUES",
+            Self::Copy => "COPY",
+            Self::To => "TO",
+            Self::Drop => "DROP",
         }
     }
 }
