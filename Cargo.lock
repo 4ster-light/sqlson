@@ -814,6 +814,7 @@ dependencies = [
  "arrow-schema",
  "clap",
  "flate2",
+ "libc",
  "parquet",
  "serde_json",
  "sqlson",

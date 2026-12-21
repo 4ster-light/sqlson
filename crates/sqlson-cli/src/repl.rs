@@ -1,11 +1,13 @@
 //! Interactive shell over the engine.
 
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
 
 use anyhow::Result;
 use sqlson::{Engine, ExecutionResult};
 
-use crate::output::{self, OutputFormat};
+use crate::history::History;
+use crate::output::{OutputFormat, OutputTarget};
+use crate::terminal::{self, ReadOutcome};
 
 enum Command {
     Handled,
@@ -13,14 +15,29 @@ enum Command {
     Unhandled,
 }
 
+/// Initial state for one REPL session.
+pub(crate) struct ReplOptions {
+    pub(crate) format: OutputFormat,
+    pub(crate) output: OutputTarget,
+    pub(crate) history: History,
+    pub(crate) interactive: bool,
+    pub(crate) terminal: bool,
+}
+
 pub(crate) fn run(
     engine: &Engine,
-    format: OutputFormat,
+    options: ReplOptions,
     out: &mut dyn Write,
     err: &mut dyn Write,
     input: &mut dyn BufRead,
-    interactive: bool,
 ) -> Result<()> {
+    let ReplOptions {
+        mut format,
+        output: mut output_target,
+        mut history,
+        interactive,
+        terminal,
+    } = options;
     if interactive {
         writeln!(
             out,
@@ -29,47 +46,106 @@ pub(crate) fn run(
         )?;
     }
 
+    let tables = engine.table_names().unwrap_or_default();
+    let mut history_warned = false;
     let mut buffer = String::new();
-    let mut line = String::new();
     loop {
-        if interactive {
-            let prompt = if buffer.trim().is_empty() {
-                "sqlson> "
-            } else {
-                "    ...> "
-            };
-            write!(out, "{prompt}")?;
-            out.flush()?;
-        }
-
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            if !buffer.trim().is_empty() {
-                execute(engine, buffer.trim(), format, out, err)?;
+        let prompt = if buffer.trim().is_empty() {
+            "sqlson> "
+        } else {
+            "    ...> "
+        };
+        let outcome = if terminal {
+            #[cfg(unix)]
+            {
+                terminal::read_line(input, prompt, out, &history, &tables)?
             }
-            break;
-        }
-
-        if buffer.trim().is_empty() && !line.trim().is_empty() {
-            match handle_command(engine, line.trim(), out, err)? {
-                Command::Handled => continue,
-                Command::Exit => break,
-                Command::Unhandled => {}
+            #[cfg(not(unix))]
+            {
+                let _ = terminal;
+                read_buffered(input, prompt, out, interactive)?
             }
-        }
+        } else {
+            read_buffered(input, prompt, out, interactive)?
+        };
 
-        buffer.push_str(&line);
-        if buffer.trim_end().ends_with(';') {
-            execute(engine, buffer.trim(), format, out, err)?;
-            buffer.clear();
+        match outcome {
+            ReadOutcome::Eof => {
+                if !buffer.trim().is_empty() {
+                    let sql = buffer.trim().to_string();
+                    execute(engine, &sql, format, &mut output_target, out, err)?;
+                    record_history(&mut history, &sql, &mut history_warned, err);
+                }
+                break;
+            }
+            ReadOutcome::Interrupted => {
+                buffer.clear();
+                continue;
+            }
+            ReadOutcome::Line(line) => {
+                if buffer.trim().is_empty() && !line.trim().is_empty() {
+                    match handle_command(
+                        engine,
+                        line.trim(),
+                        &mut format,
+                        &mut output_target,
+                        out,
+                        err,
+                    )? {
+                        Command::Handled => {
+                            record_history(&mut history, line.trim(), &mut history_warned, err);
+                            continue;
+                        }
+                        Command::Exit => break,
+                        Command::Unhandled => {}
+                    }
+                }
+
+                buffer.push_str(&line);
+                if buffer.trim_end().ends_with(';') {
+                    let sql = buffer.trim().to_string();
+                    execute(engine, &sql, format, &mut output_target, out, err)?;
+                    record_history(&mut history, &sql, &mut history_warned, err);
+                    buffer.clear();
+                }
+            }
         }
     }
     Ok(())
 }
 
+fn read_buffered(
+    input: &mut dyn BufRead,
+    prompt: &str,
+    out: &mut dyn Write,
+    interactive: bool,
+) -> io::Result<ReadOutcome> {
+    if interactive {
+        write!(out, "{prompt}")?;
+        out.flush()?;
+    }
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        Ok(ReadOutcome::Eof)
+    } else {
+        Ok(ReadOutcome::Line(line))
+    }
+}
+
+fn record_history(history: &mut History, entry: &str, warned: &mut bool, err: &mut dyn Write) {
+    if let Err(error) = history.record(entry) {
+        if !*warned {
+            *warned = true;
+            let _ = writeln!(err, "warning: could not update history: {error}");
+        }
+    }
+}
+
 fn handle_command(
     engine: &Engine,
     command: &str,
+    format: &mut OutputFormat,
+    output_target: &mut OutputTarget,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<Command> {
@@ -91,18 +167,75 @@ fn handle_command(
         }
         return Ok(Command::Handled);
     }
-    if let Some(argument) = command.strip_prefix(".schema") {
-        show_schema(engine, argument.trim(), out, err)?;
+    if let Some(argument) = command_argument(command, ".schema") {
+        show_schema(engine, argument, out, err)?;
         return Ok(Command::Handled);
     }
-    if let Some(sql) = command.strip_prefix(".explain") {
-        match engine.explain(sql.trim()) {
+    if let Some(sql) = command_argument(command, ".explain") {
+        match engine.explain(sql) {
             Ok(plan) => writeln!(out, "{plan}")?,
             Err(error) => writeln!(err, "error: {error}")?,
         }
         return Ok(Command::Handled);
     }
+    if let Some(argument) = command_argument(command, ".mode") {
+        handle_mode(argument, format, out, err)?;
+        return Ok(Command::Handled);
+    }
+    if let Some(argument) = command_argument(command, ".output") {
+        handle_output(argument, output_target, out)?;
+        return Ok(Command::Handled);
+    }
     Ok(Command::Unhandled)
+}
+
+fn command_argument<'a>(command: &'a str, name: &str) -> Option<&'a str> {
+    if command == name {
+        return Some("");
+    }
+    let rest = command.strip_prefix(name)?;
+    if rest.chars().next().is_some_and(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn handle_mode(
+    argument: &str,
+    format: &mut OutputFormat,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    if argument.is_empty() {
+        writeln!(out, "{}", format.name())?;
+        return Ok(());
+    }
+    match OutputFormat::parse(argument) {
+        Some(new_format) => *format = new_format,
+        None => writeln!(
+            err,
+            "error: unknown mode '{argument}' (expected table, csv or json)"
+        )?,
+    }
+    Ok(())
+}
+
+fn handle_output(
+    argument: &str,
+    output_target: &mut OutputTarget,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if argument.is_empty() {
+        writeln!(out, "{}", output_target.description())?;
+        return Ok(());
+    }
+    if argument == "-" || argument.eq_ignore_ascii_case("stdout") {
+        *output_target = OutputTarget::stdout();
+        return Ok(());
+    }
+    *output_target = OutputTarget::file(argument);
+    Ok(())
 }
 
 fn show_schema(
@@ -141,13 +274,22 @@ fn execute(
     engine: &Engine,
     sql: &str,
     format: OutputFormat,
+    output_target: &mut OutputTarget,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
     match engine.execute(sql) {
-        Ok(ExecutionResult::Query(result)) => output::write_result(out, &result, format)?,
+        Ok(ExecutionResult::Query(result)) => {
+            if let Err(error) = output_target.write_result(out, &result, format) {
+                writeln!(err, "error: {error}")?;
+            }
+        }
         Ok(ExecutionResult::Write { rows_affected }) => {
-            writeln!(out, "{rows_affected} row(s) affected")?
+            if let Err(error) =
+                output_target.write_text(out, &format!("{rows_affected} row(s) affected"))
+            {
+                writeln!(err, "error: {error}")?;
+            }
         }
         Err(error) => writeln!(err, "error: {error}")?,
     }
@@ -158,10 +300,15 @@ fn write_help(out: &mut dyn Write) -> Result<()> {
     writeln!(
         out,
         "Commands:\n  \
-         .tables              list tables in the directory\n  \
-         .schema [table]      show one or all schemas\n  \
-         .explain SQL         print the physical plan\n  \
-         .quit                leave the shell\n\
+         .tables                list tables in the directory\n  \
+         .schema [table]        show one or all schemas\n  \
+         .explain SQL           print the physical plan\n  \
+         .mode [table|csv|json] show or set the result format\n  \
+         .output [FILE|stdout]  show, redirect or reset query output\n  \
+         .quit                  leave the shell\n\
+         \n\
+         Interactive editing: Up/Down recall history, Tab completes SQL keywords,\n\
+         table names and dot commands, Ctrl-C cancels the current line.\n\
          \n\
          SQL: SELECT [DISTINCT] ... FROM ... [INNER|LEFT|RIGHT|FULL JOIN ... ON ...]\n\
          \x20    [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n]\n\

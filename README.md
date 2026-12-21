@@ -92,7 +92,8 @@ sale_id | region | product | amount | units | closed
 2       | south  | gizmo   | 7.0    | 1     | true
 ```
 
-Output formats are `table` (default), `csv` and `json`:
+Output formats are `table` (default), `csv` and `json` (the flag is also
+available as `--mode`):
 
 ```console
 $ sqlson examples/sales -f json -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
@@ -104,6 +105,25 @@ $ sqlson examples/sales -f json -q "SELECT region, sum(amount) AS total FROM sal
   ...
 ]
 ```
+
+Write one-shot query results or write confirmations to a file with `-o/--output`:
+
+```console
+$ sqlson examples/sales -f csv -o results.csv -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
+```
+
+In the REPL, `.mode table|csv|json` switches the result format and `.mode`
+on its own reports the current format. `.output FILE` redirects subsequent query
+results and write confirmations to a file (`.output stdout` or `.output -`
+resets it), and `.output` on its own reports the current destination. Multiple
+results written to the same file are appended after the first truncation.
+
+Interactive sessions persist history to `$SQLSON_HISTORY`, otherwise
+`$XDG_STATE_HOME/sqlson/history` (or `~/.local/state/sqlson/history`); use
+`--history-file FILE` to choose another location. Up/Down recall history, Tab
+completes SQL keywords, table names and dot commands, and Ctrl-C cancels the
+current line. Piped/non-interactive input emits no prompts or banner and does
+not write history unless `--history-file` is passed explicitly.
 
 Column types are inferred from the first 1000 rows (`--sample-rows` changes the
 sample size). Rows after the sample are not inspected during inference; if a
@@ -524,9 +544,11 @@ functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil` and
 derived tables, and scalar/`IN`/`EXISTS` subqueries including correlated
 subqueries, gzip, multi-file directory, configurable-null-marker and headerless
 CSV storage, CSV-side predicate, limit and statistics pushdown through the
-`ScanRequest` seam, a read-only Parquet backend behind `Catalog`, and durable
+`ScanRequest` seam, a read-only Parquet backend behind `Catalog`, durable
 write mode (`CREATE TABLE AS`, `CREATE TABLE`, `INSERT`, `COPY`, `DROP TABLE`)
-with WAL recovery, table checkpoints, a buffer pool and read snapshots.
+with WAL recovery, table checkpoints, a buffer pool and read snapshots, and CLI
+quality of life (file-backed REPL history, tab completion, `.mode`, and writing
+results to files).
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
@@ -534,7 +556,6 @@ in [ROADMAP.md](ROADMAP.md)):
 1. Execution performance: parallel morsel-driven execution (selection vectors,
    late materialization, string dictionaries, radix joins and statistics are
    implemented).
-2. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## Contributing
 

@@ -1,6 +1,8 @@
 //! Result formatting for the CLI.
 
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as JsonValue};
 use sqlson::{QueryResult, Value};
@@ -14,6 +16,103 @@ pub enum OutputFormat {
     Csv,
     /// Array of JSON objects.
     Json,
+}
+
+impl OutputFormat {
+    /// Canonical lowercase name used by `.mode` and `--format`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+
+    /// Parses a format name, ignoring ASCII case.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "table" => Some(Self::Table),
+            "csv" => Some(Self::Csv),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// Destination for query results in the REPL and one-shot mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputTarget {
+    /// The process standard output stream.
+    Stdout,
+    /// A file, truncated on the first write and appended to afterwards.
+    File { path: PathBuf, append: bool },
+}
+
+impl OutputTarget {
+    /// Creates a target that writes to standard output.
+    pub(crate) fn stdout() -> Self {
+        Self::Stdout
+    }
+
+    /// Creates a target that writes to `path`, replacing any existing file.
+    pub(crate) fn file(path: impl Into<PathBuf>) -> Self {
+        Self::File {
+            path: path.into(),
+            append: false,
+        }
+    }
+
+    /// Human-readable description used by `.output`.
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Stdout => "stdout".to_string(),
+            Self::File { path, .. } => path.display().to_string(),
+        }
+    }
+
+    /// Writes a query result to the target.
+    pub(crate) fn write_result(
+        &mut self,
+        out: &mut dyn Write,
+        result: &QueryResult,
+        format: OutputFormat,
+    ) -> io::Result<()> {
+        match self {
+            Self::Stdout => write_result(out, result, format),
+            Self::File { path, append } => {
+                let mut writer = open_file(path, *append)?;
+                write_result(&mut writer, result, format)?;
+                writer.flush()?;
+                *append = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes a line of text to the target.
+    pub(crate) fn write_text(&mut self, out: &mut dyn Write, text: &str) -> io::Result<()> {
+        match self {
+            Self::Stdout => writeln!(out, "{text}"),
+            Self::File { path, append } => {
+                let mut writer = open_file(path, *append)?;
+                writeln!(writer, "{text}")?;
+                writer.flush()?;
+                *append = true;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn open_file(path: &Path, append: bool) -> io::Result<BufWriter<File>> {
+    let file = if append {
+        OpenOptions::new().create(true).append(true).open(path)?
+    } else {
+        File::create(path)?
+    };
+    Ok(BufWriter::new(file))
 }
 
 /// Writes `result` to `out`.

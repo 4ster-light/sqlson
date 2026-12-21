@@ -138,9 +138,21 @@ integration fixtures; vectorized execution is covered by
 measured improvements without changing query results. Parallel execution and
 planner cost decisions remain open for this milestone.
 
-## Milestone 0.7 - CLI quality of life
+## Milestone 0.7 - CLI quality of life (completed)
 
-- [ ] History, completion, `.mode` and writing query results to files.
+- [x] File-backed REPL history, with `--history-file` and `SQLSON_HISTORY`
+      overrides and an XDG state default for interactive sessions. Non-interactive
+      runs only write history when a history file is passed explicitly.
+- [x] Tab completion for SQL keywords, aggregate/scalar functions, table names,
+      dot commands and `.mode` arguments, plus history navigation and cursor
+      editing in the interactive Unix terminal editor.
+- [x] `.mode [table|csv|json]` dot command, and a `--mode` alias for `--format`.
+- [x] Query results and write confirmations to files with `-o/--output FILE`
+      for one-shot runs and `.output [FILE|stdout]` in the REPL (first write
+      truncates, subsequent results in the same session append).
+- [x] CLI and integration tests covering non-interactive invocation and each new
+      command; prompts, editing and history side effects remain optional when
+      input is not a terminal.
 
 Acceptance criteria: CLI tests cover non-interactive invocation and each new
 command; interactive behavior remains optional when input is not a terminal.
