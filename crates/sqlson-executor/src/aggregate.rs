@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sqlson_planner::{AggregateFunction, AggregateSpec, ScalarExpr};
 use sqlson_types::{
     BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Error, Key, Result, Schema, Value,
+    int64_to_float64,
 };
 
 use crate::eval::evaluate;
@@ -189,7 +190,9 @@ impl Accumulator {
             },
             Self::SumFloat { sum } => match value {
                 Value::Float64(number) => *sum = Some(sum.unwrap_or_default() + number),
-                Value::Int64(number) => *sum = Some(sum.unwrap_or_default() + *number as f64),
+                Value::Int64(number) => {
+                    *sum = Some(sum.unwrap_or_default() + int64_to_float64(*number));
+                }
                 other => {
                     return Err(Error::type_error(format!(
                         "sum expects a numeric argument, found {}",
@@ -203,7 +206,7 @@ impl Accumulator {
                     *count += 1;
                 }
                 Value::Int64(number) => {
-                    *sum += *number as f64;
+                    *sum += int64_to_float64(*number);
                     *count += 1;
                 }
                 other => {

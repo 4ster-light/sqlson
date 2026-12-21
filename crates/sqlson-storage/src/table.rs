@@ -17,11 +17,15 @@ pub struct Table {
     name: String,
     path: PathBuf,
     schema: Arc<Schema>,
+    data: Arc<MappedFile>,
     delimiter: u8,
 }
 
 impl Table {
-    /// Opens `path` and infers its schema.
+    /// Opens `path`, maps it read-only and infers its schema.
+    ///
+    /// The mapping is kept for the lifetime of the table and shared with every
+    /// scan stream, so a scan never reads through a mapping that was dropped.
     pub fn open(
         path: impl Into<PathBuf>,
         name: impl Into<String>,
@@ -29,12 +33,13 @@ impl Table {
     ) -> Result<Self> {
         let path = path.into();
         let name = name.into();
-        let data = map_file(&path)?;
-        let schema = Arc::new(infer_schema(&path, &name, &data, options)?);
+        let data = Arc::new(MappedFile::open(&path)?);
+        let schema = Arc::new(infer_schema(&path, &name, data.bytes(), options)?);
         Ok(Self {
             name,
             path,
             schema,
+            data,
             delimiter: options.delimiter,
         })
     }
@@ -68,9 +73,9 @@ impl Table {
             ));
         }
         let schema = Arc::new(self.schema.project(projection)?);
-        let data = map_file(&self.path)?;
+        let data = Arc::clone(&self.data);
         let (offset, line) = {
-            let mut reader = RecordReader::new(&data, self.delimiter, &self.path);
+            let mut reader = RecordReader::new(data.bytes(), self.delimiter, &self.path);
             let mut header = Vec::new();
             if !reader.next_record(&mut header)? {
                 return Err(Error::csv(
@@ -83,7 +88,7 @@ impl Table {
         };
         Ok(CsvBatchStream {
             path: self.path.clone(),
-            data: Arc::new(data),
+            data,
             offset,
             line,
             projection: projection.to_vec(),
@@ -98,7 +103,7 @@ impl Table {
 #[derive(Debug)]
 pub struct CsvBatchStream {
     path: PathBuf,
-    data: Arc<Mmap>,
+    data: Arc<MappedFile>,
     offset: usize,
     line: usize,
     projection: Vec<usize>,
@@ -111,16 +116,11 @@ impl Iterator for CsvBatchStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offset >= self.data.len() {
+        let data = self.data.bytes();
+        if self.offset >= data.len() {
             return None;
         }
-        let mut reader = RecordReader::at(
-            &self.data,
-            self.offset,
-            self.delimiter,
-            &self.path,
-            self.line,
-        );
+        let mut reader = RecordReader::at(data, self.offset, self.delimiter, &self.path, self.line);
         let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
         let mut fields = Vec::new();
         let mut values = Vec::with_capacity(self.projection.len());
@@ -131,12 +131,12 @@ impl Iterator for CsvBatchStream {
                 Ok(true) => {
                     let line = reader.record_line();
                     if fields.len() != self.table_schema.len() {
-                        self.offset = self.data.len();
+                        self.offset = data.len();
                         return Some(Err(Error::csv(
                             &self.path,
                             line,
                             format!(
-                                "expected {} fields, found {}",
+                                "expected {} fields from header, found {}",
                                 self.table_schema.len(),
                                 fields.len()
                             ),
@@ -145,21 +145,21 @@ impl Iterator for CsvBatchStream {
                     values.clear();
                     for column_index in &self.projection {
                         let Some(field) = fields.get(*column_index) else {
-                            self.offset = self.data.len();
+                            self.offset = data.len();
                             return Some(Err(Error::Internal(format!(
                                 "column index {column_index} is missing from the scan schema"
                             ))));
                         };
                         let Some(table_field) = self.table_schema.field(*column_index) else {
-                            self.offset = self.data.len();
+                            self.offset = data.len();
                             return Some(Err(Error::Internal(format!(
                                 "column index {column_index} is missing from the table schema"
                             ))));
                         };
-                        let text = match decode_field(&self.data, *field) {
+                        let text = match decode_field(data, *field) {
                             Ok(text) => text,
                             Err(message) => {
-                                self.offset = self.data.len();
+                                self.offset = data.len();
                                 return Some(Err(Error::csv(&self.path, line, message)));
                             }
                         };
@@ -171,7 +171,7 @@ impl Iterator for CsvBatchStream {
                             match Value::parse_scalar(&text, table_field.data_type) {
                                 Ok(value) => value,
                                 Err(error) => {
-                                    self.offset = self.data.len();
+                                    self.offset = data.len();
                                     return Some(Err(Error::csv(
                                         &self.path,
                                         line,
@@ -183,7 +183,7 @@ impl Iterator for CsvBatchStream {
                         values.push(value);
                     }
                     if let Err(error) = builder.push_row(&values) {
-                        self.offset = self.data.len();
+                        self.offset = data.len();
                         return Some(Err(Error::csv(
                             &self.path,
                             reader.record_line(),
@@ -192,7 +192,7 @@ impl Iterator for CsvBatchStream {
                     }
                 }
                 Err(error) => {
-                    self.offset = self.data.len();
+                    self.offset = data.len();
                     return Some(Err(error));
                 }
             }
@@ -207,10 +207,33 @@ impl Iterator for CsvBatchStream {
     }
 }
 
-fn map_file(path: &Path) -> Result<Mmap> {
-    let file = File::open(path).map_err(|error| Error::io(path, error))?;
-    // SAFETY: the file is opened read-only and sqlson never writes to the data
-    // directory. Concurrent truncation of a file being queried is outside the
-    // v1 contract (documented in the README).
-    unsafe { Mmap::map(&file) }.map_err(|error| Error::io(path, error))
+/// A read-only memory mapping retained for as long as it can be read.
+///
+/// This is the only type that owns an `unsafe` mmap call. Keeping the mapping
+/// behind an `Arc` in `Table` ensures every `CsvBatchStream` shares a mapping
+/// whose lifetime covers all reads from it.
+#[derive(Debug)]
+pub(crate) struct MappedFile {
+    mmap: Mmap,
+}
+
+impl MappedFile {
+    // The crate's only unsafe block wraps `memmap2::Mmap::map` here; the
+    // allow is scoped to this function so the rest of storage stays safe.
+    #[allow(unsafe_code)]
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|error| Error::io(path, error))?;
+        // SAFETY: the file is opened read-only and sqlson never writes to the
+        // data directory. The resulting `Mmap` is owned by this struct, which
+        // is retained in an `Arc` by `Table` and cloned into every scan stream,
+        // so the mapping outlives all slice borrows taken from it. Modifying or
+        // truncating the backing file while an engine is open can still fault
+        // on the mapped pages; that is outside the documented v1 contract.
+        let mmap = unsafe { Mmap::map(&file) }.map_err(|error| Error::io(path, error))?;
+        Ok(Self { mmap })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.mmap
+    }
 }

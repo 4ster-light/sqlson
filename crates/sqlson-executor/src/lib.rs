@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use sqlson_planner::PhysicalPlan;
-use sqlson_types::{Batch, BatchStream, Catalog, Result};
+use sqlson_types::{Batch, BatchStream, Catalog, Result, ScanPredicate, ScanRequest};
 
 /// Runs physical plans against a catalog.
 pub struct Executor {
@@ -44,7 +44,12 @@ impl Executor {
                 filters,
                 ..
             } => {
-                let stream = self.catalog.scan(table, projection)?;
+                let request = ScanRequest {
+                    projection: projection.clone(),
+                    predicate: (!filters.is_empty()).then(|| ScanPredicate::new(filters.clone())),
+                    ..ScanRequest::default()
+                };
+                let stream = self.catalog.scan_with(table, &request)?;
                 if filters.is_empty() {
                     Ok(stream)
                 } else {

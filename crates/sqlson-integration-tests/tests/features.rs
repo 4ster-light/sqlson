@@ -274,3 +274,70 @@ fn integer_join_keys_widen_to_float() {
         ]
     );
 }
+
+#[test]
+fn cast_boundaries_and_empty_strings_are_enforced() {
+    let (_directory, engine) = engine();
+
+    let result = engine
+        .query(
+            "SELECT CAST(CAST('-9223372036854775808.0' AS float64) AS int64) AS low, \
+             CAST('9223372036854775807' AS int64) AS high FROM regions LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(rows(&result), vec![vec![int(i64::MIN), int(i64::MAX)]]);
+
+    for value in ["NaN", "9223372036854775808.0", "1e30", "-1e30"] {
+        let sql =
+            format!("SELECT CAST(CAST('{value}' AS float64) AS int64) AS n FROM regions LIMIT 1");
+        let error = engine.query(&sql).unwrap_err();
+        assert!(
+            error.to_string().contains("out of range"),
+            "{value}: {error}"
+        );
+    }
+
+    let result = engine
+        .query(
+            "SELECT CAST('' AS int64) AS empty_int,              CAST('   ' AS int64) AS blank_int,              CAST('' AS float64) AS empty_float,              CAST('   ' AS utf8) AS blank_text FROM regions LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(&result),
+        vec![vec![Value::Null, Value::Null, Value::Null, text("   ")]]
+    );
+}
+
+#[test]
+fn mixed_numeric_comparisons_are_exact_beyond_two_pow_53() {
+    let (_directory, engine) = engine();
+
+    let result = engine
+        .query(
+            "SELECT 1 FROM regions \
+             WHERE 9007199254740993 > 9007199254740992.0 \
+               AND 9007199254740992 = 9007199254740992.0 \
+               AND 9007199254740993 <> 9007199254740992.0 \
+             LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(rows(&result), vec![vec![int(1)]]);
+
+    let result = engine
+        .query(
+            "SELECT 1 FROM regions \
+             WHERE 9223372036854775807 < 9223372036854775808.0 \
+               AND -9223372036854775807 > -9223372036854775808.0 \
+             LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(rows(&result), vec![vec![int(1)]]);
+
+    let result = engine
+        .query(
+            "SELECT CAST(9007199254740993 AS float64) = 9007199254740992.0 AS eq \
+             FROM regions LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(rows(&result), vec![vec![Value::Boolean(true)]]);
+}

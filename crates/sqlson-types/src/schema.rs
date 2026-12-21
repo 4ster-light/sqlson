@@ -1,6 +1,6 @@
 //! Relation schemas and name resolution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::error::{Error, Result};
@@ -160,22 +160,35 @@ impl Schema {
 
     /// Bare column names, qualified only where the bare name would be
     /// ambiguous. Suitable for result headers.
+    ///
+    /// Headers are always unique: if repeated names remain after
+    /// qualification (for example from `SELECT region, region` or duplicate
+    /// aliases), later occurrences get a `_2`, `_3`, ... suffix. This keeps
+    /// table, CSV and JSON output addressable without dropping columns.
     #[must_use]
     pub fn headers(&self) -> Vec<String> {
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for field in &self.fields {
             *seen.entry(field.name.as_str()).or_default() += 1;
         }
-        self.fields
-            .iter()
-            .map(|field| {
-                if seen.get(field.name.as_str()).copied().unwrap_or_default() > 1 {
-                    field.qualified_name()
-                } else {
-                    field.name.clone()
-                }
-            })
-            .collect()
+        let mut used = HashSet::new();
+        let mut headers = Vec::with_capacity(self.fields.len());
+        for field in &self.fields {
+            let base = if seen.get(field.name.as_str()).copied().unwrap_or_default() > 1 {
+                field.qualified_name()
+            } else {
+                field.name.clone()
+            };
+            let mut candidate = base.clone();
+            let mut suffix = 2usize;
+            while used.contains(&candidate) {
+                candidate = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            used.insert(candidate.clone());
+            headers.push(candidate);
+        }
+        headers
     }
 
     /// Concatenates two schemas, as a join does.
@@ -281,6 +294,16 @@ mod tests {
             joined.headers(),
             vec!["region", "sales.amount", "returns.amount"]
         );
+    }
+
+    #[test]
+    fn headers_disambiguate_repeated_bare_names() {
+        let schema = Schema::new(vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("region_2", DataType::Utf8, true),
+        ]);
+        assert_eq!(schema.headers(), vec!["region", "region_2", "region_2_2"]);
     }
 
     #[test]

@@ -3,7 +3,10 @@
 use std::cmp::Ordering;
 
 use sqlson_planner::{BinaryOp, CastTarget, ScalarExpr, ScalarFunction, UnaryOp};
-use sqlson_types::{Array, ArrayBuilder, Batch, DataType, Error, Result, Value};
+use sqlson_types::{
+    Array, ArrayBuilder, Batch, DataType, Error, Result, Value, ValueRef, compare_values,
+    int64_to_float64,
+};
 
 /// Evaluates `expr` against `batch`, producing one array with the same number
 /// of rows as the batch.
@@ -42,51 +45,17 @@ pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch) -> Result<Array> {
     }
 }
 
-/// Casts every value of `array` to `target`.
+/// Casts every value of `array` to `target` using the shared scalar cast
+/// rules in [`Value::cast_to`].
 fn cast_array(array: &Array, target: CastTarget) -> Result<Array> {
     let rows = array.len();
+    let data_type = target.data_type();
     let mut values = Vec::with_capacity(rows);
     for row in 0..rows {
         let value = array.value(row).unwrap_or(Value::Null);
-        values.push(cast_value(&value, target)?);
+        values.push(value.cast_to(data_type)?);
     }
     Array::from_values(values)
-}
-
-fn cast_value(value: &Value, target: CastTarget) -> Result<Value> {
-    match (value, target) {
-        (Value::Null, _) => Ok(Value::Null),
-        (Value::Boolean(inner), CastTarget::Boolean) => Ok(Value::Boolean(*inner)),
-        (Value::Boolean(inner), CastTarget::Utf8) => Ok(Value::Utf8(inner.to_string())),
-        (Value::Boolean(_), _) => Err(Error::type_error(
-            "cannot cast a boolean to a number".to_string(),
-        )),
-        (Value::Int64(inner), CastTarget::Int64) => Ok(Value::Int64(*inner)),
-        (Value::Int64(inner), CastTarget::Float64) => Ok(Value::Float64(*inner as f64)),
-        (Value::Int64(inner), CastTarget::Utf8) => Ok(Value::Utf8(inner.to_string())),
-        (Value::Int64(_), CastTarget::Boolean) => Err(Error::type_error(
-            "cannot cast a number to a boolean".to_string(),
-        )),
-        (Value::Float64(inner), CastTarget::Float64) => Ok(Value::Float64(*inner)),
-        (Value::Float64(inner), CastTarget::Int64) => {
-            let truncated = inner.trunc();
-            // Exactly -2^63 stays valid because it is i64::MIN; anything
-            // beyond the i64 range on either side is rejected.
-            let limit = 2f64.powi(63);
-            if truncated.is_nan() || truncated >= limit || truncated < -limit {
-                return Err(Error::type_error(
-                    "float value is out of range for int64".to_string(),
-                ));
-            }
-            Ok(Value::Int64(truncated as i64))
-        }
-        (Value::Float64(inner), CastTarget::Utf8) => Ok(Value::Utf8(inner.to_string())),
-        (Value::Float64(_), CastTarget::Boolean) => Err(Error::type_error(
-            "cannot cast a number to a boolean".to_string(),
-        )),
-        (Value::Utf8(text), CastTarget::Utf8) => Ok(Value::Utf8(text.clone())),
-        (Value::Utf8(text), other) => Value::parse_scalar(text, other.data_type()),
-    }
 }
 
 /// Applies a scalar function to whole columns.
@@ -316,44 +285,31 @@ fn compare(left: &Array, right: &Array, op: BinaryOp) -> Result<Array> {
 }
 
 fn cell_order(left: &Array, right: &Array, row: usize) -> Result<Option<Ordering>> {
-    match (left, right) {
-        (Array::Null(_), _) | (_, Array::Null(_)) => Ok(None),
-        (Array::Int64(left), Array::Int64(right)) => Ok(compare_optional(
-            left.get(row).copied().flatten(),
-            right.get(row).copied().flatten(),
-        )),
-        (Array::Float64(left), Array::Float64(right)) => Ok(compare_optional(
-            left.get(row).copied().flatten(),
-            right.get(row).copied().flatten(),
-        )),
-        (Array::Int64(left), Array::Float64(right)) => Ok(compare_optional(
-            left.get(row).copied().flatten().map(|value| value as f64),
-            right.get(row).copied().flatten(),
-        )),
-        (Array::Float64(left), Array::Int64(right)) => Ok(compare_optional(
-            left.get(row).copied().flatten(),
-            right.get(row).copied().flatten().map(|value| value as f64),
-        )),
-        (Array::Utf8(left), Array::Utf8(right)) => Ok(compare_optional(
-            left.get(row).and_then(|value| value.as_deref()),
-            right.get(row).and_then(|value| value.as_deref()),
-        )),
-        (Array::Boolean(left), Array::Boolean(right)) => Ok(compare_optional(
-            left.get(row).copied().flatten(),
-            right.get(row).copied().flatten(),
-        )),
-        (left, right) => Err(Error::type_error(format!(
-            "cannot compare {} with {}",
-            left.data_type(),
-            right.data_type()
-        ))),
-    }
+    compare_values(cell_ref(left, row), cell_ref(right, row))
 }
 
-fn compare_optional<T: PartialOrd>(left: Option<T>, right: Option<T>) -> Option<Ordering> {
-    match (left, right) {
-        (Some(left), Some(right)) => left.partial_cmp(&right),
-        _ => None,
+fn cell_ref(array: &Array, row: usize) -> ValueRef<'_> {
+    match array {
+        Array::Boolean(values) => values
+            .get(row)
+            .copied()
+            .flatten()
+            .map_or(ValueRef::Null, ValueRef::Boolean),
+        Array::Int64(values) => values
+            .get(row)
+            .copied()
+            .flatten()
+            .map_or(ValueRef::Null, ValueRef::Int64),
+        Array::Float64(values) => values
+            .get(row)
+            .copied()
+            .flatten()
+            .map_or(ValueRef::Null, ValueRef::Float64),
+        Array::Utf8(values) => values
+            .get(row)
+            .and_then(|value| value.as_deref())
+            .map_or(ValueRef::Null, ValueRef::Utf8),
+        Array::Null(_) => ValueRef::Null,
     }
 }
 
@@ -454,7 +410,7 @@ fn to_float64(array: &Array) -> Result<Vec<Option<f64>>> {
         Array::Float64(values) => Ok(values.clone()),
         Array::Int64(values) => Ok(values
             .iter()
-            .map(|value| value.map(|value| value as f64))
+            .map(|value| value.map(int64_to_float64))
             .collect()),
         Array::Null(rows) => Ok(vec![None; *rows]),
         other => Err(Error::type_error(format!(
@@ -572,6 +528,35 @@ mod tests {
             evaluate(&truncated, &batch).unwrap(),
             Array::Int64(vec![Some(1), None, Some(3)])
         );
+    }
+
+    #[test]
+    fn casts_validate_float_to_int_range_and_nan() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
+        let make = |value: Option<f64>| {
+            let batch =
+                Batch::try_new(Arc::clone(&schema), vec![Array::Float64(vec![value])]).unwrap();
+            let expr = ScalarExpr::Cast {
+                expr: Box::new(ScalarExpr::Column {
+                    index: 0,
+                    data_type: DataType::Float64,
+                    name: "x".to_string(),
+                }),
+                target: CastTarget::Int64,
+            };
+            evaluate(&expr, &batch)
+        };
+        assert_eq!(
+            make(Some(-(2f64.powi(63)))).unwrap(),
+            Array::Int64(vec![Some(i64::MIN)])
+        );
+        for value in [f64::NAN, 2f64.powi(63), f64::INFINITY, f64::NEG_INFINITY] {
+            let error = make(Some(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("out of range"),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[test]

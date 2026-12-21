@@ -34,6 +34,19 @@ pub fn parse_sql(input: &str) -> Result<Select> {
     Parser::new(tokens).parse_select()
 }
 
+/// Maximum nesting depth of expression parsing, including parentheses, unary
+/// operators, casts and function calls. Bounding recursion here keeps deeply
+/// nested user input from overflowing the thread stack.
+const MAX_EXPRESSION_DEPTH: usize = 64;
+
+/// Maximum total number of expression nodes per parsed statement.
+///
+/// This bounds flat operator chains such as `a OR a OR ...` or `1 + 1 + ...`,
+/// which build left-nested ASTs without increasing recursion depth while
+/// parsing but still produce deeply recursive trees for planning, evaluation
+/// and dropping.
+const MAX_EXPRESSION_NODES: usize = 1024;
+
 /// Fallback used only if a `Parser` is constructed from an empty token vector.
 /// `tokenize` always emits an EOF token, so this is never returned in practice.
 const EOF_TOKEN: Token = Token {
@@ -44,11 +57,18 @@ const EOF_TOKEN: Token = Token {
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
+    expression_depth: usize,
+    expression_nodes: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, index: 0 }
+        Self {
+            tokens,
+            index: 0,
+            expression_depth: 0,
+            expression_nodes: 0,
+        }
     }
 
     fn current(&self) -> &Token {
@@ -313,30 +333,78 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.with_expression_depth(Self::parse_or)
+    }
+
+    fn with_expression_depth<F>(&mut self, parse: F) -> Result<Expr>
+    where
+        F: FnOnce(&mut Self) -> Result<Expr>,
+    {
+        if self.expression_depth >= MAX_EXPRESSION_DEPTH {
+            return Err(Error::syntax(
+                format!("expression nesting exceeds the maximum depth of {MAX_EXPRESSION_DEPTH}"),
+                self.current().location,
+            ));
+        }
+        self.expression_depth += 1;
+        let result = parse(self);
+        self.expression_depth -= 1;
+        result
+    }
+
+    fn charge_node(&mut self, location: Location) -> Result<()> {
+        self.expression_nodes += 1;
+        if self.expression_nodes > MAX_EXPRESSION_NODES {
+            return Err(Error::syntax(
+                format!("expression exceeds the maximum size of {MAX_EXPRESSION_NODES} nodes"),
+                location,
+            ));
+        }
+        Ok(())
+    }
+
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        left: Expr,
+        right: Expr,
+        location: Location,
+    ) -> Result<Expr> {
+        self.charge_node(location)?;
+        Ok(binary(op, left, right))
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
         let mut expr = self.parse_and()?;
-        while self.consume_keyword(Keyword::Or) {
+        loop {
+            let location = self.current().location;
+            if !self.consume_keyword(Keyword::Or) {
+                break;
+            }
             let right = self.parse_and()?;
-            expr = binary(BinaryOp::Or, expr, right);
+            expr = self.binary(BinaryOp::Or, expr, right, location)?;
         }
         Ok(expr)
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
         let mut expr = self.parse_not()?;
-        while self.consume_keyword(Keyword::And) {
+        loop {
+            let location = self.current().location;
+            if !self.consume_keyword(Keyword::And) {
+                break;
+            }
             let right = self.parse_not()?;
-            expr = binary(BinaryOp::And, expr, right);
+            expr = self.binary(BinaryOp::And, expr, right, location)?;
         }
         Ok(expr)
     }
 
     fn parse_not(&mut self) -> Result<Expr> {
+        let location = self.current().location;
         if self.consume_keyword(Keyword::Not) {
-            let expr = self.parse_not()?;
+            self.charge_node(location)?;
+            let expr = self.with_expression_depth(Self::parse_not)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
@@ -348,6 +416,7 @@ impl Parser {
     fn parse_comparison(&mut self) -> Result<Expr> {
         let mut expr = self.parse_additive()?;
         loop {
+            let location = self.current().location;
             let op = match self.current().kind {
                 TokenKind::Eq => Some(BinaryOp::Eq),
                 TokenKind::NotEq => Some(BinaryOp::NotEq),
@@ -360,8 +429,9 @@ impl Parser {
             if let Some(op) = op {
                 self.advance();
                 let right = self.parse_additive()?;
-                expr = binary(op, expr, right);
+                expr = self.binary(op, expr, right, location)?;
             } else if self.consume_keyword(Keyword::Is) {
+                self.charge_node(location)?;
                 let negated = self.consume_keyword(Keyword::Not);
                 self.expect_keyword(Keyword::Null)?;
                 expr = Expr::IsNull {
@@ -378,6 +448,7 @@ impl Parser {
     fn parse_additive(&mut self) -> Result<Expr> {
         let mut expr = self.parse_multiplicative()?;
         loop {
+            let location = self.current().location;
             let op = if self.consume_punct(&TokenKind::Plus) {
                 Some(BinaryOp::Add)
             } else if self.consume_punct(&TokenKind::Minus) {
@@ -387,7 +458,7 @@ impl Parser {
             };
             let Some(op) = op else { break };
             let right = self.parse_multiplicative()?;
-            expr = binary(op, expr, right);
+            expr = self.binary(op, expr, right, location)?;
         }
         Ok(expr)
     }
@@ -395,6 +466,7 @@ impl Parser {
     fn parse_multiplicative(&mut self) -> Result<Expr> {
         let mut expr = self.parse_unary()?;
         loop {
+            let location = self.current().location;
             let op = if self.consume_punct(&TokenKind::Star) {
                 Some(BinaryOp::Multiply)
             } else if self.consume_punct(&TokenKind::Slash) {
@@ -406,12 +478,13 @@ impl Parser {
             };
             let Some(op) = op else { break };
             let right = self.parse_unary()?;
-            expr = binary(op, expr, right);
+            expr = self.binary(op, expr, right, location)?;
         }
         Ok(expr)
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
+        let location = self.current().location;
         let op = if self.consume_punct(&TokenKind::Minus) {
             Some(UnaryOp::Negate)
         } else if self.consume_punct(&TokenKind::Plus) {
@@ -420,7 +493,8 @@ impl Parser {
             None
         };
         if let Some(op) = op {
-            let expr = self.parse_unary()?;
+            self.charge_node(location)?;
+            let expr = self.with_expression_depth(Self::parse_unary)?;
             return Ok(Expr::Unary {
                 op,
                 expr: Box::new(expr),
@@ -431,6 +505,7 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr> {
         let location = self.current().location;
+        self.charge_node(location)?;
         match self.current().kind.clone() {
             TokenKind::Number(text) => {
                 self.advance();
@@ -662,5 +737,72 @@ mod tests {
     fn rejects_unknown_cast_types() {
         let error = parse_sql("SELECT CAST(a AS uuid) FROM t").unwrap_err();
         assert!(error.to_string().contains("unknown type 'uuid'"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_parentheses() {
+        let depth = MAX_EXPRESSION_DEPTH + 5;
+        let sql = format!("SELECT {}a{} FROM t", "(".repeat(depth), ")".repeat(depth));
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum depth"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_unary_operators() {
+        let depth = MAX_EXPRESSION_DEPTH + 5;
+        let sql = format!("SELECT {}a FROM t", "NOT ".repeat(depth));
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum depth"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_casts() {
+        let depth = MAX_EXPRESSION_DEPTH + 5;
+        let sql = format!(
+            "SELECT {}a{} FROM t",
+            "CAST(".repeat(depth),
+            " AS int64)".repeat(depth)
+        );
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum depth"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_function_calls() {
+        let depth = MAX_EXPRESSION_DEPTH + 5;
+        let sql = format!(
+            "SELECT {}a{} FROM t",
+            "lower(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum depth"), "{error}");
+    }
+
+    #[test]
+    fn rejects_deeply_nested_unary_minus() {
+        let depth = MAX_EXPRESSION_DEPTH + 5;
+        let sql = format!("SELECT {}a FROM t", "- ".repeat(depth));
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum depth"), "{error}");
+    }
+
+    #[test]
+    fn rejects_long_flat_binary_chains() {
+        let terms = MAX_EXPRESSION_NODES + 10;
+        let sql = format!("SELECT 1{} FROM t", " + 1".repeat(terms));
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum size"), "{error}");
+
+        let sql = format!("SELECT a{} FROM t", " OR a".repeat(terms));
+        let error = parse_sql(&sql).unwrap_err();
+        assert!(error.to_string().contains("maximum size"), "{error}");
+    }
+
+    #[test]
+    fn accepts_reasonable_expression_nesting() {
+        let depth = MAX_EXPRESSION_DEPTH / 2;
+        let sql = format!("SELECT {}a{} FROM t", "(".repeat(depth), ")".repeat(depth));
+        assert!(parse_sql(&sql).is_ok());
     }
 }

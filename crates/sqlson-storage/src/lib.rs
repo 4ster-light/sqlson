@@ -4,12 +4,16 @@
 //! the table name, the first record is the header, and column types are
 //! inferred from a sample of rows. Types can be overridden per column with
 //! [`CsvOptions`]. Scans decode only the projected columns.
+//!
+//! Files are mapped read-only when the catalog opens and each mapping is
+//! retained for the lifetime of the table (and cloned into active scan
+//! streams), so a scan never uses a mapping it did not keep alive. The single
+//! `unsafe` boundary is `table::MappedFile`. As with any memory-mapped
+//! reader, callers must not modify or truncate backing files while an engine
+//! is open.
 
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-// The single unsafe block wraps `memmap2::Mmap::map`, which is unsafe because
-// the mapping assumes the file is not truncated while it is mapped.
-#![allow(unsafe_code)]
 
 mod csv;
 mod infer;
@@ -114,7 +118,10 @@ impl TypeOverrides {
 pub struct CsvOptions {
     /// Field delimiter, `,` by default.
     pub delimiter: u8,
-    /// Number of rows sampled when inferring column types.
+    /// Number of leading data records sampled when inferring column types
+    /// (1000 by default). Only these rows influence inference; values in
+    /// later rows that do not fit the inferred type cause a scan error. Use
+    /// [`TypeOverrides`] when a column needs a wider type.
     pub sample_rows: usize,
     /// Explicit column types, applied after inference.
     pub overrides: TypeOverrides,
@@ -325,6 +332,19 @@ mod tests {
             schema.field(2).map(|field| field.data_type),
             Some(DataType::Utf8)
         );
+    }
+
+    #[test]
+    fn sample_limit_errors_when_later_rows_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.csv"), "a\n1\nnot-an-int\n").unwrap();
+        let options = CsvOptions::default().with_sample_rows(1);
+        let catalog = CsvCatalog::open(dir.path(), options).unwrap();
+        let mut stream = catalog.scan("t", &[0]).unwrap();
+        let error = stream.next().unwrap().unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("column 'a'"), "{message}");
+        assert!(message.contains("not an int64 value"), "{message}");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::schema::Schema;
-use crate::value::{DataType, Value};
+use crate::value::{DataType, Value, int64_to_float64};
 
 /// Target number of rows in a batch.
 ///
@@ -192,7 +192,9 @@ impl ArrayBuilder {
             (Self::Int64(values), Value::Int64(value)) => values.push(Some(*value)),
             (Self::Int64(values), Value::Null) => values.push(None),
             (Self::Float64(values), Value::Float64(value)) => values.push(Some(*value)),
-            (Self::Float64(values), Value::Int64(value)) => values.push(Some(*value as f64)),
+            (Self::Float64(values), Value::Int64(value)) => {
+                values.push(Some(int64_to_float64(*value)));
+            }
             (Self::Float64(values), Value::Null) => values.push(None),
             (Self::Utf8(values), Value::Utf8(value)) => values.push(Some(value.clone())),
             (Self::Utf8(values), Value::Null) => values.push(None),

@@ -3,8 +3,10 @@
 //! Two optimizations run before physical planning:
 //!
 //! 1. Predicate pushdown moves `WHERE` conjuncts into the scans or join inputs
-//!    that produce their columns, so filters run as early as possible.
-//! 2. Projection pruning narrows each scan to the columns its consumers need.
+//!    that produce their columns, so filters run as early as possible in the
+//!    executor (as a filter stream above each scan, not inside storage).
+//! 2. Projection pruning narrows each catalog scan to the columns its
+//!    consumers need.
 
 use std::collections::BTreeSet;
 

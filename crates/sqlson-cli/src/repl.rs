@@ -1,6 +1,6 @@
 //! Interactive shell over the engine.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 
 use anyhow::Result;
 use sqlson::Engine;
@@ -19,8 +19,8 @@ pub(crate) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
     input: &mut dyn BufRead,
+    interactive: bool,
 ) -> Result<()> {
-    let interactive = std::io::stdin().is_terminal();
     if interactive {
         writeln!(
             out,
