@@ -326,6 +326,18 @@ pub struct ColumnStatistics {
     pub max: Option<Value>,
 }
 
+impl ColumnStatistics {
+    /// Creates statistics for an all-null or empty column.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            null_count: 0,
+            min: None,
+            max: None,
+        }
+    }
+}
+
 /// Table-level statistics exposed as an optional catalog hint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableStatistics {
@@ -333,6 +345,14 @@ pub struct TableStatistics {
     pub row_count: usize,
     /// Per-column statistics in table schema order.
     pub columns: Vec<ColumnStatistics>,
+}
+
+impl TableStatistics {
+    /// Statistics for column `index`, when it exists.
+    #[must_use]
+    pub fn column(&self, index: usize) -> Option<&ColumnStatistics> {
+        self.columns.get(index)
+    }
 }
 
 /// An opaque predicate hint attached to a [`ScanRequest`].

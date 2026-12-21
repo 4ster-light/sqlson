@@ -1430,6 +1430,34 @@ mod tests {
     }
 
     #[test]
+    fn statistics_count_rows_nulls_and_extremes() {
+        let dir = write_fixture();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        let stats = catalog.table_statistics("sales").unwrap().unwrap();
+        assert_eq!(stats.row_count, 3);
+        assert_eq!(stats.columns.len(), 3);
+        assert_eq!(stats.columns[0].null_count, 0);
+        assert_eq!(stats.columns[0].min, Some(Value::Utf8("north".to_string())));
+        assert_eq!(stats.columns[0].max, Some(Value::Utf8("south".to_string())));
+        assert_eq!(
+            stats.columns[1].min,
+            Some(Value::Decimal(Decimal::parse("3.5").unwrap()))
+        );
+        assert_eq!(
+            stats.columns[1].max,
+            Some(Value::Decimal(Decimal::parse("10.5").unwrap()))
+        );
+        assert_eq!(stats.columns[2].null_count, 1);
+        assert_eq!(stats.columns[2].min, Some(Value::Boolean(false)));
+        assert_eq!(stats.columns[2].max, Some(Value::Boolean(true)));
+
+        // The cache returns an equivalent summary on later calls.
+        let again = catalog.table_statistics("sales").unwrap().unwrap();
+        assert_eq!(again, stats);
+        assert!(catalog.table_statistics("nope").is_err());
+    }
+
+    #[test]
     fn rejects_unknown_override_targets() {
         let dir = write_fixture();
         let mut options = CsvOptions::default();

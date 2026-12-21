@@ -324,10 +324,17 @@ A query goes through four stages:
    that subquery.
 4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV,
    written-table or Parquet scan, filter stream, projection, hash join, hash
-   aggregate, distinct, sort, limit. Uncorrelated subqueries run once per outer
-   batch; correlated subqueries run per outer row with the bound parameter
-   values. Write statements plan their source query and atomically commit
-   through the catalog; `COPY TO` streams rows to a temporary CSV file.
+   aggregate, distinct, sort, limit. Filters build `SelectionVector`s, and
+   filtered projections are late-materialized so only columns referenced by
+   the projection are gathered for surviving rows. Joins materialize the build
+   side column by column, dictionary-encode text keys and partition the build
+   table into radix buckets; grouping and `DISTINCT` also compare dictionary
+   codes for text columns. Table and column statistics (row count, null count,
+   min/max) are exposed by the catalog and row counts are used by the executor
+   as join build-size hints. Uncorrelated subqueries run once per outer batch;
+   correlated subqueries run per outer row with the bound parameter values.
+   Write statements plan their source query and atomically commit through the
+   catalog; `COPY TO` streams rows to a temporary CSV file.
 
 Join-order selection treats maximal inner-join regions as reorderable and
 estimates leaf cardinalities from `Catalog::table_statistics` when available
@@ -351,13 +358,18 @@ projected rows across every part of a table (mapped, buffered, gzip,
 headerless or with configured null markers), and consults cached row/column
 statistics over all parts when the hint is set to prune scans whose predicate
 cannot match. `FilterStream` still evaluates residual predicates such as
-function calls, arithmetic or subquery/correlated expressions.
+function calls, arithmetic or subquery/correlated expressions, and a filtered
+scan or `Filter` feeding a `Project` is fused into `FilterProjectStream` so
+late materialization avoids gathering predicate-only columns for rejected
+rows. Hash aggregation and `DISTINCT` dictionary-encode text keys, while hash
+joins use radix partitions over a columnar build side with exact
+`int64`/`float64`/`decimal` key equality and preserved probe/build order.
 
 ## Layout
 
 | Crate                      | Responsibility                               | Depends on                                |
 |----------------------------|----------------------------------------------|-------------------------------------------|
-| `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
+| `sqlson-types`             | Values, decimals, schema, errors, batches, selection vectors, dictionaries, `Catalog` | nothing internal                          |
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
 | `sqlson-storage`           | Retained mmap/buffered CSV catalog, gzip/multi-file tables, inference, overrides, pushdown, statistics, WAL, checkpoints, buffer pool, snapshots | types                                     |
@@ -378,6 +390,7 @@ nix develop
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
+cargo bench -p sqlson-integration-tests --bench vectorized
 nix flake check      # fmt, clippy and test checks in the Nix sandbox
 ```
 
@@ -518,8 +531,9 @@ with WAL recovery, table checkpoints, a buffer pool and read snapshots.
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
-1. Execution performance: selection vectors and late materialization, string
-   dictionaries, parallel morsel-driven execution, radix joins, statistics.
+1. Execution performance: parallel morsel-driven execution (selection vectors,
+   late materialization, string dictionaries, radix joins and statistics are
+   implemented).
 2. CLI quality of life: history, completion, `.mode`, writing results to files.
 
 ## Contributing

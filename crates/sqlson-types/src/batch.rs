@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::schema::Schema;
-use crate::value::{DataType, Value, int64_to_float64};
+use crate::selection::SelectionVector;
+use crate::value::{DataType, Value, ValueRef, int64_to_float64};
 
 /// Target number of rows in a batch.
 ///
@@ -94,7 +95,46 @@ impl Array {
     /// True when `index` is in bounds and null.
     #[must_use]
     pub fn is_null(&self, index: usize) -> bool {
-        self.value(index).is_none_or(|value| value.is_null())
+        match self {
+            Self::Boolean(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Int64(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Float64(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Decimal(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Utf8(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Null(_) => true,
+        }
+    }
+
+    /// Borrows the value at `index` without cloning text.
+    #[must_use]
+    pub fn value_ref(&self, index: usize) -> ValueRef<'_> {
+        match self {
+            Self::Boolean(values) => values
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(ValueRef::Null, ValueRef::Boolean),
+            Self::Int64(values) => values
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(ValueRef::Null, ValueRef::Int64),
+            Self::Float64(values) => values
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(ValueRef::Null, ValueRef::Float64),
+            Self::Decimal(values) => values
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(ValueRef::Null, ValueRef::Decimal),
+            Self::Utf8(values) => values
+                .get(index)
+                .and_then(|value| value.as_deref())
+                .map_or(ValueRef::Null, ValueRef::Utf8),
+            Self::Null(_) => ValueRef::Null,
+        }
     }
 
     /// Gathers the rows at `indices` into a new array.
@@ -131,6 +171,48 @@ impl Array {
                 indices
                     .iter()
                     .map(|index| values.get(*index).cloned().flatten())
+                    .collect(),
+            ),
+            Self::Null(_) => Self::Null(indices.len()),
+        }
+    }
+
+    /// Gathers optional positions, producing nulls where the position is
+    /// absent or out of bounds.
+    ///
+    /// Used by outer joins, where output rows may come from one input or the
+    /// other and the missing side is padded with nulls.
+    #[must_use]
+    pub fn take_optional(&self, indices: &[Option<usize>]) -> Self {
+        match self {
+            Self::Boolean(values) => Self::Boolean(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
+                    .collect(),
+            ),
+            Self::Int64(values) => Self::Int64(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
+                    .collect(),
+            ),
+            Self::Float64(values) => Self::Float64(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
+                    .collect(),
+            ),
+            Self::Decimal(values) => Self::Decimal(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
+                    .collect(),
+            ),
+            Self::Utf8(values) => Self::Utf8(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).cloned().flatten()))
                     .collect(),
             ),
             Self::Null(_) => Self::Null(indices.len()),
@@ -277,6 +359,52 @@ impl ArrayBuilder {
         self.len() == 0
     }
 
+    /// Appends another array's values in bulk.
+    ///
+    /// Integer columns widen into float builders, matching [`ArrayBuilder::push`].
+    pub fn append_array(&mut self, array: &Array) -> Result<()> {
+        match (self, array) {
+            (Self::Boolean(values), Array::Boolean(source)) => {
+                values.extend(source.iter().copied());
+            }
+            (Self::Int64(values), Array::Int64(source)) => {
+                values.extend(source.iter().copied());
+            }
+            (Self::Float64(values), Array::Float64(source)) => {
+                values.extend(source.iter().copied());
+            }
+            (Self::Float64(values), Array::Int64(source)) => {
+                values.extend(source.iter().map(|value| value.map(int64_to_float64)));
+            }
+            (Self::Float64(values), Array::Decimal(source)) => {
+                values.extend(source.iter().map(|value| value.map(Decimal::to_f64)));
+            }
+            (Self::Decimal(values), Array::Decimal(source)) => {
+                values.extend(source.iter().copied());
+            }
+            (Self::Decimal(values), Array::Int64(source)) => {
+                values.extend(source.iter().map(|value| value.map(Decimal::from_i64)));
+            }
+            (Self::Utf8(values), Array::Utf8(source)) => {
+                values.extend(source.iter().cloned());
+            }
+            (Self::Null(len), Array::Null(other)) => {
+                *len += *other;
+            }
+            (builder, Array::Null(rows)) => {
+                for _ in 0..*rows {
+                    builder.push_null();
+                }
+            }
+            (builder, array) => {
+                for row in 0..array.len() {
+                    builder.push(&array.value(row).unwrap_or(Value::Null))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Finishes the column.
     #[must_use]
     pub fn finish(self) -> Array {
@@ -387,6 +515,20 @@ impl Batch {
                 .map(|column| column.value(index).unwrap_or(Value::Null))
                 .collect()
         })
+    }
+
+    /// Gathers selected rows into a new compact batch.
+    pub fn gather(&self, indices: &[usize]) -> Result<Self> {
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for column in &self.columns {
+            columns.push(column.take(indices));
+        }
+        Self::try_new(Arc::clone(&self.schema), columns)
+    }
+
+    /// Gathers the rows at `selection` into a new compact batch.
+    pub fn take_selection(&self, selection: &SelectionVector) -> Result<Self> {
+        self.gather(selection.as_slice())
     }
 
     /// Iterates over rows as owned values.
@@ -501,6 +643,67 @@ mod tests {
     fn selection_keeps_requested_rows() {
         let array = Array::Int64(vec![Some(10), None, Some(30)]);
         assert_eq!(array.take(&[2, 0]), Array::Int64(vec![Some(30), Some(10)]));
+    }
+
+    #[test]
+    fn selection_gathers_rows_and_optional_positions() {
+        let batch = Batch::try_new(
+            schema(),
+            vec![
+                Array::Int64(vec![Some(1), Some(2), Some(3)]),
+                Array::Utf8(vec![Some("a".to_string()), None, Some("c".to_string())]),
+            ],
+        )
+        .unwrap();
+        let selection = SelectionVector::from_mask(&[false, true, true]);
+        let selected = batch.take_selection(&selection).unwrap();
+        assert_eq!(selected.num_rows(), 2);
+        assert_eq!(
+            selected.column(0).unwrap(),
+            &Array::Int64(vec![Some(2), Some(3)])
+        );
+        assert_eq!(
+            selected.column(1).unwrap(),
+            &Array::Utf8(vec![None, Some("c".to_string())])
+        );
+
+        let gathered = batch.gather(&[2, 0]).unwrap();
+        assert_eq!(
+            gathered.column(0).unwrap(),
+            &Array::Int64(vec![Some(3), Some(1)])
+        );
+        assert_eq!(
+            batch
+                .column(0)
+                .unwrap()
+                .take_optional(&[Some(1), None, Some(0)]),
+            Array::Int64(vec![Some(2), None, Some(1)])
+        );
+    }
+
+    #[test]
+    fn builders_append_arrays_and_widen_integers() {
+        let mut builder = ArrayBuilder::new(DataType::Float64);
+        builder
+            .append_array(&Array::Float64(vec![Some(1.5), None]))
+            .unwrap();
+        builder
+            .append_array(&Array::Int64(vec![Some(2), None]))
+            .unwrap();
+        assert_eq!(
+            builder.finish(),
+            Array::Float64(vec![Some(1.5), None, Some(2.0), None])
+        );
+    }
+
+    #[test]
+    fn value_refs_and_nulls_do_not_clone_text() {
+        let array = Array::Utf8(vec![Some("hello".to_string()), None]);
+        assert!(!array.is_null(0));
+        assert!(array.is_null(1));
+        assert!(array.is_null(9));
+        assert_eq!(array.value_ref(0), ValueRef::Utf8("hello"));
+        assert_eq!(array.value_ref(1), ValueRef::Null);
     }
 
     #[test]

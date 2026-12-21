@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use sqlson_planner::{BinaryOp, CastTarget, ScalarExpr, ScalarFunction, UnaryOp};
 use sqlson_types::{
-    Array, ArrayBuilder, Batch, DataType, Decimal, Error, Result, Value, ValueRef, compare_values,
-    int64_to_float64,
+    Array, ArrayBuilder, Batch, DataType, Decimal, Error, Result, SelectionVector, Value, ValueRef,
+    compare_values, int64_to_float64,
 };
 
 use crate::EvalContext;
@@ -14,9 +14,40 @@ use crate::EvalContext;
 /// Evaluates `expr` against `batch`, producing one array with the same number
 /// of rows as the batch.
 pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch, ctx: &EvalContext) -> Result<Array> {
+    evaluate_rows(expr, batch, ctx, None)
+}
+
+/// Evaluates `expr` only for the selected rows of `batch`.
+///
+/// Columns are gathered through the selection vector only when an expression
+/// actually references them, which is the late-materialization path used by
+/// filtered projections: rows rejected by a predicate never gather payload
+/// columns.
+pub(crate) fn evaluate_selected(
+    expr: &ScalarExpr,
+    batch: &Batch,
+    selection: &SelectionVector,
+    ctx: &EvalContext,
+) -> Result<Array> {
+    evaluate_rows(expr, batch, ctx, Some(selection))
+}
+
+fn evaluate_rows(
+    expr: &ScalarExpr,
+    batch: &Batch,
+    ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
+) -> Result<Array> {
+    let rows = selection.map_or(batch.num_rows(), SelectionVector::len);
     match expr {
-        ScalarExpr::Literal(value) => Ok(constant_array(value, batch.num_rows())),
-        ScalarExpr::Column { index, .. } => Ok(batch.column(*index)?.clone()),
+        ScalarExpr::Literal(value) => Ok(constant_array(value, rows)),
+        ScalarExpr::Column { index, .. } => {
+            let column = batch.column(*index)?;
+            Ok(match selection {
+                Some(selection) => column.take(selection.as_slice()),
+                None => column.clone(),
+            })
+        }
         ScalarExpr::Parameter {
             index, data_type, ..
         } => {
@@ -25,19 +56,19 @@ pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch, ctx: &EvalContext) -> R
                     "correlation parameter {index} is missing from the execution context"
                 ))
             })?;
-            array_from_value(&value, *data_type, batch.num_rows())
+            array_from_value(&value, *data_type, rows)
         }
         ScalarExpr::Unary { op, expr } => {
-            let input = evaluate(expr, batch, ctx)?;
+            let input = evaluate_rows(expr, batch, ctx, selection)?;
             unary(*op, &input)
         }
         ScalarExpr::Binary { op, left, right } => {
-            let left = evaluate(left, batch, ctx)?;
-            let right = evaluate(right, batch, ctx)?;
+            let left = evaluate_rows(left, batch, ctx, selection)?;
+            let right = evaluate_rows(right, batch, ctx, selection)?;
             binary(*op, &left, &right)
         }
         ScalarExpr::IsNull { expr, negated } => {
-            let input = evaluate(expr, batch, ctx)?;
+            let input = evaluate_rows(expr, batch, ctx, selection)?;
             let mut values = Vec::with_capacity(input.len());
             for row in 0..input.len() {
                 values.push(Some(input.is_null(row) != *negated));
@@ -45,13 +76,13 @@ pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch, ctx: &EvalContext) -> R
             Ok(Array::Boolean(values))
         }
         ScalarExpr::Cast { expr, target } => {
-            let input = evaluate(expr, batch, ctx)?;
+            let input = evaluate_rows(expr, batch, ctx, selection)?;
             cast_array(&input, *target)
         }
         ScalarExpr::Function { function, args } => {
             let mut columns = Vec::with_capacity(args.len());
             for arg in args {
-                columns.push(evaluate(arg, batch, ctx)?);
+                columns.push(evaluate_rows(arg, batch, ctx, selection)?);
             }
             call_function(*function, &columns)
         }
@@ -59,15 +90,15 @@ pub(crate) fn evaluate(expr: &ScalarExpr, batch: &Batch, ctx: &EvalContext) -> R
             plan,
             outer_args,
             data_type,
-        } => evaluate_scalar_subquery(plan, outer_args, *data_type, batch, ctx),
+        } => evaluate_scalar_subquery(plan, outer_args, *data_type, batch, ctx, selection),
         ScalarExpr::InSubquery {
             expr,
             plan,
             outer_args,
             negated,
-        } => evaluate_in_subquery(expr, plan, outer_args, *negated, batch, ctx),
+        } => evaluate_in_subquery(expr, plan, outer_args, *negated, batch, ctx, selection),
         ScalarExpr::Exists { plan, outer_args } => {
-            evaluate_exists_subquery(plan, outer_args, batch, ctx)
+            evaluate_exists_subquery(plan, outer_args, batch, ctx, selection)
         }
     }
 }
@@ -84,10 +115,11 @@ fn outer_arg_arrays(
     outer_args: &[ScalarExpr],
     batch: &Batch,
     ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
 ) -> Result<Vec<Array>> {
     let mut arrays = Vec::with_capacity(outer_args.len());
     for arg in outer_args {
-        arrays.push(evaluate(arg, batch, ctx)?);
+        arrays.push(evaluate_rows(arg, batch, ctx, selection)?);
     }
     Ok(arrays)
 }
@@ -105,13 +137,14 @@ fn evaluate_scalar_subquery(
     data_type: DataType,
     batch: &Batch,
     ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
 ) -> Result<Array> {
-    let rows = batch.num_rows();
+    let rows = selection.map_or(batch.num_rows(), SelectionVector::len);
     if outer_args.is_empty() {
         let value = run_scalar_subquery(plan, Vec::new(), ctx)?;
         return array_from_value(&value, data_type, rows);
     }
-    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx)?;
+    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx, selection)?;
     let mut builder = ArrayBuilder::with_capacity(data_type, rows);
     for row in 0..rows {
         let value = run_scalar_subquery(plan, row_params(&arg_arrays, row), ctx)?;
@@ -127,8 +160,9 @@ fn evaluate_in_subquery(
     negated: bool,
     batch: &Batch,
     ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
 ) -> Result<Array> {
-    let left = evaluate(expr, batch, ctx)?;
+    let left = evaluate_rows(expr, batch, ctx, selection)?;
     let rows = left.len();
     let mut output = Vec::with_capacity(rows);
     if outer_args.is_empty() {
@@ -139,7 +173,7 @@ fn evaluate_in_subquery(
         }
         return Ok(Array::Boolean(output));
     }
-    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx)?;
+    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx, selection)?;
     for row in 0..rows {
         let values = run_value_list(plan, row_params(&arg_arrays, row), ctx)?;
         let value = left.value(row).unwrap_or(Value::Null);
@@ -153,13 +187,14 @@ fn evaluate_exists_subquery(
     outer_args: &[ScalarExpr],
     batch: &Batch,
     ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
 ) -> Result<Array> {
-    let rows = batch.num_rows();
+    let rows = selection.map_or(batch.num_rows(), SelectionVector::len);
     if outer_args.is_empty() {
         let exists = run_exists(plan, Vec::new(), ctx)?;
         return Ok(Array::Boolean(vec![Some(exists); rows]));
     }
-    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx)?;
+    let arg_arrays = outer_arg_arrays(outer_args, batch, ctx, selection)?;
     let mut output = Vec::with_capacity(rows);
     for row in 0..rows {
         output.push(Some(run_exists(plan, row_params(&arg_arrays, row), ctx)?));
@@ -559,37 +594,7 @@ fn compare(left: &Array, right: &Array, op: BinaryOp) -> Result<Array> {
 }
 
 fn cell_order(left: &Array, right: &Array, row: usize) -> Result<Option<Ordering>> {
-    compare_values(cell_ref(left, row), cell_ref(right, row))
-}
-
-fn cell_ref(array: &Array, row: usize) -> ValueRef<'_> {
-    match array {
-        Array::Boolean(values) => values
-            .get(row)
-            .copied()
-            .flatten()
-            .map_or(ValueRef::Null, ValueRef::Boolean),
-        Array::Int64(values) => values
-            .get(row)
-            .copied()
-            .flatten()
-            .map_or(ValueRef::Null, ValueRef::Int64),
-        Array::Float64(values) => values
-            .get(row)
-            .copied()
-            .flatten()
-            .map_or(ValueRef::Null, ValueRef::Float64),
-        Array::Decimal(values) => values
-            .get(row)
-            .copied()
-            .flatten()
-            .map_or(ValueRef::Null, ValueRef::Decimal),
-        Array::Utf8(values) => values
-            .get(row)
-            .and_then(|value| value.as_deref())
-            .map_or(ValueRef::Null, ValueRef::Utf8),
-        Array::Null(_) => ValueRef::Null,
-    }
+    compare_values(left.value_ref(row), right.value_ref(row))
 }
 
 fn arithmetic(op: BinaryOp, left: &Array, right: &Array) -> Result<Array> {

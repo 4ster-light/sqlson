@@ -8,7 +8,9 @@ use sqlson_types::{BatchStream, Catalog, Result, ScanExpr, ScanPredicate, ScanRe
 
 use crate::aggregate::HashAggregateStream;
 use crate::join::HashJoinStream;
-use crate::operators::{DistinctStream, FilterStream, LimitStream, ProjectStream};
+use crate::operators::{
+    DistinctStream, FilterProjectStream, FilterStream, LimitStream, ProjectStream,
+};
 use crate::pushdown;
 use crate::sort::SortStream;
 
@@ -78,29 +80,80 @@ impl Runtime {
                 input,
                 exprs,
                 schema,
-            } => {
-                // Limit can move below a pure column projection without
-                // changing which rows or expression errors are observed.
-                let pure_projection = exprs
-                    .iter()
-                    .all(|expr| matches!(expr, ScalarExpr::Column { .. }));
-                let stream = self.build_with_limit(
-                    input,
-                    ctx.clone(),
-                    if pure_projection { limit } else { None },
-                )?;
-                let projected: Box<dyn BatchStream> = Box::new(ProjectStream::new(
-                    stream,
-                    exprs.clone(),
-                    Arc::clone(schema),
-                    ctx,
-                ));
-                if pure_projection {
-                    Ok(projected)
-                } else {
+            } => match input.as_ref() {
+                PhysicalPlan::Scan {
+                    table,
+                    projection,
+                    filters,
+                    ..
+                } if !filters.is_empty() => {
+                    let pure_projection = exprs
+                        .iter()
+                        .all(|expr| matches!(expr, ScalarExpr::Column { .. }));
+                    let scan_limit = if pure_projection { limit } else { None };
+                    let (stream, filters_above, limit_pushed) =
+                        self.build_scan_stream(table, projection, filters, scan_limit)?;
+                    let projected: Box<dyn BatchStream> = if filters_above.is_empty() {
+                        Box::new(ProjectStream::new(
+                            stream,
+                            exprs.clone(),
+                            Arc::clone(schema),
+                            ctx,
+                        ))
+                    } else {
+                        Box::new(FilterProjectStream::new(
+                            stream,
+                            filters_above,
+                            exprs.clone(),
+                            Arc::clone(schema),
+                            ctx,
+                        ))
+                    };
+                    if limit_pushed {
+                        Ok(projected)
+                    } else {
+                        Ok(self.apply_limit(projected, limit))
+                    }
+                }
+                PhysicalPlan::Filter {
+                    input: filter_input,
+                    predicate,
+                    ..
+                } => {
+                    let stream = self.build_with_limit(filter_input, ctx.clone(), None)?;
+                    let projected: Box<dyn BatchStream> = Box::new(FilterProjectStream::new(
+                        stream,
+                        vec![predicate.clone()],
+                        exprs.clone(),
+                        Arc::clone(schema),
+                        ctx,
+                    ));
                     Ok(self.apply_limit(projected, limit))
                 }
-            }
+                _ => {
+                    // Limit can move below a pure column projection without
+                    // changing which rows or expression errors are observed.
+                    let pure_projection = exprs
+                        .iter()
+                        .all(|expr| matches!(expr, ScalarExpr::Column { .. }));
+                    let stream = self.build_with_limit(
+                        input,
+                        ctx.clone(),
+                        if pure_projection { limit } else { None },
+                    )?;
+                    let projected: Box<dyn BatchStream> = Box::new(ProjectStream::new(
+                        stream,
+                        exprs.clone(),
+                        Arc::clone(schema),
+                        ctx,
+                    ));
+                    if pure_projection {
+                        Ok(projected)
+                    } else {
+                        Ok(self.apply_limit(projected, limit))
+                    }
+                }
+            },
             PhysicalPlan::HashAggregate {
                 input,
                 group_exprs,
@@ -129,6 +182,7 @@ impl Runtime {
                 let left_stream = self.build_with_limit(left, ctx.clone(), None)?;
                 let right_stream = self.build_with_limit(right, ctx.clone(), None)?;
                 let right_width = schema.len().saturating_sub(left.schema().len());
+                let build_rows_hint = self.estimate_rows(right);
                 let join: Box<dyn BatchStream> = Box::new(HashJoinStream::new(
                     left_stream,
                     right_stream,
@@ -138,6 +192,7 @@ impl Runtime {
                     filter.clone(),
                     Arc::clone(schema),
                     right_width,
+                    build_rows_hint,
                     ctx,
                 )?);
                 Ok(self.apply_limit(join, limit))
@@ -185,6 +240,30 @@ impl Runtime {
         limit: Option<usize>,
         ctx: EvalContext,
     ) -> Result<Box<dyn BatchStream>> {
+        let (stream, filters_above, limit_pushed) =
+            self.build_scan_stream(table, projection, filters, limit)?;
+        let stream: Box<dyn BatchStream> = if filters_above.is_empty() {
+            stream
+        } else {
+            Box::new(FilterStream::new(stream, filters_above, ctx))
+        };
+        if limit_pushed {
+            Ok(stream)
+        } else {
+            Ok(self.apply_limit(stream, limit))
+        }
+    }
+
+    /// Builds the storage-side scan request and returns the raw stream, the
+    /// filters that still need executor evaluation, and whether `limit` was
+    /// pushed into storage.
+    fn build_scan_stream(
+        &self,
+        table: &str,
+        projection: &[usize],
+        filters: &[ScalarExpr],
+        limit: Option<usize>,
+    ) -> Result<(Box<dyn BatchStream>, Vec<ScalarExpr>, bool)> {
         let pushdown_enabled = self.catalog.supports_scan_pushdown();
         let mut pushable = Vec::new();
         let mut residual = Vec::new();
@@ -215,15 +294,29 @@ impl Runtime {
             // filter stream for correctness.
             filters.to_vec()
         };
-        let stream: Box<dyn BatchStream> = if filters_above.is_empty() {
-            stream
-        } else {
-            Box::new(FilterStream::new(stream, filters_above, ctx))
-        };
-        if pushdown_enabled && pushed_limit.is_some() {
-            Ok(stream)
-        } else {
-            Ok(self.apply_limit(stream, limit))
+        let limit_pushed = pushdown_enabled && pushed_limit.is_some();
+        Ok((stream, filters_above, limit_pushed))
+    }
+
+    /// Estimates the number of rows a subtree will feed to a join build side.
+    ///
+    /// Statistics are optional hints: a missing or failing statistic simply
+    /// disables the estimate and never changes query results.
+    fn estimate_rows(&self, plan: &PhysicalPlan) -> Option<usize> {
+        match plan {
+            PhysicalPlan::Scan { table, filters, .. } if filters.is_empty() => self
+                .catalog
+                .table_statistics(table)
+                .ok()
+                .flatten()
+                .map(|statistics| statistics.row_count),
+            PhysicalPlan::Limit { input, limit, .. } => {
+                self.estimate_rows(input).map(|rows| rows.min(*limit))
+            }
+            PhysicalPlan::Project { input, .. }
+            | PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::SubqueryAlias { input, .. } => self.estimate_rows(input),
+            _ => None,
         }
     }
 

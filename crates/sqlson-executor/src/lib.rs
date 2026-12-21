@@ -81,11 +81,12 @@ mod tests {
 
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    use sqlson_planner::{BinaryOp, ScalarExpr, ScalarFunction};
+    use sqlson_planner::{BinaryOp, JoinType, ScalarExpr, ScalarFunction};
     use sqlson_types::{
-        BatchBuilder, DataType, Field, ScanComparison, ScanExpr, ScanOperand, ScanPredicate,
-        ScanRequest, Schema, Value,
+        Array, BatchBuilder, BatchStream, DataType, Field, ScanComparison, ScanExpr, ScanOperand,
+        ScanPredicate, ScanRequest, Schema, TableStatistics, Value,
     };
 
     struct RecordingCatalog {
@@ -301,5 +302,127 @@ mod tests {
                 right: ScanOperand::Literal(Value::Int64(1)),
             })
         );
+    }
+
+    struct StatsCatalog {
+        left_schema: Arc<Schema>,
+        right_schema: Arc<Schema>,
+        stats_calls: AtomicUsize,
+    }
+
+    impl Catalog for StatsCatalog {
+        fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
+            match table {
+                "left" => Ok(Arc::clone(&self.left_schema)),
+                "right" => Ok(Arc::clone(&self.right_schema)),
+                other => Err(sqlson_types::Error::semantic(format!(
+                    "unknown table '{other}'"
+                ))),
+            }
+        }
+
+        fn table_names(&self) -> Result<Vec<String>> {
+            Ok(vec!["left".to_string(), "right".to_string()])
+        }
+
+        fn scan(&self, table: &str, projection: &[usize]) -> Result<Box<dyn BatchStream>> {
+            let (schema, columns) = match table {
+                "left" => (
+                    Arc::clone(&self.left_schema),
+                    vec![
+                        Array::Int64(vec![Some(1), Some(2)]),
+                        Array::Utf8(vec![Some("north".to_string()), Some("south".to_string())]),
+                    ],
+                ),
+                "right" => (
+                    Arc::clone(&self.right_schema),
+                    vec![
+                        Array::Utf8(vec![Some("north".to_string())]),
+                        Array::Utf8(vec![Some("North".to_string())]),
+                    ],
+                ),
+                other => {
+                    return Err(sqlson_types::Error::semantic(format!(
+                        "unknown table '{other}'"
+                    )));
+                }
+            };
+            let projected_schema = Arc::new(schema.project(projection)?);
+            let projected_columns = projection
+                .iter()
+                .map(|index| {
+                    columns.get(*index).cloned().ok_or_else(|| {
+                        sqlson_types::Error::Internal("projection out of bounds".to_string())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let batch = Batch::try_new(projected_schema, projected_columns)?;
+            Ok(Box::new(std::iter::once(Ok(batch))))
+        }
+
+        fn table_statistics(&self, table: &str) -> Result<Option<TableStatistics>> {
+            if table == "right" {
+                self.stats_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(Some(TableStatistics {
+                    row_count: 10_000,
+                    columns: Vec::new(),
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn join_uses_catalog_statistics_as_a_build_size_hint() {
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::qualified("l", "id", DataType::Int64, true),
+            Field::qualified("l", "code", DataType::Utf8, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::qualified("r", "code", DataType::Utf8, true),
+            Field::qualified("r", "name", DataType::Utf8, true),
+        ]));
+        let join_schema = Arc::new(left_schema.concat(&right_schema));
+        let catalog = Arc::new(StatsCatalog {
+            left_schema: Arc::clone(&left_schema),
+            right_schema: Arc::clone(&right_schema),
+            stats_calls: AtomicUsize::new(0),
+        });
+        let plan = PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::Scan {
+                table: "left".to_string(),
+                projection: vec![0, 1],
+                filters: Vec::new(),
+                schema: Arc::clone(&left_schema),
+            }),
+            right: Box::new(PhysicalPlan::Scan {
+                table: "right".to_string(),
+                projection: vec![0, 1],
+                filters: Vec::new(),
+                schema: Arc::clone(&right_schema),
+            }),
+            join_type: JoinType::Inner,
+            left_keys: vec![ScalarExpr::Column {
+                index: 1,
+                data_type: DataType::Utf8,
+                name: "code".to_string(),
+            }],
+            right_keys: vec![ScalarExpr::Column {
+                index: 0,
+                data_type: DataType::Utf8,
+                name: "code".to_string(),
+            }],
+            filter: None,
+            schema: join_schema,
+        };
+        let executor = Executor::new(Arc::clone(&catalog) as Arc<dyn Catalog>);
+        let mut stream = executor.execute(&plan).unwrap();
+        let batches = collect_batches(stream.as_mut()).unwrap();
+        let rows: Vec<Vec<Value>> = batches.iter().flat_map(Batch::rows).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Value::Int64(1));
+        assert_eq!(rows[0][3], Value::Utf8("North".to_string()));
+        assert!(catalog.stats_calls.load(AtomicOrdering::SeqCst) >= 1);
     }
 }

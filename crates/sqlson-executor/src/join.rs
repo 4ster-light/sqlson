@@ -1,37 +1,312 @@
-//! Hash join with a materialized build side.
+//! Radix-partitioned, dictionary-accelerated hash join.
 //!
-//! The right input is materialized and hashed; the left input streams as the
-//! probe side. The planner puts the smaller estimated input on the right for
-//! inner joins and leaves outer-join inputs in their semantic order.
+//! The build side is materialized column by column. Join keys are canonicalised
+//! into encoded columns matching exact [`sqlson_types::Key`] equality; text keys
+//! are interned in a shared string dictionary so dotted probe rows hash and
+//! compare dense codes rather than allocating owned strings. Build rows are
+//! partitioned into a small radix table by key hash, and probe rows visit only
+//! their partition while retaining probe order (and build order for duplicate
+//! keys).
+//!
+//! Build keys containing nulls never match, and null keys on the probe side
+//! never match either, which is the SQL equality semantics for nulls. `ON`
+//! conjuncts that are not equality keys are evaluated over the candidate
+//! pairs of each probe row, so rows of the preserved side still survive when
+//! no pair satisfies the condition.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use sqlson_planner::{JoinType, ScalarExpr};
-use sqlson_types::{Array, Batch, BatchBuilder, BatchStream, Error, Key, Result, Schema, Value};
+use sqlson_types::{
+    Array, ArrayBuilder, BATCH_SIZE, Batch, BatchStream, DataType, Error, Key, Result, Schema,
+    StringDictionary, Value, ValueRef,
+};
 
 use crate::EvalContext;
 use crate::eval::{constant_array, evaluate};
-use crate::operators::row_values;
+
+/// One key column encoded for hashing and equality.
+///
+/// Non-text values keep their exact canonical [`Key`], so mixed
+/// `int64`/`float64`/`decimal` keys compare and hash exactly across types,
+/// including boundary values beyond `2^53`. Text values are stored as
+/// [`StringDictionary`] codes so no per-row owned string key is allocated.
+#[derive(Debug)]
+enum EncodedKeyColumn {
+    Canonical(Vec<Option<Key>>),
+    Utf8(Vec<Option<u32>>),
+    Null(usize),
+    Empty,
+}
+
+impl EncodedKeyColumn {
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    fn append_build(&mut self, array: &Array, dictionary: &mut StringDictionary) -> Result<()> {
+        match array {
+            Array::Utf8(source) => self.append_build_utf8(source, dictionary),
+            Array::Null(rows) => {
+                self.append_null(*rows);
+                Ok(())
+            }
+            other => self.append_build_canonical(other),
+        }
+    }
+
+    fn append_build_utf8(
+        &mut self,
+        source: &[Option<String>],
+        dictionary: &mut StringDictionary,
+    ) -> Result<()> {
+        match self {
+            Self::Empty => *self = Self::Utf8(Vec::with_capacity(source.len())),
+            Self::Null(rows) => {
+                let rows = *rows;
+                *self = Self::Utf8(vec![None; rows]);
+            }
+            Self::Utf8(_) => {}
+            Self::Canonical(_) => {
+                return Err(Error::Internal(
+                    "join key column type changed between batches".to_string(),
+                ));
+            }
+        }
+        let Self::Utf8(codes) = self else {
+            return Err(Error::Internal(
+                "join key column is not a text column".to_string(),
+            ));
+        };
+        codes.reserve(source.len());
+        for value in source {
+            codes.push(match value {
+                Some(text) => Some(dictionary.intern(text)?),
+                None => None,
+            });
+        }
+        Ok(())
+    }
+
+    fn append_build_canonical(&mut self, array: &Array) -> Result<()> {
+        let encoded = canonical_values(array);
+        match self {
+            Self::Empty => *self = Self::Canonical(encoded),
+            Self::Canonical(values) => values.extend(encoded),
+            Self::Null(rows) => {
+                let rows = *rows;
+                let mut values = vec![None; rows];
+                values.extend(encoded);
+                *self = Self::Canonical(values);
+            }
+            Self::Utf8(_) => {
+                return Err(Error::Internal(
+                    "join key column type changed between batches".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn append_null(&mut self, rows: usize) {
+        match self {
+            Self::Empty => *self = Self::Null(rows),
+            Self::Null(len) => *len += rows,
+            Self::Canonical(values) => values.resize(values.len() + rows, None),
+            Self::Utf8(codes) => codes.resize(codes.len() + rows, None),
+        }
+    }
+
+    fn finish(self) -> Self {
+        match self {
+            Self::Empty => Self::Null(0),
+            other => other,
+        }
+    }
+
+    fn encode_probe(array: &Array, dictionary: &StringDictionary) -> Self {
+        match array {
+            Array::Utf8(source) => Self::Utf8(
+                source
+                    .iter()
+                    .map(|value| value.as_deref().and_then(|text| dictionary.lookup(text)))
+                    .collect(),
+            ),
+            Array::Null(rows) => Self::Null(*rows),
+            other => Self::Canonical(canonical_values(other)),
+        }
+    }
+}
+
+fn canonical_values(array: &Array) -> Vec<Option<Key>> {
+    (0..array.len())
+        .map(|row| {
+            let value = array.value_ref(row);
+            if matches!(value, ValueRef::Null) {
+                None
+            } else {
+                Some(value.to_key())
+            }
+        })
+        .collect()
+}
+
+fn finish_hash(mut hash: u64) -> u64 {
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^ (hash >> 31)
+}
+
+struct RowHasher {
+    state: u64,
+}
+
+impl RowHasher {
+    fn new() -> Self {
+        Self {
+            state: 0xCBF2_9CE4_8422_2325,
+        }
+    }
+
+    fn mix(&mut self, value: u64) {
+        self.state = (self.state ^ value).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+}
+
+impl Hasher for RowHasher {
+    fn finish(&self) -> u64 {
+        finish_hash(self.state)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.mix(u64::from(*byte));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.mix(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.mix(value as u64);
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.mix(value as u64);
+        self.mix((value >> 64) as u64);
+    }
+
+    fn write_i128(&mut self, value: i128) {
+        self.write_u128(value as u128);
+    }
+}
+
+fn row_hash(columns: &[EncodedKeyColumn], row: usize) -> Option<u64> {
+    let mut hasher = RowHasher::new();
+    for (index, column) in columns.iter().enumerate() {
+        hasher.write_u64(index as u64);
+        match column {
+            EncodedKeyColumn::Canonical(values) => {
+                let key = values.get(row)?.as_ref()?;
+                key.hash(&mut hasher);
+            }
+            EncodedKeyColumn::Utf8(codes) => {
+                let code = codes.get(row)?.as_ref()?;
+                hasher.write_u8(6);
+                hasher.write_u32(*code);
+            }
+            EncodedKeyColumn::Null(_) | EncodedKeyColumn::Empty => return None,
+        }
+    }
+    Some(finish_hash(hasher.state))
+}
+
+fn keys_equal(
+    build_columns: &[EncodedKeyColumn],
+    build_row: usize,
+    probe_columns: &[EncodedKeyColumn],
+    probe_row: usize,
+) -> bool {
+    if build_columns.len() != probe_columns.len() {
+        return false;
+    }
+    for (build, probe) in build_columns.iter().zip(probe_columns) {
+        match (build, probe) {
+            (EncodedKeyColumn::Canonical(build), EncodedKeyColumn::Canonical(probe)) => {
+                match (build.get(build_row), probe.get(probe_row)) {
+                    (Some(Some(build)), Some(Some(probe))) => {
+                        if build != probe {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            (EncodedKeyColumn::Utf8(build), EncodedKeyColumn::Utf8(probe)) => {
+                match (build.get(build_row), probe.get(probe_row)) {
+                    (Some(Some(build)), Some(Some(probe))) => {
+                        if build != probe {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Radix partition count chosen from an estimated or actual build row count.
+///
+/// A finite set of partitions keeps the shared build table small and cache
+/// friendly for large joins. The choice never affects results.
+pub(crate) fn radix_bits_for_rows(rows: usize) -> u8 {
+    if rows <= 1_024 {
+        4
+    } else if rows <= 65_536 {
+        6
+    } else {
+        8
+    }
+}
+
+fn bucket_for(hash: u64, radix_bits: u8) -> usize {
+    if radix_bits == 0 {
+        0
+    } else {
+        (hash >> (64 - u32::from(radix_bits))) as usize
+    }
+}
 
 /// Joins its left input against a fully materialized right input.
-///
-/// Build keys containing nulls never match, and null keys on the probe side
-/// never match either, which is the SQL equality semantics for nulls. `ON`
-/// conjuncts that are not equality keys are evaluated over the candidate
-/// pairs of each probe row, so rows of the preserved side still survive when
-/// no pair satisfies the condition.
 pub(crate) struct HashJoinStream {
     input: Box<dyn BatchStream>,
-    right_rows: Vec<Vec<Value>>,
-    right_index: HashMap<Vec<Key>, Vec<usize>>,
+    right_columns: Vec<Array>,
+    build_keys: Vec<EncodedKeyColumn>,
+    dictionary: StringDictionary,
+    partitions: Vec<HashMap<u64, Vec<usize>>>,
+    radix_bits: u8,
     left_keys: Vec<ScalarExpr>,
     filter: Option<ScalarExpr>,
     join_type: JoinType,
     schema: Arc<Schema>,
     left_width: usize,
-    right_null_row: Vec<Value>,
-    left_null_row: Vec<Value>,
+    right_width: usize,
     matched_right: Option<Vec<bool>>,
     pending: VecDeque<Batch>,
     done: bool,
@@ -50,10 +325,35 @@ impl HashJoinStream {
         filter: Option<ScalarExpr>,
         schema: Arc<Schema>,
         right_width: usize,
+        build_rows_hint: Option<usize>,
         ctx: EvalContext,
     ) -> Result<Self> {
-        let mut right_rows = Vec::new();
-        let mut right_index: HashMap<Vec<Key>, Vec<usize>> = HashMap::new();
+        let left_width = schema.len().saturating_sub(right_width);
+        let right_types: Vec<DataType> = schema
+            .fields()
+            .iter()
+            .skip(left_width)
+            .map(|field| field.data_type)
+            .collect();
+        if right_types.len() != right_width {
+            return Err(Error::Internal(format!(
+                "join schema has {} right columns, expected {right_width}",
+                right_types.len()
+            )));
+        }
+
+        let radix_bits = radix_bits_for_rows(build_rows_hint.unwrap_or(0));
+        let mut partitions: Vec<HashMap<u64, Vec<usize>>> = (0..(1usize << radix_bits))
+            .map(|_| HashMap::new())
+            .collect();
+        let mut build_keys: Vec<EncodedKeyColumn> =
+            right_keys.iter().map(|_| EncodedKeyColumn::new()).collect();
+        let mut dictionary = StringDictionary::new();
+        let mut right_builders: Vec<ArrayBuilder> = right_types
+            .iter()
+            .map(|data_type| ArrayBuilder::new(*data_type))
+            .collect();
+        let mut right_rows = 0usize;
 
         for batch in right_input {
             let batch = batch?;
@@ -61,40 +361,48 @@ impl HashJoinStream {
             for expr in &right_keys {
                 key_arrays.push(evaluate(expr, &batch, &ctx)?);
             }
-            for row in 0..batch.num_rows() {
-                let key_values: Vec<Value> = key_arrays
-                    .iter()
-                    .map(|array| array.value(row).unwrap_or(Value::Null))
-                    .collect();
-                let index = right_rows.len();
-                right_rows.push(row_values(&batch, row)?);
-                if key_values.iter().any(Value::is_null) {
-                    continue;
+            for (column, array) in build_keys.iter_mut().zip(&key_arrays) {
+                column.append_build(array, &mut dictionary)?;
+            }
+            for (builder, column_index) in right_builders.iter_mut().zip(0..right_width) {
+                builder.append_array(batch.column(column_index)?)?;
+            }
+            let batch_start = right_rows;
+            right_rows += batch.num_rows();
+            for row in batch_start..right_rows {
+                if let Some(hash) = row_hash(&build_keys, row) {
+                    let bucket = bucket_for(hash, radix_bits);
+                    partitions[bucket].entry(hash).or_default().push(row);
                 }
-                right_index
-                    .entry(Key::from_values(&key_values))
-                    .or_default()
-                    .push(index);
             }
         }
 
+        let build_keys = build_keys
+            .into_iter()
+            .map(EncodedKeyColumn::finish)
+            .collect();
+        let right_columns = right_builders
+            .into_iter()
+            .map(ArrayBuilder::finish)
+            .collect();
         let matched_right = match join_type {
-            JoinType::Right | JoinType::Full => Some(vec![false; right_rows.len()]),
+            JoinType::Right | JoinType::Full => Some(vec![false; right_rows]),
             JoinType::Inner | JoinType::Left => None,
         };
-        let left_width = schema.len().saturating_sub(right_width);
 
         Ok(Self {
             input: left_input,
-            right_rows,
-            right_index,
+            right_columns,
+            build_keys,
+            dictionary,
+            partitions,
+            radix_bits,
             left_keys,
             filter,
             join_type,
             schema,
             left_width,
-            right_null_row: vec![Value::Null; right_width],
-            left_null_row: vec![Value::Null; left_width],
+            right_width,
             matched_right,
             pending: VecDeque::new(),
             done: false,
@@ -104,99 +412,148 @@ impl HashJoinStream {
     }
 
     fn join_batch(&mut self, batch: &Batch) -> Result<Vec<Batch>> {
-        let mut key_arrays = Vec::with_capacity(self.left_keys.len());
+        let mut probe_keys = Vec::with_capacity(self.left_keys.len());
         for expr in &self.left_keys {
-            key_arrays.push(evaluate(expr, batch, &self.ctx)?);
+            let array = evaluate(expr, batch, &self.ctx)?;
+            probe_keys.push(EncodedKeyColumn::encode_probe(&array, &self.dictionary));
         }
 
         let mut batches = Vec::new();
-        let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
-        for row in 0..batch.num_rows() {
-            let left_row = row_values(batch, row)?;
-            let key_values: Vec<Value> = key_arrays
-                .iter()
-                .map(|array| array.value(row).unwrap_or(Value::Null))
-                .collect();
-            let candidates = if key_values.iter().any(Value::is_null) {
-                Vec::new()
-            } else {
-                match self.right_index.get(&Key::from_values(&key_values)) {
-                    Some(list) => self.passing_candidates(&left_row, list)?,
-                    None => Vec::new(),
-                }
-            };
+        let mut left_selector: Vec<Option<usize>> = Vec::new();
+        let mut right_selector: Vec<Option<usize>> = Vec::new();
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut passing: Vec<usize> = Vec::new();
 
-            let mut matched = false;
-            for right_index in candidates {
-                let right = self.right_rows.get(right_index).ok_or_else(|| {
-                    Error::Internal(format!("join build row {right_index} is out of bounds"))
-                })?;
+        for row in 0..batch.num_rows() {
+            candidates.clear();
+            if let Some(hash) = row_hash(&probe_keys, row) {
+                let bucket = bucket_for(hash, self.radix_bits);
+                if let Some(list) = self
+                    .partitions
+                    .get(bucket)
+                    .and_then(|table| table.get(&hash))
+                {
+                    for &build_row in list {
+                        if keys_equal(&self.build_keys, build_row, &probe_keys, row) {
+                            candidates.push(build_row);
+                        }
+                    }
+                }
+            }
+
+            passing.clear();
+            if !candidates.is_empty() {
+                if let Some(filter) = &self.filter {
+                    self.passing_candidates(batch, row, &candidates, filter, &mut passing)?;
+                } else {
+                    passing.extend_from_slice(&candidates);
+                }
+            }
+
+            let matched = !passing.is_empty();
+            for &right_index in &passing {
                 if let Some(flags) = self.matched_right.as_mut() {
                     if let Some(flag) = flags.get_mut(right_index) {
                         *flag = true;
                     }
                 }
-                matched = true;
-                let mut values = left_row.clone();
-                values.extend(right.iter().cloned());
-                builder.push_row(&values)?;
-                if builder.is_full() {
-                    batches.push(builder.finish()?);
-                    builder = BatchBuilder::new(Arc::clone(&self.schema));
+                left_selector.push(Some(row));
+                right_selector.push(Some(right_index));
+                if left_selector.len() >= BATCH_SIZE {
+                    batches.push(self.emit_probe_rows(batch, &left_selector, &right_selector)?);
+                    left_selector.clear();
+                    right_selector.clear();
                 }
             }
 
             if !matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
-                let mut values = left_row;
-                values.extend(self.right_null_row.iter().cloned());
-                builder.push_row(&values)?;
-                if builder.is_full() {
-                    batches.push(builder.finish()?);
-                    builder = BatchBuilder::new(Arc::clone(&self.schema));
+                left_selector.push(Some(row));
+                right_selector.push(None);
+                if left_selector.len() >= BATCH_SIZE {
+                    batches.push(self.emit_probe_rows(batch, &left_selector, &right_selector)?);
+                    left_selector.clear();
+                    right_selector.clear();
                 }
             }
         }
-        if !builder.is_empty() {
-            batches.push(builder.finish()?);
+        if !left_selector.is_empty() {
+            batches.push(self.emit_probe_rows(batch, &left_selector, &right_selector)?);
         }
         Ok(batches)
     }
 
+    fn emit_probe_rows(
+        &self,
+        probe_batch: &Batch,
+        left_selector: &[Option<usize>],
+        right_selector: &[Option<usize>],
+    ) -> Result<Batch> {
+        let mut columns = Vec::with_capacity(self.schema.len());
+        for column_index in 0..self.left_width {
+            columns.push(
+                probe_batch
+                    .column(column_index)?
+                    .take_optional(left_selector),
+            );
+        }
+        for column_index in 0..self.right_width {
+            let column = self.right_columns.get(column_index).ok_or_else(|| {
+                Error::Internal(format!(
+                    "join build column {column_index} is missing from the materialized side"
+                ))
+            })?;
+            columns.push(column.take_optional(right_selector));
+        }
+        Batch::try_new(Arc::clone(&self.schema), columns)
+    }
+
     /// Evaluates the residual `ON` predicate over the candidate pairs of one
-    /// probe row. The pairs are built as a small batch, so the predicate is
-    /// still evaluated column by column.
-    fn passing_candidates(&self, left_row: &[Value], candidates: &[usize]) -> Result<Vec<usize>> {
-        let Some(filter) = &self.filter else {
-            return Ok(candidates.to_vec());
-        };
+    /// probe row, building a small vectorized batch for the candidates.
+    #[allow(clippy::too_many_arguments)]
+    fn passing_candidates(
+        &self,
+        probe_batch: &Batch,
+        probe_row: usize,
+        candidates: &[usize],
+        filter: &ScalarExpr,
+        output: &mut Vec<usize>,
+    ) -> Result<()> {
         let rows = candidates.len();
         let mut columns = Vec::with_capacity(self.schema.len());
-        for value in left_row.iter().take(self.left_width) {
-            columns.push(constant_array(value, rows));
+        for column_index in 0..self.left_width {
+            let value = probe_batch
+                .column(column_index)?
+                .value(probe_row)
+                .unwrap_or(Value::Null);
+            columns.push(constant_array(&value, rows));
         }
-        for column in self.left_width..self.schema.len() {
-            let right_column = column - self.left_width;
-            let mut values = Vec::with_capacity(rows);
-            for index in candidates {
-                values.push(
-                    self.right_rows
-                        .get(*index)
-                        .and_then(|row| row.get(right_column))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
+        for column_index in 0..self.right_width {
+            let column = self.right_columns.get(column_index).ok_or_else(|| {
+                Error::Internal(format!(
+                    "join build column {column_index} is missing from the materialized side"
+                ))
+            })?;
+            columns.push(column.take(candidates));
+        }
+        let candidate_batch = Batch::try_new(Arc::clone(&self.schema), columns)?;
+        let mask = evaluate(filter, &candidate_batch, &self.ctx)?;
+        match mask {
+            Array::Boolean(flags) => {
+                for (offset, candidate) in candidates.iter().enumerate() {
+                    if flags.get(offset).copied().flatten() == Some(true) {
+                        output.push(*candidate);
+                    }
+                }
             }
-            columns.push(Array::from_values(values)?);
-        }
-        let batch = Batch::try_new(Arc::clone(&self.schema), columns)?;
-        let mask = evaluate(filter, &batch, &self.ctx)?;
-        let mut kept = Vec::with_capacity(rows);
-        for (row, index) in candidates.iter().enumerate() {
-            if matches!(mask.value(row), Some(Value::Boolean(true))) {
-                kept.push(*index);
+            Array::Null(_) => {}
+            other => {
+                return Err(Error::type_error(format!(
+                    "join predicate produced {}, expected boolean",
+                    other.data_type()
+                )));
             }
         }
-        Ok(kept)
+        Ok(())
     }
 
     /// Emits build rows that never matched, padded with nulls on the left,
@@ -211,23 +568,37 @@ impl HashJoinStream {
                 .collect(),
             None => Vec::new(),
         };
-        let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
-        for index in unmatched {
-            let right = self.right_rows.get(index).ok_or_else(|| {
-                Error::Internal(format!("join build row {index} is out of bounds"))
-            })?;
-            let mut values = self.left_null_row.clone();
-            values.extend(right.iter().cloned());
-            builder.push_row(&values)?;
-            if builder.is_full() {
-                self.pending.push_back(builder.finish()?);
-                builder = BatchBuilder::new(Arc::clone(&self.schema));
+        for chunk in unmatched.chunks(BATCH_SIZE) {
+            let rows = chunk.len();
+            let right_selector: Vec<Option<usize>> =
+                chunk.iter().map(|index| Some(*index)).collect();
+            let mut columns = Vec::with_capacity(self.schema.len());
+            for field in self.schema.fields().iter().take(self.left_width) {
+                columns.push(null_array(field.data_type, rows));
             }
-        }
-        if !builder.is_empty() {
-            self.pending.push_back(builder.finish()?);
+            for column_index in 0..self.right_width {
+                let column = self.right_columns.get(column_index).ok_or_else(|| {
+                    Error::Internal(format!(
+                        "join build column {column_index} is missing from the materialized side"
+                    ))
+                })?;
+                columns.push(column.take_optional(&right_selector));
+            }
+            self.pending
+                .push_back(Batch::try_new(Arc::clone(&self.schema), columns)?);
         }
         Ok(())
+    }
+}
+
+fn null_array(data_type: DataType, rows: usize) -> Array {
+    match data_type {
+        DataType::Boolean => Array::Boolean(vec![None; rows]),
+        DataType::Int64 => Array::Int64(vec![None; rows]),
+        DataType::Float64 => Array::Float64(vec![None; rows]),
+        DataType::Decimal => Array::Decimal(vec![None; rows]),
+        DataType::Utf8 => Array::Utf8(vec![None; rows]),
+        DataType::Null => Array::Null(rows),
     }
 }
 
@@ -276,7 +647,7 @@ mod tests {
 
     use super::*;
     use sqlson_planner::BinaryOp;
-    use sqlson_types::{Array, DataType, Field};
+    use sqlson_types::{Decimal, Field};
 
     fn stream(batches: Vec<Batch>) -> Box<dyn BatchStream> {
         Box::new(batches.into_iter().map(Ok))
@@ -360,6 +731,7 @@ mod tests {
             None,
             schema,
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -390,6 +762,7 @@ mod tests {
             None,
             schema,
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -427,6 +800,7 @@ mod tests {
             filter.clone(),
             Arc::clone(&schema),
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -442,6 +816,7 @@ mod tests {
             filter,
             schema,
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -465,6 +840,7 @@ mod tests {
             None,
             schema,
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -491,6 +867,7 @@ mod tests {
             None,
             schema,
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -605,6 +982,7 @@ mod tests {
             filter,
             schema,
             2,
+            None,
             crate::runtime::test_context(),
         )
         .unwrap();
@@ -638,5 +1016,170 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn mixed_decimal_join_keys_match_compare_values_exactly() {
+        let left_schema = Arc::new(Schema::new(vec![
+            Field::new("l_value", DataType::Int64, true),
+            Field::new("l_tag", DataType::Utf8, true),
+        ]));
+        let right_schema = Arc::new(Schema::new(vec![
+            Field::new("r_value", DataType::Decimal, true),
+            Field::new("r_tag", DataType::Utf8, true),
+        ]));
+        let left = Batch::try_new(
+            Arc::clone(&left_schema),
+            vec![
+                Array::Int64(vec![
+                    Some(1),
+                    Some(9_007_199_254_740_993),
+                    Some(9_007_199_254_740_995),
+                    None,
+                ]),
+                Array::Utf8(vec![
+                    Some("one".to_string()),
+                    Some("two53_plus_one".to_string()),
+                    Some("odd".to_string()),
+                    Some("null".to_string()),
+                ]),
+            ],
+        )
+        .unwrap();
+        let right = Batch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Array::Decimal(vec![
+                    Some(Decimal::parse("1.00").unwrap()),
+                    Some(Decimal::parse("9007199254740993").unwrap()),
+                    Some(Decimal::parse("2.5").unwrap()),
+                ]),
+                Array::Utf8(vec![
+                    Some("d_one".to_string()),
+                    Some("d_two53_plus_one".to_string()),
+                    Some("d_two_point_five".to_string()),
+                ]),
+            ],
+        )
+        .unwrap();
+        let schema = Arc::new(left_schema.concat(&right_schema));
+        let join = HashJoinStream::new(
+            stream(vec![left]),
+            stream(vec![right]),
+            JoinType::Inner,
+            vec![ScalarExpr::Column {
+                index: 0,
+                data_type: DataType::Int64,
+                name: "l_value".to_string(),
+            }],
+            vec![ScalarExpr::Column {
+                index: 0,
+                data_type: DataType::Decimal,
+                name: "r_value".to_string(),
+            }],
+            None,
+            schema,
+            2,
+            None,
+            crate::runtime::test_context(),
+        )
+        .unwrap();
+        let rows: Vec<Vec<Value>> = join
+            .flat_map(|batch| batch.unwrap().rows().collect::<Vec<_>>())
+            .collect();
+        let pairs: Vec<(Value, Value)> = rows
+            .iter()
+            .map(|row| (row[1].clone(), row[3].clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    Value::Utf8("one".to_string()),
+                    Value::Utf8("d_one".to_string()),
+                ),
+                (
+                    Value::Utf8("two53_plus_one".to_string()),
+                    Value::Utf8("d_two53_plus_one".to_string()),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_build_keys_keep_build_order() {
+        let right_schema = right_schema();
+        let duplicate = Batch::try_new(
+            Arc::clone(&right_schema),
+            vec![
+                Array::Utf8(vec![Some("north".to_string()), Some("north".to_string())]),
+                Array::Utf8(vec![Some("first".to_string()), Some("second".to_string())]),
+            ],
+        )
+        .unwrap();
+        let (left_keys, right_keys) = keys();
+        let schema = Arc::new(left_schema().concat(&right_schema));
+        let join = HashJoinStream::new(
+            stream(vec![left_batch()]),
+            stream(vec![right_batch(), duplicate]),
+            JoinType::Inner,
+            left_keys,
+            right_keys,
+            None,
+            schema,
+            2,
+            Some(1_000_000),
+            crate::runtime::test_context(),
+        )
+        .unwrap();
+        let rows: Vec<Vec<Value>> = join
+            .flat_map(|batch| batch.unwrap().rows().collect::<Vec<_>>())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][3], Value::Utf8("North".to_string()));
+        assert_eq!(rows[1][3], Value::Utf8("first".to_string()));
+        assert_eq!(rows[2][3], Value::Utf8("second".to_string()));
+    }
+
+    #[test]
+    fn dictionary_interns_only_distinct_build_keys() {
+        let (left_keys, right_keys) = keys();
+        let schema = Arc::new(left_schema().concat(&right_schema()));
+        let join = HashJoinStream::new(
+            stream(vec![left_batch()]),
+            stream(vec![right_batch(), extra_right_batch()]),
+            JoinType::Inner,
+            left_keys,
+            right_keys,
+            None,
+            schema,
+            2,
+            None,
+            crate::runtime::test_context(),
+        )
+        .unwrap();
+        assert_eq!(join.dictionary.len(), 2);
+    }
+
+    #[test]
+    fn statistics_hint_selects_more_radix_partitions() {
+        assert!(radix_bits_for_rows(1_000_000) > radix_bits_for_rows(10));
+        let (left_keys, right_keys) = keys();
+        let schema = Arc::new(left_schema().concat(&right_schema()));
+        let join = HashJoinStream::new(
+            stream(vec![left_batch()]),
+            stream(vec![right_batch()]),
+            JoinType::Inner,
+            left_keys,
+            right_keys,
+            None,
+            schema,
+            2,
+            Some(1_000_000),
+            crate::runtime::test_context(),
+        )
+        .unwrap();
+        assert_eq!(join.radix_bits, radix_bits_for_rows(1_000_000));
+        assert_eq!(join.partitions.len(), 1usize << join.radix_bits);
     }
 }

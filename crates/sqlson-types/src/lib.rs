@@ -11,8 +11,10 @@
 pub mod batch;
 pub mod catalog;
 pub mod decimal;
+pub mod dictionary;
 pub mod error;
 pub mod schema;
+pub mod selection;
 pub mod value;
 
 pub use batch::{Array, ArrayBuilder, BATCH_SIZE, Batch, BatchBuilder};
@@ -21,6 +23,10 @@ pub use catalog::{
     ScanRequest, TableStatistics,
 };
 pub use decimal::{DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, Decimal};
+pub use dictionary::StringDictionary;
 pub use error::{Error, Location, Result};
 pub use schema::{Field, Schema};
-pub use value::{DataType, Key, Value, ValueRef, compare_values, int64_to_float64};
+pub use selection::SelectionVector;
+pub use value::{
+    DataType, Key, Value, ValueRef, canonical_float_bits, compare_values, int64_to_float64,
+};
