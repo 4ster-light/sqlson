@@ -3,7 +3,7 @@
 //!
 //! There is no server and no loading step: [`Engine::open`] inspects the
 //! directory, infers a schema per file, and queries read the files through
-//! memory maps.
+//! memory maps, falling back to in-memory buffers when mapping fails.
 //!
 //! ```no_run
 //! use sqlson::Engine;
@@ -29,7 +29,7 @@ use sqlson_parser::parse_sql;
 use sqlson_storage::CsvCatalog;
 use sqlson_types::{Batch, BatchStream, Catalog, Result, Schema};
 
-pub use sqlson_storage::{CsvOptions, TypeOverrides};
+pub use sqlson_storage::{CsvOptions, ReadMode, TypeOverrides};
 pub use sqlson_types::{
     BATCH_SIZE, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Decimal, Error, Value,
 };

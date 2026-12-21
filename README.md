@@ -156,7 +156,7 @@ graph TD
     planner["sqlson-planner<br/>logical to physical, logical pushdown, pruning"]
     parser["sqlson-parser<br/>AST and recursive descent"]
     lexer["sqlson-lexer<br/>SQL tokens"]
-    storage["sqlson-storage<br/>retained mmap CSV, inference, overrides"]
+    storage["sqlson-storage<br/>retained mmap CSV with buffered fallback, inference, overrides"]
     types["sqlson-types<br/>values, decimals, schema, batches, Catalog trait"]
 
     cli --> facade
@@ -187,8 +187,8 @@ A query goes through four stages:
    projection pruning so filters are attached to the earliest scan or join
    input and only referenced columns are decoded.
 3. **Bind** expressions to column positions, producing a physical plan.
-4. **Execute** in batches of 1024 rows: mmap'd CSV scan, filter stream,
-   projection, hash join, hash aggregate, distinct, sort, limit.
+4. **Execute** in batches of 1024 rows: retained mmap (or buffered) CSV scan,
+   filter stream, projection, hash join, hash aggregate, distinct, sort, limit.
 
 Predicate pushdown is logical today: the executor builds a `ScanRequest` with
 the projected columns and attaches filters as an opaque predicate hint, then
@@ -204,7 +204,7 @@ statistics pushdown through that seam is tracked in [ROADMAP.md](ROADMAP.md).
 | `sqlson-types`             | Values, schema, errors, batches, `Catalog`   | nothing internal                          |
 | `sqlson-lexer`             | SQL tokens                                   | types                                     |
 | `sqlson-parser`            | AST and recursive-descent parser             | lexer, types                              |
-| `sqlson-storage`           | Retained mmap CSV catalog, inference, overrides | types                                     |
+| `sqlson-storage`           | Retained mmap CSV catalog with buffered fallback, inference, overrides | types                                     |
 | `sqlson-planner`           | Logical/physical plans, logical pushdown, pruning | parser, types                             |
 | `sqlson-executor`          | Vectorized operators                         | planner, types                            |
 | `sqlson`                   | Embedding facade (`Engine`, `QueryResult`)   | storage, planner, executor, parser, types |
@@ -250,10 +250,14 @@ both Nix and rustup.
   `int64` -> `decimal` -> `float64`.
 - Files must be UTF-8, comma separated by default, and directly inside the
   directory (subdirectories are ignored).
-- Each CSV file is memory-mapped once when the catalog opens and the mapping is
-  retained for the engine's lifetime and by active scans. Do not modify or
-  truncate backing files while an engine is open; concurrent truncation can
-  fault mapped pages.
+- Each CSV file is memory-mapped read-only once when the catalog opens and the
+  mapping is retained for the engine's lifetime and by active scans. If a
+  mapping cannot be created, the file bytes are read into memory instead and
+  served through the same scan interface.
+  `CsvOptions::with_read_mode(ReadMode::Buffered)` forces buffered reads for
+  tests or environments where mapping is unavailable. Do not modify or truncate
+  backing files while an engine is open; concurrent truncation can fault mapped
+  pages.
 - With `SELECT DISTINCT`, `ORDER BY` must reference selected columns.
 - Join keys must be comparable; `int64`/`decimal` keys coerce to `decimal`
   (which represents every `int64` exactly), while mixed numeric keys involving

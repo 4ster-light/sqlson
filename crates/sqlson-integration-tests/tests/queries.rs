@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use sqlson::{CsvOptions, Decimal, Engine, QueryResult, Value};
+use sqlson::{CsvOptions, Decimal, Engine, QueryResult, ReadMode, Value};
 use sqlson_types::DataType;
 
 fn write_fixture(directory: &Path) {
@@ -283,4 +283,46 @@ fn streams_results_in_batches_of_at_most_one_thousand_rows() {
 
     let result = engine.query("SELECT sum(value) AS total FROM big").unwrap();
     assert_eq!(rows(&result), vec![vec![int(6_252_500)]]);
+}
+
+#[test]
+fn buffered_reads_match_mapped_queries_and_streams() {
+    let directory = tempfile::tempdir().unwrap();
+    write_fixture(directory.path());
+    let mut csv = String::from("id,value\n");
+    for id in 1..=1300 {
+        csv.push_str(&format!("{id},{}\n", id * 2));
+    }
+    std::fs::write(directory.path().join("big.csv"), csv).unwrap();
+
+    let mapped = Engine::open(directory.path()).unwrap();
+    let buffered = Engine::open_with(
+        directory.path(),
+        CsvOptions::default().with_read_mode(ReadMode::Buffered),
+    )
+    .unwrap();
+
+    for sql in [
+        "SELECT region, count(*) AS n, sum(amount) AS total \
+         FROM sales GROUP BY region ORDER BY region",
+        "SELECT s.region, r.name FROM sales s LEFT JOIN regions r \
+         ON s.region = r.code ORDER BY s.sale_id",
+        "SELECT sum(value) AS total FROM big",
+    ] {
+        let expected = mapped.query(sql).unwrap();
+        let actual = buffered.query(sql).unwrap();
+        assert_eq!(actual.headers(), expected.headers());
+        assert_eq!(rows(&actual), rows(&expected));
+    }
+
+    let (_, mapped_stream) = mapped.query_stream("SELECT id, value FROM big").unwrap();
+    let (_, buffered_stream) = buffered.query_stream("SELECT id, value FROM big").unwrap();
+    let mapped_batches: Vec<usize> = mapped_stream
+        .map(|batch| batch.unwrap().num_rows())
+        .collect();
+    let buffered_batches: Vec<usize> = buffered_stream
+        .map(|batch| batch.unwrap().num_rows())
+        .collect();
+    assert!(buffered_batches.len() >= 2, "{buffered_batches:?}");
+    assert_eq!(buffered_batches, mapped_batches);
 }

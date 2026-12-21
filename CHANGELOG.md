@@ -45,6 +45,10 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Tests for UTF-8 scalar parsing, header/width inference errors, sampling
   limits, duplicate output headers, empty-string cast semantics and cast
   boundary behavior beyond 2^53.
+- Buffered CSV read fallback when a read-only memory map cannot be created,
+  plus `ReadMode::Buffered` (`CsvOptions::with_read_mode`) to force buffered
+  reads for tests and environments where mapping is unavailable. Mmap remains
+  the default path and scans use the same stream interface.
 
 ### Changed
 
@@ -58,8 +62,8 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   executor's `FilterStream`; storage only performs projection pushdown.
 - The Nix package version is derived from `Cargo.toml` instead of being
   duplicated in `nix/workspace.nix`.
-- CSV mappings are opened once and retained by the table and scan streams, with
-  the unsafe mmap boundary isolated in `MappedFile::open` and the
+- CSV mappings or buffered copies are retained by the table and scan streams,
+  with the unsafe mmap boundary isolated in `MappedFile::open` and the
   `unsafe_code` allow scoped to that function only.
 - Scalar cast rules are centralized in `Value::cast_to` and shared by the
   executor; comparison and numeric widening are centralized in

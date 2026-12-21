@@ -7,9 +7,9 @@ use std::sync::Arc;
 use memmap2::Mmap;
 use sqlson_types::{Batch, BatchBuilder, DataType, Error, Result, Schema, Value};
 
-use crate::CsvOptions;
 use crate::csv::{RecordReader, decode_field};
 use crate::infer::infer_schema;
+use crate::{CsvOptions, ReadMode};
 
 /// One CSV file exposed as a table.
 #[derive(Debug)]
@@ -17,15 +17,17 @@ pub struct Table {
     name: String,
     path: PathBuf,
     schema: Arc<Schema>,
-    data: Arc<MappedFile>,
+    data: Arc<TableData>,
     delimiter: u8,
 }
 
 impl Table {
     /// Opens `path`, maps it read-only and infers its schema.
     ///
-    /// The mapping is kept for the lifetime of the table and shared with every
-    /// scan stream, so a scan never reads through a mapping that was dropped.
+    /// If the mapping cannot be created, the file is read into memory instead
+    /// and served through the same scan interface. The mapping or buffer is
+    /// kept for the lifetime of the table and shared with every scan stream,
+    /// so a scan never reads through a mapping that was dropped.
     pub fn open(
         path: impl Into<PathBuf>,
         name: impl Into<String>,
@@ -33,7 +35,7 @@ impl Table {
     ) -> Result<Self> {
         let path = path.into();
         let name = name.into();
-        let data = Arc::new(MappedFile::open(&path)?);
+        let data = Arc::new(TableData::open(&path, options.read_mode)?);
         let schema = Arc::new(infer_schema(&path, &name, data.bytes(), options)?);
         Ok(Self {
             name,
@@ -103,7 +105,7 @@ impl Table {
 #[derive(Debug)]
 pub struct CsvBatchStream {
     path: PathBuf,
-    data: Arc<MappedFile>,
+    data: Arc<TableData>,
     offset: usize,
     line: usize,
     projection: Vec<usize>,
@@ -207,6 +209,49 @@ impl Iterator for CsvBatchStream {
     }
 }
 
+/// File contents retained for the lifetime of a table and its scan streams.
+///
+/// Memory mapping is attempted by default; when it fails the file is read into
+/// memory. [`ReadMode::Buffered`] bypasses mapping entirely.
+#[derive(Debug)]
+pub(crate) enum TableData {
+    Mapped(MappedFile),
+    Buffered(Vec<u8>),
+}
+
+impl TableData {
+    fn open(path: &Path, mode: ReadMode) -> Result<Self> {
+        Self::open_with(path, mode, MappedFile::open)
+    }
+
+    fn open_with(
+        path: &Path,
+        mode: ReadMode,
+        map: impl FnOnce(&Path) -> Result<MappedFile>,
+    ) -> Result<Self> {
+        match mode {
+            ReadMode::Buffered => Self::read(path),
+            ReadMode::Auto => match map(path) {
+                Ok(mapped) => Ok(Self::Mapped(mapped)),
+                Err(_) => Self::read(path),
+            },
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        std::fs::read(path)
+            .map(Self::Buffered)
+            .map_err(|error| Error::io(path, error))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Mapped(mapped) => mapped.bytes(),
+            Self::Buffered(bytes) => bytes,
+        }
+    }
+}
+
 /// A read-only memory mapping retained for as long as it can be read.
 ///
 /// This is the only type that owns an `unsafe` mmap call. Keeping the mapping
@@ -235,5 +280,61 @@ impl MappedFile {
 
     fn bytes(&self) -> &[u8] {
         &self.mmap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::cell::Cell;
+    use std::io;
+
+    use super::*;
+
+    fn fixture(contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("table.csv");
+        std::fs::write(&path, contents).unwrap();
+        (directory, path)
+    }
+
+    #[test]
+    fn auto_mode_falls_back_to_buffered_bytes_when_mapping_fails() {
+        let contents = b"a,b\n1,hello\n";
+        let (_directory, path) = fixture(contents);
+        let data = TableData::open_with(&path, ReadMode::Auto, |path| {
+            Err(Error::io(path, io::Error::other("mapping unavailable")))
+        })
+        .unwrap();
+        assert!(matches!(data, TableData::Buffered(_)));
+        assert_eq!(data.bytes(), contents);
+    }
+
+    #[test]
+    fn buffered_mode_does_not_attempt_mapping() {
+        let contents = b"a,b\r\n1,2\r\n";
+        let (_directory, path) = fixture(contents);
+        let mapping_attempted = Cell::new(false);
+        let data = TableData::open_with(&path, ReadMode::Buffered, |path| {
+            mapping_attempted.set(true);
+            Err(Error::io(
+                path,
+                io::Error::other("unexpected mapping attempt"),
+            ))
+        })
+        .unwrap();
+        assert!(!mapping_attempted.get());
+        assert!(matches!(data, TableData::Buffered(_)));
+        assert_eq!(data.bytes(), contents);
+    }
+
+    #[test]
+    fn auto_mode_uses_the_mapping_when_it_succeeds() {
+        let contents = b"a,b\n1,2\n";
+        let (_directory, path) = fixture(contents);
+        let data = TableData::open(&path, ReadMode::Auto).unwrap();
+        assert!(matches!(data, TableData::Mapped(_)));
+        assert_eq!(data.bytes(), contents);
     }
 }
