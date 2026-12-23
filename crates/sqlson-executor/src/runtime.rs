@@ -66,7 +66,6 @@ impl Runtime {
     /// It is false inside a worker thread: a task evaluating a nested
     /// subquery must run it serially, because the task already occupies a
     /// worker and waiting for nested work could deadlock the pool.
-    #[allow(dead_code)]
     pub(crate) fn parallel_enabled(&self) -> bool {
         self.config.workers() > 1 && !crate::parallel::in_worker()
     }
@@ -346,6 +345,26 @@ impl Runtime {
             limit: pushed_limit,
             statistics: true,
         };
+        // With workers available, prefer independently scannable slices when
+        // the catalog offers enough of them. The limit stays out of the
+        // slices: each one would otherwise stop at `limit` rows on its own.
+        if self.parallel_enabled() {
+            let morsel_request = ScanRequest {
+                limit: None,
+                ..request.clone()
+            };
+            if let Ok(Some(source)) = self.catalog.scan_morsels(table, &morsel_request) {
+                if source.morsel_count().is_none_or(|count| count >= 2) {
+                    let stream = crate::parallel::morsel_tasks(self, source);
+                    let filters_above = if pushdown_enabled {
+                        residual
+                    } else {
+                        filters.to_vec()
+                    };
+                    return Ok((Box::new(stream), filters_above, false));
+                }
+            }
+        }
         let stream = self.catalog.scan_with(table, &request)?;
         let filters_above = if pushdown_enabled {
             residual

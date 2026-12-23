@@ -9,8 +9,9 @@ use std::sync::{Arc, OnceLock};
 use flate2::read::MultiGzDecoder;
 use memmap2::Mmap;
 use sqlson_types::{
-    Batch, BatchBuilder, ColumnStatistics, DataType, Error, Field, Result, ScanExpr, ScanPredicate,
-    ScanRequest, Schema, TableStatistics, Value, ValueRef, compare_values,
+    Batch, BatchBuilder, ColumnStatistics, DataType, Error, Field, Result, ScanExpr, ScanMorsel,
+    ScanMorselSource, ScanPredicate, ScanRequest, Schema, TableStatistics, Value, ValueRef,
+    compare_values,
 };
 
 use crate::CsvOptions;
@@ -289,6 +290,75 @@ impl Table {
     /// Starts a scan honoring the projection, predicate, limit and statistics
     /// hints in `request`.
     pub fn scan_with(&self, request: &ScanRequest) -> Result<CsvBatchStream> {
+        let prepared = self.prepared_scan(request)?;
+        let remaining = if self.pruned(request)? {
+            Some(0)
+        } else {
+            request.limit
+        };
+        Ok(CsvBatchStream {
+            parts: self.full_parts(),
+            part_index: 0,
+            exhausted: false,
+            prepared,
+            remaining,
+        })
+    }
+
+    /// Splits the table into independently scannable slices of roughly
+    /// [`CSV_MORSEL_RECORDS`] records each.
+    ///
+    /// Slice boundaries are found by walking the records with the same
+    /// [`RecordReader`] the scan uses, so a slice resumed at a boundary parses
+    /// exactly the records a serial scan would read next, with identical line
+    /// numbers. The walk stops at the first malformed record: the remaining
+    /// bytes, and every later part, stay in the last slice so the error is
+    /// reported at the same logical position as in a serial scan.
+    pub fn scan_morsels(&self, request: &ScanRequest) -> Result<CsvMorselSource> {
+        let prepared = self.prepared_scan(request)?;
+        let pruned = self.pruned(request)?;
+        let parts = self.full_parts();
+        let boundaries = if pruned {
+            Vec::new()
+        } else {
+            discover_boundaries(&parts, self.delimiter)?
+        };
+        Ok(CsvMorselSource {
+            parts,
+            prepared,
+            boundaries,
+            next_boundary: 0,
+        })
+    }
+
+    fn full_parts(&self) -> Vec<ScanPart> {
+        self.parts
+            .iter()
+            .map(|part| ScanPart {
+                path: part.path.clone(),
+                data: Arc::clone(&part.data),
+                offset: part.start_offset,
+                line: part.start_line,
+                end: part.data.bytes().len(),
+            })
+            .collect()
+    }
+
+    /// True when statistics prove the pushed predicate cannot match.
+    fn pruned(&self, request: &ScanRequest) -> Result<bool> {
+        if !request.statistics {
+            return Ok(false);
+        }
+        Ok(
+            match request.predicate.as_ref().and_then(ScanPredicate::as_expr) {
+                Some(predicate) => self.can_prune_by_statistics(predicate, &request.projection),
+                None => false,
+            },
+        )
+    }
+
+    /// Validates the request and resolves its projection and predicate.
+    fn prepared_scan(&self, request: &ScanRequest) -> Result<PreparedScan> {
         if request.projection.is_empty() {
             return Err(Error::Internal(
                 "scan projection must contain at least one column".to_string(),
@@ -303,34 +373,7 @@ impl Table {
         if let Some(predicate) = &predicate {
             predicate.validate_columns(request.projection.len())?;
         }
-
-        let pruned_by_statistics = if request.statistics {
-            match &predicate {
-                Some(predicate) => self.can_prune_by_statistics(predicate, &request.projection),
-                None => false,
-            }
-        } else {
-            false
-        };
-        let (predicate, remaining) = if pruned_by_statistics {
-            (None, Some(0))
-        } else {
-            (predicate, request.limit)
-        };
-        let parts = self
-            .parts
-            .iter()
-            .map(|part| ScanPart {
-                path: part.path.clone(),
-                data: Arc::clone(&part.data),
-                offset: part.start_offset,
-                line: part.start_line,
-            })
-            .collect();
-        Ok(CsvBatchStream {
-            parts,
-            part_index: 0,
-            exhausted: false,
+        Ok(PreparedScan {
             projection: request.projection.clone(),
             schema,
             table_schema: Arc::clone(&self.schema),
@@ -338,7 +381,6 @@ impl Table {
             has_header: self.has_header,
             null_markers: Arc::clone(&self.null_markers),
             predicate,
-            remaining,
         })
     }
 
@@ -360,20 +402,19 @@ impl Table {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ScanPart {
     path: PathBuf,
     data: Arc<TableData>,
     offset: usize,
     line: usize,
+    /// Exclusive byte offset at which this part stops for the owning stream.
+    end: usize,
 }
 
-/// Batches decoded from one CSV table scan.
-#[derive(Debug)]
-pub struct CsvBatchStream {
-    parts: Vec<ScanPart>,
-    part_index: usize,
-    exhausted: bool,
+/// Everything a CSV stream needs besides its parts.
+#[derive(Debug, Clone)]
+struct PreparedScan {
     projection: Vec<usize>,
     schema: Arc<Schema>,
     table_schema: Arc<Schema>,
@@ -381,6 +422,18 @@ pub struct CsvBatchStream {
     has_header: bool,
     null_markers: Arc<[String]>,
     predicate: Option<ScanExpr>,
+}
+
+/// Data records per scan morsel.
+const CSV_MORSEL_RECORDS: usize = 8_192;
+
+/// Batches decoded from one CSV table scan.
+#[derive(Debug)]
+pub struct CsvBatchStream {
+    parts: Vec<ScanPart>,
+    part_index: usize,
+    exhausted: bool,
+    prepared: PreparedScan,
     remaining: Option<usize>,
 }
 
@@ -391,23 +444,25 @@ impl Iterator for CsvBatchStream {
         if self.exhausted || self.remaining == Some(0) {
             return None;
         }
-        let mut builder = BatchBuilder::new(Arc::clone(&self.schema));
+        let prepared = &self.prepared;
+        let mut builder = BatchBuilder::new(Arc::clone(&prepared.schema));
         let mut fields = Vec::new();
-        let mut values = Vec::with_capacity(self.projection.len());
+        let mut values = Vec::with_capacity(prepared.projection.len());
 
         while !builder.is_full() && self.remaining != Some(0) {
             let Some(part) = self.parts.get_mut(self.part_index) else {
                 break;
             };
             let data = part.data.bytes();
-            if part.offset >= data.len() {
+            if part.offset >= part.end {
                 self.part_index += 1;
                 continue;
             }
             let mut reader =
-                RecordReader::at(data, part.offset, self.delimiter, &part.path, part.line);
+                RecordReader::at(data, part.offset, prepared.delimiter, &part.path, part.line);
+            let part_end = part.end;
             let mut part_done = false;
-            while !builder.is_full() && self.remaining != Some(0) {
+            while !builder.is_full() && self.remaining != Some(0) && reader.position() < part_end {
                 match reader.next_record(&mut fields) {
                     Ok(false) => {
                         part_done = true;
@@ -415,9 +470,9 @@ impl Iterator for CsvBatchStream {
                     }
                     Ok(true) => {
                         let line = reader.record_line();
-                        if fields.len() != self.table_schema.len() {
+                        if fields.len() != prepared.table_schema.len() {
                             self.exhausted = true;
-                            let expected_from = if self.has_header {
+                            let expected_from = if prepared.has_header {
                                 "header"
                             } else {
                                 "first record"
@@ -427,20 +482,21 @@ impl Iterator for CsvBatchStream {
                                 line,
                                 format!(
                                     "expected {} fields from {expected_from}, found {}",
-                                    self.table_schema.len(),
+                                    prepared.table_schema.len(),
                                     fields.len()
                                 ),
                             )));
                         }
                         values.clear();
-                        for column_index in &self.projection {
+                        for column_index in &prepared.projection {
                             let Some(field) = fields.get(*column_index) else {
                                 self.exhausted = true;
                                 return Some(Err(Error::Internal(format!(
                                     "column index {column_index} is missing from the scan schema"
                                 ))));
                             };
-                            let Some(table_field) = self.table_schema.field(*column_index) else {
+                            let Some(table_field) = prepared.table_schema.field(*column_index)
+                            else {
                                 self.exhausted = true;
                                 return Some(Err(Error::Internal(format!(
                                     "column index {column_index} is missing from the table schema"
@@ -452,7 +508,7 @@ impl Iterator for CsvBatchStream {
                                 table_field,
                                 &part.path,
                                 line,
-                                &self.null_markers,
+                                &prepared.null_markers,
                             ) {
                                 Ok(value) => values.push(value),
                                 Err(error) => {
@@ -461,7 +517,7 @@ impl Iterator for CsvBatchStream {
                                 }
                             }
                         }
-                        if let Some(predicate) = &self.predicate {
+                        if let Some(predicate) = &prepared.predicate {
                             match predicate.matches(&values) {
                                 Ok(true) => {}
                                 Ok(false) => continue,
@@ -496,6 +552,108 @@ impl Iterator for CsvBatchStream {
             return None;
         }
         Some(builder.finish())
+    }
+}
+
+/// Where one scan slice starts: the part, byte offset and line to resume from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Boundary {
+    part: usize,
+    offset: usize,
+    line: usize,
+}
+
+/// Walks every part with the scan's own record reader and records a
+/// [`Boundary`] every [`CSV_MORSEL_RECORDS`] records.
+fn discover_boundaries(parts: &[ScanPart], delimiter: u8) -> Result<Vec<Boundary>> {
+    let first = parts
+        .first()
+        .ok_or_else(|| Error::Internal("table has no CSV parts to scan".to_string()))?;
+    let mut boundaries = vec![Boundary {
+        part: 0,
+        offset: first.offset,
+        line: first.line,
+    }];
+    let mut records = 0usize;
+    let mut fields = Vec::new();
+    for (part_index, part) in parts.iter().enumerate() {
+        let data = part.data.bytes();
+        let mut reader = RecordReader::at(data, part.offset, delimiter, &part.path, part.line);
+        while reader.position() < part.end {
+            // A malformed record ends the walk; the slice that contains
+            // it reports the error when it is scanned.
+            match reader.next_record(&mut fields) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
+            }
+            records += 1;
+            if records % CSV_MORSEL_RECORDS == 0 {
+                boundaries.push(Boundary {
+                    part: part_index,
+                    offset: reader.position(),
+                    line: reader.line(),
+                });
+            }
+        }
+    }
+    // A boundary that lands exactly at the end of the input would only
+    // produce an empty trailing slice.
+    if let Some(last) = boundaries.last()
+        && last.part == parts.len() - 1
+        && last.offset >= parts[last.part].end
+    {
+        boundaries.pop();
+    }
+    Ok(boundaries)
+}
+
+/// Produces the independently scannable slices of one CSV table.
+#[derive(Debug)]
+pub struct CsvMorselSource {
+    parts: Vec<ScanPart>,
+    prepared: PreparedScan,
+    boundaries: Vec<Boundary>,
+    next_boundary: usize,
+}
+
+impl CsvMorselSource {
+    /// Builds the stream for the slice starting at `start` and ending at
+    /// `end` (or the end of the table).
+    fn slice(&self, start: Boundary, end: Option<Boundary>) -> CsvBatchStream {
+        let last_part = end.map_or(self.parts.len() - 1, |end| end.part);
+        let mut parts: Vec<ScanPart> = self.parts[start.part..=last_part].to_vec();
+        parts[0].offset = start.offset;
+        parts[0].line = start.line;
+        if let Some(end) = end {
+            let tail = parts.len() - 1;
+            parts[tail].end = end.offset;
+        }
+        CsvBatchStream {
+            parts,
+            part_index: 0,
+            exhausted: false,
+            prepared: self.prepared.clone(),
+            remaining: None,
+        }
+    }
+}
+
+impl ScanMorselSource for CsvMorselSource {
+    fn next_morsel(&mut self) -> Result<Option<ScanMorsel>> {
+        let Some(&start) = self.boundaries.get(self.next_boundary) else {
+            return Ok(None);
+        };
+        let ordinal = self.next_boundary;
+        self.next_boundary += 1;
+        let end = self.boundaries.get(self.next_boundary).copied();
+        Ok(Some(ScanMorsel {
+            ordinal,
+            stream: Box::new(self.slice(start, end)),
+        }))
+    }
+
+    fn morsel_count(&self) -> Option<usize> {
+        Some(self.boundaries.len())
     }
 }
 
@@ -657,5 +815,88 @@ mod tests {
             assert!(matches!(data, TableData::Buffered(_)));
             assert_eq!(data.bytes(), contents);
         }
+    }
+    fn drain_rows(stream: impl Iterator<Item = Result<Batch>>) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for batch in stream {
+            for row in batch.unwrap().rows() {
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    fn drain_rows_until_error(
+        stream: impl Iterator<Item = Result<Batch>>,
+    ) -> (Vec<Vec<Value>>, Option<String>) {
+        let mut rows = Vec::new();
+        for batch in stream {
+            match batch {
+                Ok(batch) => rows.extend(batch.rows()),
+                Err(error) => return (rows, Some(error.to_string())),
+            }
+        }
+        (rows, None)
+    }
+
+    fn collect_morsels(table: &Table, request: &ScanRequest) -> Vec<Vec<Value>> {
+        let mut source = table.scan_morsels(request).unwrap();
+        assert!(source.morsel_count().unwrap() >= 2);
+        let mut rows = Vec::new();
+        while let Some(morsel) = source.next_morsel().unwrap() {
+            rows.extend(drain_rows(morsel.stream));
+        }
+        rows
+    }
+
+    #[test]
+    fn csv_morsels_concatenate_to_the_serial_scan() {
+        let mut contents = String::from("id,note\r\n");
+        for id in 1..=8_300i64 {
+            match id % 5 {
+                0 => contents.push_str(&format!("{id},\"a,b\"\r\n")),
+                1 => contents.push_str(&format!("{id},\"line one\nline two\"\r\n")),
+                2 => contents.push_str(&format!("{id},\"say \"\"hi\"\"\"\r\n")),
+                _ => contents.push_str(&format!("{id},plain\r\n")),
+            }
+        }
+        let (_directory, path) = fixture(contents.as_bytes());
+        let table = Table::open(&path, "table", &CsvOptions::default()).unwrap();
+        let request = ScanRequest {
+            projection: vec![1, 0],
+            ..ScanRequest::default()
+        };
+        let serial = drain_rows(table.scan_with(&request).unwrap());
+        assert_eq!(serial.len(), 8_300);
+        assert_eq!(collect_morsels(&table, &request), serial);
+    }
+
+    #[test]
+    fn csv_morsels_keep_a_malformed_tail_in_the_last_slice() {
+        let mut contents = String::from("id,note\n");
+        for id in 1..=8_200i64 {
+            contents.push_str(&format!("{id},ok\n"));
+        }
+        contents.push_str("8201,\"unterminated\n");
+        let (_directory, path) = fixture(contents.as_bytes());
+        let table = Table::open(&path, "table", &CsvOptions::default()).unwrap();
+        let request = ScanRequest {
+            projection: vec![0, 1],
+            ..ScanRequest::default()
+        };
+        let (serial_rows, serial_error) =
+            drain_rows_until_error(table.scan_with(&request).unwrap());
+        assert!(serial_error.is_some());
+        let mut source = table.scan_morsels(&request).unwrap();
+        let mut morsel_rows = Vec::new();
+        let mut morsel_error = None;
+        while morsel_error.is_none() {
+            let morsel = source.next_morsel().unwrap().unwrap();
+            let (rows, error) = drain_rows_until_error(morsel.stream);
+            morsel_rows.extend(rows);
+            morsel_error = error;
+        }
+        assert_eq!(morsel_rows, serial_rows);
+        assert_eq!(morsel_error, serial_error);
     }
 }

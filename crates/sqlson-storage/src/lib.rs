@@ -44,7 +44,7 @@ mod persist;
 mod table;
 mod written;
 
-pub use table::{CsvBatchStream, Table};
+pub use table::{CsvBatchStream, CsvMorselSource, Table};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -56,8 +56,8 @@ use buffer::BufferPool;
 use csv::{RecordReader, decode_field};
 use persist::WalRecord;
 use sqlson_types::{
-    BatchStream, Catalog, DataType, Error, Field, Result, ScanRequest, Schema, TableStatistics,
-    Value,
+    BatchStream, Catalog, DataType, Error, Field, Result, ScanMorselSource, ScanRequest, Schema,
+    TableStatistics, Value,
 };
 use written::WrittenTable;
 
@@ -376,6 +376,19 @@ impl TableEntry {
         }
     }
 
+    fn scan_morsels(
+        entry: &Arc<Self>,
+        request: &ScanRequest,
+        pool: Arc<BufferPool>,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        let _ = pool;
+        match entry.as_ref() {
+            Self::Csv(table) => Ok(Some(Box::new(table.scan_morsels(request)?))),
+            // Written tables gain morsel scans in a following change.
+            Self::Written(_) => Ok(None),
+        }
+    }
+
     fn statistics(&self) -> Result<TableStatistics> {
         match self {
             Self::Csv(table) => table.statistics(),
@@ -418,6 +431,10 @@ impl CatalogSnapshot {
     #[must_use]
     pub fn version(&self) -> u64 {
         self.state.version
+    }
+
+    fn buffer_pool(&self) -> &Arc<BufferPool> {
+        &self.buffer_pool
     }
 }
 
@@ -517,6 +534,10 @@ impl CsvCatalog {
             state,
             buffer_pool: Arc::clone(&self.inner.buffer_pool),
         })
+    }
+
+    fn buffer_pool(&self) -> &Arc<BufferPool> {
+        &self.inner.buffer_pool
     }
 
     fn read_state(&self) -> Result<Arc<CatalogState>> {
@@ -672,6 +693,19 @@ impl Catalog for CatalogSnapshot {
             .get(table)
             .ok_or_else(|| unknown_table_error(&self.state, table))?;
         TableEntry::scan_with(entry, request, Arc::clone(&self.buffer_pool))
+    }
+
+    fn scan_morsels(
+        &self,
+        table: &str,
+        request: &ScanRequest,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        let state = &self.state;
+        let entry = state
+            .tables
+            .get(table)
+            .ok_or_else(|| unknown_table_error(state, table))?;
+        TableEntry::scan_morsels(entry, request, Arc::clone(self.buffer_pool()))
     }
 
     fn supports_scan_pushdown(&self) -> bool {
@@ -896,6 +930,19 @@ impl Catalog for CsvCatalog {
             .get(table)
             .ok_or_else(|| unknown_table_error(&state, table))?;
         TableEntry::scan_with(entry, request, Arc::clone(&self.inner.buffer_pool))
+    }
+
+    fn scan_morsels(
+        &self,
+        table: &str,
+        request: &ScanRequest,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        let state = self.read_state()?;
+        let entry = state
+            .tables
+            .get(table)
+            .ok_or_else(|| unknown_table_error(&state, table))?;
+        TableEntry::scan_morsels(entry, request, Arc::clone(self.buffer_pool()))
     }
 
     fn supports_scan_pushdown(&self) -> bool {
