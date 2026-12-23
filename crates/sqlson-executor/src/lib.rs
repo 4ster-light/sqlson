@@ -12,6 +12,7 @@ mod aggregate;
 mod eval;
 mod join;
 mod operators;
+mod parallel;
 mod pushdown;
 mod runtime;
 mod sort;
@@ -25,10 +26,56 @@ use sqlson_types::{Batch, BatchStream, Catalog, Result, Value};
 
 pub(crate) use runtime::{EvalContext, Runtime};
 
+/// Worker configuration for query execution.
+///
+/// With more than one worker, operators that can split their work run it on
+/// a shared pool of threads while preserving serial semantics: results are
+/// concatenated in input order, the first error in input order is the one
+/// reported, and a dropped stream cancels its outstanding work. Operators
+/// fall back to their serial implementation for small inputs, so one worker
+/// and many workers only differ in how much work runs concurrently, never in
+/// the rows or errors produced.
+///
+/// The default uses a single worker, which runs every operator serially.
+/// Batch boundaries are not part of the contract and may differ between
+/// worker counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionConfig {
+    workers: usize,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self { workers: 1 }
+    }
+}
+
+impl ExecutionConfig {
+    /// The default configuration.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs queries on `workers` worker threads (at least one).
+    #[must_use]
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
+    }
+
+    /// Number of worker threads.
+    #[must_use]
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+}
+
 /// Runs physical plans against a catalog.
 pub struct Executor {
     catalog: Arc<dyn Catalog>,
     write_catalog: Arc<dyn Catalog>,
+    config: ExecutionConfig,
 }
 
 impl Executor {
@@ -38,6 +85,7 @@ impl Executor {
         Self {
             catalog,
             write_catalog,
+            config: ExecutionConfig::default(),
         }
     }
 
@@ -47,12 +95,20 @@ impl Executor {
         Self {
             catalog,
             write_catalog,
+            config: ExecutionConfig::default(),
         }
+    }
+
+    /// Sets the worker configuration for query execution.
+    #[must_use]
+    pub fn with_config(mut self, config: ExecutionConfig) -> Self {
+        self.config = config;
+        self
     }
 
     /// Builds the operator tree for `plan` and returns its output stream.
     pub fn execute(&self, plan: &PhysicalPlan) -> Result<Box<dyn BatchStream>> {
-        let runtime = Runtime::new(Arc::clone(&self.catalog));
+        let runtime = Runtime::with_config(Arc::clone(&self.catalog), self.config);
         runtime.build(plan, Arc::from(Vec::<Value>::new()))
     }
 }

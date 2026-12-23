@@ -33,6 +33,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use sqlson_executor::ExecutionConfig;
 use sqlson_executor::{Executor, collect_batches};
 use sqlson_parser::{Statement, parse_sql, parse_statement};
 use sqlson_planner::{PhysicalPlan, PlannedStatement, plan, plan_statement};
@@ -50,10 +51,12 @@ pub use sqlson_types::{
 /// An engine owns a catalog over one directory, runs queries against pinned
 /// read snapshots and commits write statements to durable internal tables when
 /// the underlying catalog is mutable.
+#[derive(Clone)]
 pub struct Engine {
     catalog: Arc<dyn Catalog>,
     csv_catalog: Option<Arc<CsvCatalog>>,
     directory: PathBuf,
+    config: ExecutionConfig,
 }
 
 /// An immutable read snapshot of a catalog at one committed version.
@@ -66,6 +69,7 @@ pub struct Engine {
 pub struct Snapshot {
     catalog: Arc<dyn Catalog>,
     version: u64,
+    config: ExecutionConfig,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -115,6 +119,7 @@ impl Engine {
             catalog,
             csv_catalog: Some(csv_catalog),
             directory,
+            config: ExecutionConfig::default(),
         })
     }
 
@@ -131,7 +136,25 @@ impl Engine {
             catalog,
             csv_catalog: None,
             directory,
+            config: ExecutionConfig::default(),
         })
+    }
+
+    /// Runs queries on `workers` worker threads (at least one).
+    ///
+    /// One worker runs every operator serially. The default is one worker
+    /// per available CPU; see [`ExecutionConfig`] for the guarantees that
+    /// hold for any worker count.
+    #[must_use]
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.config = ExecutionConfig::default().with_workers(workers);
+        self
+    }
+
+    /// The worker configuration queries run with.
+    #[must_use]
+    pub fn execution_config(&self) -> ExecutionConfig {
+        self.config
     }
 
     /// Names of every table currently visible, sorted.
@@ -153,11 +176,13 @@ impl Engine {
                 Ok(Snapshot {
                     catalog: Arc::new(snapshot),
                     version,
+                    config: self.config,
                 })
             }
             None => Ok(Snapshot {
                 catalog: Arc::clone(&self.catalog),
                 version: 0,
+                config: self.config,
             }),
         }
     }
@@ -211,7 +236,7 @@ impl Engine {
             Statement::Select(select) => {
                 let plan = plan(&select, snapshot.catalog.as_ref())?;
                 let schema = Arc::clone(plan.schema());
-                let executor = Executor::new(snapshot.catalog);
+                let executor = Executor::new(snapshot.catalog).with_config(snapshot.config);
                 let stream = executor.execute(&plan)?;
                 Ok((schema, stream))
             }
@@ -230,7 +255,7 @@ impl Engine {
                 let read_catalog = Arc::clone(&snapshot.catalog);
                 let plan = plan(&select, read_catalog.as_ref())?;
                 let schema = Arc::clone(plan.schema());
-                let executor = Executor::new(read_catalog);
+                let executor = Executor::new(read_catalog).with_config(snapshot.config);
                 let mut stream = executor.execute(&plan)?;
                 let batches = collect_batches(stream.as_mut())?;
                 Ok(ExecutionResult::Query(QueryResult { schema, batches }))
@@ -239,7 +264,8 @@ impl Engine {
                 let planned = plan_statement(&other, snapshot.catalog.as_ref())?;
                 let read_catalog = snapshot.catalog;
                 let write_catalog = Arc::clone(&self.catalog);
-                let executor = Executor::with_write_catalog(read_catalog, write_catalog);
+                let executor = Executor::with_write_catalog(read_catalog, write_catalog)
+                    .with_config(snapshot.config);
                 let rows_affected = executor.execute_write(&planned)?;
                 Ok(ExecutionResult::Write { rows_affected })
             }
@@ -252,6 +278,13 @@ impl Snapshot {
     #[must_use]
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Worker configuration inherited from the engine that captured this
+    /// snapshot.
+    #[must_use]
+    pub fn execution_config(&self) -> ExecutionConfig {
+        self.config
     }
 
     /// Names of all tables visible in this snapshot, sorted.
@@ -287,7 +320,7 @@ impl Snapshot {
         };
         let plan = plan(&select, self.catalog.as_ref())?;
         let schema = Arc::clone(plan.schema());
-        let executor = Executor::new(Arc::clone(&self.catalog));
+        let executor = Executor::new(Arc::clone(&self.catalog)).with_config(self.config);
         let stream = executor.execute(&plan)?;
         Ok((schema, stream))
     }

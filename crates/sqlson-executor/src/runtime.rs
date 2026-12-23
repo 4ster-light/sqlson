@@ -1,16 +1,18 @@
 //! Execution context shared by batch operators and subquery evaluation.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sqlson_planner::{PhysicalPlan, ScalarExpr};
 use sqlson_types::{BatchStream, Catalog, Result, ScanExpr, ScanPredicate, ScanRequest, Value};
 
+use crate::ExecutionConfig;
 use crate::aggregate::HashAggregateStream;
 use crate::join::HashJoinStream;
 use crate::operators::{
     DistinctStream, FilterProjectStream, FilterStream, LimitStream, ProjectStream,
 };
+use crate::parallel::WorkerPool;
 use crate::pushdown;
 use crate::sort::SortStream;
 
@@ -31,13 +33,71 @@ impl fmt::Debug for EvalContext {
 }
 
 /// Shared catalog handle used to build and execute subquery plans.
+///
+/// The runtime also owns the worker configuration and the lazily started
+/// worker pool shared by every parallel operator of one query.
 pub(crate) struct Runtime {
     catalog: Arc<dyn Catalog>,
+    config: ExecutionConfig,
+    pool: OnceLock<Result<Arc<WorkerPool>, String>>,
 }
 
 impl Runtime {
     pub(crate) fn new(catalog: Arc<dyn Catalog>) -> Arc<Self> {
-        Arc::new(Self { catalog })
+        Self::with_config(catalog, ExecutionConfig::default())
+    }
+
+    /// Creates a runtime that executes queries with `config`.
+    pub(crate) fn with_config(catalog: Arc<dyn Catalog>, config: ExecutionConfig) -> Arc<Self> {
+        Arc::new(Self {
+            catalog,
+            config,
+            pool: OnceLock::new(),
+        })
+    }
+
+    /// Configured number of worker threads.
+    pub(crate) fn workers(&self) -> usize {
+        self.config.workers()
+    }
+
+    /// True when operators may split their work across workers.
+    ///
+    /// It is false inside a worker thread: a task evaluating a nested
+    /// subquery must run it serially, because the task already occupies a
+    /// worker and waiting for nested work could deadlock the pool.
+    #[allow(dead_code)]
+    pub(crate) fn parallel_enabled(&self) -> bool {
+        self.config.workers() > 1 && !crate::parallel::in_worker()
+    }
+
+    /// The shared worker pool, started on first use.
+    ///
+    /// A failed start is remembered so every later use reports the same
+    /// error instead of retrying thread creation for every task.
+    pub(crate) fn pool(&self) -> Result<Arc<WorkerPool>> {
+        self.pool
+            .get_or_init(|| {
+                WorkerPool::start(self.config.workers())
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .clone()
+            .map_err(sqlson_types::Error::Internal)
+    }
+
+    /// True while the pool can still produce results, or has not been needed
+    /// yet. Used to turn a lost task into an error instead of an endless wait.
+    pub(crate) fn pool_alive(&self) -> bool {
+        self.pool
+            .get()
+            .is_none_or(|pool| pool.as_ref().is_ok_and(|pool| pool.is_alive()))
+    }
+
+    /// True once the worker pool has been started.
+    #[cfg(test)]
+    pub(crate) fn pool_started(&self) -> bool {
+        self.pool.get().is_some()
     }
 
     /// Builds the operator tree for `plan` with the given correlation
@@ -233,7 +293,7 @@ impl Runtime {
     }
 
     fn build_scan(
-        &self,
+        self: &Arc<Self>,
         table: &str,
         projection: &[usize],
         filters: &[ScalarExpr],
@@ -258,7 +318,7 @@ impl Runtime {
     /// filters that still need executor evaluation, and whether `limit` was
     /// pushed into storage.
     fn build_scan_stream(
-        &self,
+        self: &Arc<Self>,
         table: &str,
         projection: &[usize],
         filters: &[ScalarExpr],
@@ -333,7 +393,7 @@ impl Runtime {
 }
 
 #[cfg(test)]
-struct EmptyTestCatalog;
+pub(crate) struct EmptyTestCatalog;
 
 #[cfg(test)]
 impl Catalog for EmptyTestCatalog {
