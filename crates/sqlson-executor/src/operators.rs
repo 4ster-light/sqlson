@@ -1,4 +1,10 @@
 //! Streaming operators that transform batches one at a time.
+//!
+//! Each stateless operator (filter, filter-project, project) keeps its
+//! per-batch logic in one function that both execution paths call: the serial
+//! path runs it on the input batch directly, and the parallel path runs it as
+//! a task through [`BatchTaskStream`]. The two paths therefore cannot drift
+//! apart, and differ only in which thread evaluates a batch.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,15 +16,69 @@ use sqlson_types::{
 
 use crate::EvalContext;
 use crate::eval::{evaluate, evaluate_selected};
+use crate::parallel::{BatchTaskStream, TaskOutput, TaskSource};
+
+/// Batches a stateless operator evaluates on the calling thread before it
+/// starts dispatching batches to workers. Small inputs never leave this
+/// range, so they pay no dispatch cost and never start the worker pool.
+const MAP_INLINE_BATCHES: usize = 2;
+
+/// Turns a batch stream into ordered tasks by applying `transform` to every
+/// input batch on whichever thread runs the task.
+///
+/// An error read from `input` becomes a failing task at its own position, so
+/// it surfaces in input order exactly as a serial operator would report it.
+fn map_source(
+    mut input: Box<dyn BatchStream>,
+    transform: Arc<dyn Fn(Batch) -> Result<Vec<Batch>> + Send + Sync>,
+) -> TaskSource<Vec<Batch>> {
+    let mut exhausted = false;
+    Box::new(move || {
+        if exhausted {
+            return None;
+        }
+        match input.next() {
+            None => {
+                exhausted = true;
+                None
+            }
+            Some(Err(error)) => {
+                exhausted = true;
+                Some(Box::new(move || TaskOutput::failed(Vec::new(), error)))
+            }
+            Some(Ok(batch)) => {
+                let transform = Arc::clone(&transform);
+                Some(Box::new(move || {
+                    TaskOutput::catching_panics(|| match transform(batch) {
+                        Ok(value) => TaskOutput::ok(value),
+                        Err(error) => TaskOutput::failed(Vec::new(), error),
+                    })
+                }))
+            }
+        }
+    })
+}
+
+/// Wraps `transform` in a batch stream that runs on workers when the runtime
+/// allows parallel execution, or inline otherwise.
+fn map_stream(
+    runtime: &Arc<crate::Runtime>,
+    input: Box<dyn BatchStream>,
+    transform: impl Fn(Batch) -> Result<Vec<Batch>> + Send + Sync + 'static,
+) -> BatchTaskStream {
+    BatchTaskStream::new(
+        runtime,
+        MAP_INLINE_BATCHES,
+        map_source(input, Arc::new(transform)),
+    )
+}
 
 /// Applies one or more predicates to every batch.
 ///
 /// The predicate is evaluated against the full batch and produces a
 /// [`SelectionVector`]; only selected rows are gathered into the output batch.
 pub(crate) struct FilterStream {
-    input: Box<dyn BatchStream>,
-    predicates: Vec<ScalarExpr>,
-    ctx: EvalContext,
+    stream: BatchTaskStream,
 }
 
 impl FilterStream {
@@ -27,11 +87,14 @@ impl FilterStream {
         predicates: Vec<ScalarExpr>,
         ctx: EvalContext,
     ) -> Self {
-        Self {
-            input,
-            predicates,
-            ctx,
-        }
+        let predicates: Arc<[ScalarExpr]> = Arc::from(predicates);
+        let runtime = Arc::clone(&ctx.runtime);
+        let stream = map_stream(&runtime, input, move |batch| {
+            Ok(filter_batch(&predicates, &ctx, batch)?
+                .into_iter()
+                .collect())
+        });
+        Self { stream }
     }
 }
 
@@ -39,26 +102,25 @@ impl Iterator for FilterStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let batch = match self.input.next() {
-                None => return None,
-                Some(Err(error)) => return Some(Err(error)),
-                Some(Ok(batch)) => batch,
-            };
-            if batch.num_rows() == 0 {
-                return Some(Ok(batch));
-            }
-
-            let selection = match predicate_selection(&batch, &self.predicates, &self.ctx) {
-                Ok(selection) => selection,
-                Err(error) => return Some(Err(error)),
-            };
-            if selection.is_empty() {
-                continue;
-            }
-            return Some(batch.take_selection(&selection));
-        }
+        self.stream.next()
     }
+}
+
+/// Evaluates the predicates and returns the surviving rows, or `None` when
+/// every row was rejected.
+fn filter_batch(
+    predicates: &[ScalarExpr],
+    ctx: &EvalContext,
+    batch: Batch,
+) -> Result<Option<Batch>> {
+    if batch.num_rows() == 0 {
+        return Ok(Some(batch));
+    }
+    let selection = predicate_selection(&batch, predicates, ctx)?;
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(batch.take_selection(&selection)?))
 }
 
 /// Applies predicates and projection expressions in one pass.
@@ -68,11 +130,7 @@ impl Iterator for FilterStream {
 /// projection are gathered for selected rows. Predicate-only columns are never
 /// copied into an intermediate batch.
 pub(crate) struct FilterProjectStream {
-    input: Box<dyn BatchStream>,
-    predicates: Vec<ScalarExpr>,
-    exprs: Vec<ScalarExpr>,
-    schema: Arc<Schema>,
-    ctx: EvalContext,
+    stream: BatchTaskStream,
 }
 
 impl FilterProjectStream {
@@ -83,21 +141,13 @@ impl FilterProjectStream {
         schema: Arc<Schema>,
         ctx: EvalContext,
     ) -> Self {
-        Self {
-            input,
-            predicates,
-            exprs,
-            schema,
-            ctx,
-        }
-    }
-
-    fn project(&self, batch: &Batch, selection: &SelectionVector) -> Result<Batch> {
-        let mut columns = Vec::with_capacity(self.exprs.len());
-        for expr in &self.exprs {
-            columns.push(evaluate_selected(expr, batch, selection, &self.ctx)?);
-        }
-        Batch::try_new(Arc::clone(&self.schema), columns)
+        let predicates: Arc<[ScalarExpr]> = Arc::from(predicates);
+        let exprs: Arc<[ScalarExpr]> = Arc::from(exprs);
+        let runtime = Arc::clone(&ctx.runtime);
+        let stream = map_stream(&runtime, input, move |batch| {
+            filter_project_batch(&predicates, &exprs, &schema, &ctx, batch)
+        });
+        Self { stream }
     }
 }
 
@@ -105,26 +155,32 @@ impl Iterator for FilterProjectStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let batch = match self.input.next() {
-                None => return None,
-                Some(Err(error)) => return Some(Err(error)),
-                Some(Ok(batch)) => batch,
-            };
-            if batch.num_rows() == 0 {
-                let empty = SelectionVector::new();
-                return Some(self.project(&batch, &empty));
-            }
-            let selection = match predicate_selection(&batch, &self.predicates, &self.ctx) {
-                Ok(selection) => selection,
-                Err(error) => return Some(Err(error)),
-            };
-            if selection.is_empty() {
-                continue;
-            }
-            return Some(self.project(&batch, &selection));
-        }
+        self.stream.next()
     }
+}
+
+fn filter_project_batch(
+    predicates: &[ScalarExpr],
+    exprs: &[ScalarExpr],
+    schema: &Arc<Schema>,
+    ctx: &EvalContext,
+    batch: Batch,
+) -> Result<Vec<Batch>> {
+    let selection = if batch.num_rows() == 0 {
+        // An empty input batch still produces an empty projected batch.
+        SelectionVector::new()
+    } else {
+        let selection = predicate_selection(&batch, predicates, ctx)?;
+        if selection.is_empty() {
+            return Ok(Vec::new());
+        }
+        selection
+    };
+    let mut columns = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        columns.push(evaluate_selected(expr, &batch, &selection, ctx)?);
+    }
+    Ok(vec![Batch::try_new(Arc::clone(schema), columns)?])
 }
 
 /// Evaluates `predicates` with AND semantics and returns selected row positions.
@@ -158,10 +214,7 @@ fn predicate_selection(
 
 /// Evaluates projection expressions for every batch.
 pub(crate) struct ProjectStream {
-    input: Box<dyn BatchStream>,
-    exprs: Vec<ScalarExpr>,
-    schema: Arc<Schema>,
-    ctx: EvalContext,
+    stream: BatchTaskStream,
 }
 
 impl ProjectStream {
@@ -171,12 +224,12 @@ impl ProjectStream {
         schema: Arc<Schema>,
         ctx: EvalContext,
     ) -> Self {
-        Self {
-            input,
-            exprs,
-            schema,
-            ctx,
-        }
+        let exprs: Arc<[ScalarExpr]> = Arc::from(exprs);
+        let runtime = Arc::clone(&ctx.runtime);
+        let stream = map_stream(&runtime, input, move |batch| {
+            Ok(vec![project_batch(&exprs, &schema, &ctx, batch)?])
+        });
+        Self { stream }
     }
 }
 
@@ -184,23 +237,34 @@ impl Iterator for ProjectStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let batch = match self.input.next() {
-            None => return None,
-            Some(Err(error)) => return Some(Err(error)),
-            Some(Ok(batch)) => batch,
-        };
-        let mut columns = Vec::with_capacity(self.exprs.len());
-        for expr in &self.exprs {
-            match evaluate(expr, &batch, &self.ctx) {
-                Ok(column) => columns.push(column),
-                Err(error) => return Some(Err(error)),
-            }
-        }
-        Some(Batch::try_new(Arc::clone(&self.schema), columns))
+        self.stream.next()
     }
 }
 
+fn project_batch(
+    exprs: &[ScalarExpr],
+    schema: &Arc<Schema>,
+    ctx: &EvalContext,
+    batch: Batch,
+) -> Result<Batch> {
+    let mut columns = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        columns.push(evaluate(expr, &batch, ctx)?);
+    }
+    Batch::try_new(Arc::clone(schema), columns)
+}
+
+/// A batch stream that is always exhausted.
+fn exhausted_stream() -> Box<dyn BatchStream> {
+    Box::new(std::iter::empty())
+}
+
 /// Truncates the input after a number of rows.
+///
+/// Once the limit is satisfied, or the input fails, the upstream stream is
+/// dropped. A parallel upstream cancels its outstanding work at that moment,
+/// so rows beyond the limit are neither computed nor reported, and an error
+/// that only a skipped row would have raised never surfaces.
 pub(crate) struct LimitStream {
     input: Box<dyn BatchStream>,
     remaining: usize,
@@ -213,6 +277,10 @@ impl LimitStream {
             remaining: limit,
         }
     }
+
+    fn release(&mut self) {
+        self.input = exhausted_stream();
+    }
 }
 
 impl Iterator for LimitStream {
@@ -220,19 +288,29 @@ impl Iterator for LimitStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
+            self.release();
             return None;
         }
         let batch = match self.input.next() {
-            None => return None,
-            Some(Err(error)) => return Some(Err(error)),
+            None => {
+                self.release();
+                return None;
+            }
+            Some(Err(error)) => {
+                self.release();
+                return Some(Err(error));
+            }
             Some(Ok(batch)) => batch,
         };
-        if batch.num_rows() <= self.remaining {
+        if batch.num_rows() < self.remaining {
             self.remaining -= batch.num_rows();
             return Some(Ok(batch));
         }
+        // This batch satisfies the limit: nothing upstream can be observed
+        // any more, so release the producer before handing the rows over.
         let selection = SelectionVector::from_range(0, self.remaining);
         self.remaining = 0;
+        self.release();
         Some(batch.take_selection(&selection))
     }
 }
@@ -249,6 +327,10 @@ pub(crate) fn row_values(batch: &Batch, row: usize) -> Result<Vec<Value>> {
 ///
 /// Text columns are encoded through a persistent [`StringDictionary`] so seen
 /// rows are compared by dense codes without allocating strings per row.
+///
+/// This operator stays serial: whether a row survives depends on every row
+/// seen before it, so there is no independent unit of work to hand to a
+/// worker.
 pub(crate) struct DistinctStream {
     input: Box<dyn BatchStream>,
     seen: HashSet<Vec<Key>>,
@@ -457,5 +539,118 @@ mod tests {
         );
         assert!(distinct.next().is_none());
         assert_eq!(distinct.dictionary.len(), 2);
+    }
+
+    fn parallel_context() -> EvalContext {
+        EvalContext {
+            runtime: crate::Runtime::with_config(
+                Arc::new(crate::runtime::EmptyTestCatalog),
+                crate::ExecutionConfig::default().with_workers(2),
+            ),
+            params: Arc::from(Vec::<Value>::new()),
+        }
+    }
+
+    fn id_batches(count: usize, per_batch: usize) -> Vec<Batch> {
+        (0..count)
+            .map(|batch_index| {
+                batch(
+                    (0..per_batch)
+                        .map(|row| Some((batch_index * per_batch + row) as i64))
+                        .collect(),
+                    (0..per_batch).map(|_| Some("x")).collect(),
+                    (0..per_batch).map(|_| Some(1.5)).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Six batches exceed the inline range, so the trailing batches are
+    /// dispatched to workers; the rows must still come back in input order.
+    #[test]
+    fn parallel_filter_and_project_preserve_input_order() {
+        let predicate = ScalarExpr::Binary {
+            op: BinaryOp::NotEq,
+            left: Box::new(column(0, DataType::Int64)),
+            right: Box::new(ScalarExpr::Literal(Value::Int64(7))),
+        };
+        let input = stream(id_batches(6, 5));
+        let ctx = parallel_context();
+        assert!(ctx.runtime.parallel_enabled());
+        let filter = FilterStream::new(input, vec![predicate], ctx.clone());
+        let ids: Vec<i64> = filter
+            .flat_map(|batch| batch.unwrap().rows().collect::<Vec<_>>())
+            .map(|row| match row[0] {
+                Value::Int64(id) => id,
+                ref other => panic!("unexpected value {other:?}"),
+            })
+            .collect();
+        let expected: Vec<i64> = (0..30).filter(|id| *id != 7).collect();
+        assert_eq!(ids, expected);
+        assert!(ctx.runtime.pool_started(), "later batches used the pool");
+
+        let projection = ScalarExpr::Binary {
+            op: BinaryOp::Add,
+            left: Box::new(column(0, DataType::Int64)),
+            right: Box::new(ScalarExpr::Literal(Value::Int64(100))),
+        };
+        let output_schema = Arc::new(Schema::new(vec![Field::new(
+            "shifted",
+            DataType::Int64,
+            true,
+        )]));
+        let project = ProjectStream::new(
+            stream(id_batches(6, 5)),
+            vec![projection],
+            output_schema,
+            parallel_context(),
+        );
+        let shifted: Vec<i64> = project
+            .flat_map(|batch| batch.unwrap().rows().collect::<Vec<_>>())
+            .map(|row| match row[0] {
+                Value::Int64(id) => id,
+                ref other => panic!("unexpected value {other:?}"),
+            })
+            .collect();
+        assert_eq!(shifted, (100..130).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn limit_releases_its_upstream_once_satisfied_or_failed() {
+        let input = stream(id_batches(3, 4));
+        let mut limit = LimitStream::new(input, 5);
+        assert_eq!(limit.next().unwrap().unwrap().num_rows(), 4);
+        assert_eq!(limit.next().unwrap().unwrap().num_rows(), 1);
+        assert!(limit.next().is_none());
+        assert_eq!(limit.remaining, 0);
+
+        let mut exact = LimitStream::new(stream(id_batches(3, 4)), 8);
+        assert_eq!(exact.next().unwrap().unwrap().num_rows(), 4);
+        assert_eq!(exact.next().unwrap().unwrap().num_rows(), 4);
+        // The limit was met by whole batches; the producer must already be
+        // released even though the consumer has not asked for another batch.
+        assert_eq!(exact.remaining, 0);
+        assert!(exact.next().is_none());
+    }
+
+    #[test]
+    fn map_source_reports_an_input_error_in_input_order() {
+        let failing: Box<dyn BatchStream> = Box::new(
+            vec![
+                Ok(batch(vec![Some(1)], vec![Some("a")], vec![Some(1.0)])),
+                Err(Error::semantic("bad row")),
+            ]
+            .into_iter(),
+        );
+        let transform: Arc<dyn Fn(Batch) -> Result<Vec<Batch>> + Send + Sync> =
+            Arc::new(|batch| Ok(vec![batch]));
+        let mut source = map_source(failing, transform);
+        let first = source().unwrap()();
+        assert_eq!(first.value.len(), 1);
+        assert!(first.error.is_none());
+        let second = source().unwrap()();
+        assert!(second.value.is_empty());
+        assert_eq!(second.error.unwrap().to_string(), "semantic error: bad row");
+        assert!(source().is_none(), "the source stops after an input error");
     }
 }
