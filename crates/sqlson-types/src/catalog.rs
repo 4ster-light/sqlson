@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::batch::Batch;
 use crate::error::{Error, Result};
+use crate::morsel::ScanMorselSource;
 use crate::schema::Schema;
 use crate::value::{Value, ValueRef, compare_values};
 
@@ -465,6 +466,25 @@ pub trait Catalog: Send + Sync {
     /// before limiting, and must ignore `limit` if it ignores `predicate`.
     fn scan_with(&self, table: &str, request: &ScanRequest) -> Result<Box<dyn BatchStream>> {
         self.scan(table, &request.projection)
+    }
+
+    /// Optionally splits the scan of `table` into independently scannable
+    /// slices that the executor may run concurrently.
+    ///
+    /// The default returns `Ok(None)`, so existing catalogs keep working and
+    /// are scanned serially. A catalog that overrides this method guarantees
+    /// that concatenating the slices in [`ScanMorsel::ordinal`] order yields
+    /// exactly the rows a serial [`Catalog::scan_with`] with the same
+    /// `request` yields, with the same projection and predicate semantics and
+    /// the same errors at the same logical positions. The `limit` hint is not
+    /// meaningful for independent slices: sources must ignore it, and the
+    /// executor keeps its own limit operator above a morsel scan.
+    fn scan_morsels(
+        &self,
+        _table: &str,
+        _request: &ScanRequest,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        Ok(None)
     }
 
     /// True when this catalog applies the predicate and limit hints passed to
