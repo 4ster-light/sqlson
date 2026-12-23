@@ -122,7 +122,13 @@ under deferred notes.
       predicate-only columns are never copied for rejected rows.
 - [x] String dictionaries for text join keys, grouping and `DISTINCT`, backed
       by `StringDictionary` in `sqlson-types`.
-- [ ] Parallel morsel-driven execution.
+- [x] Parallel morsel-driven execution: an optional `Catalog::scan_morsels`
+      seam, a shared worker pool with bounded in-flight work and ordered
+      result collection, parallel scan morsels (CSV record ranges, written
+      pages, Parquet row groups), stateless operators, hash-join probing,
+      grouped aggregation and stable sorting, with serial fallbacks and
+      `Engine::with_workers`/`ExecutionConfig`. Remaining serial paths are
+      listed under deferred notes.
 - [x] Radix-partitioned hash joins over a columnar build side, with
       dictionary-encoded text keys, exact numeric/decimal key equality and
       preserved probe/build row order.
@@ -130,6 +136,12 @@ under deferred notes.
       `ColumnStatistics`, `Catalog::table_statistics`) computed lazily and
       cached by the CSV catalog; join-order selection uses them in the planner
       and the executor consumes row counts as a join build-size/radix hint.
+
+Measured on a 4-core development machine with the default worker count
+(20 000-row fixture): filter+project 1.05x, string group by 0.91x (dispatch
+overhead dominates at this size), distinct control ~1.00x, stable sort 1.07x
+and radix+dict join 1.12x. Speed-ups are machine-dependent; thresholds are
+tuned from these measurements, not asserted in CI.
 
 Acceptance criteria: subquery results match equivalent flattened queries on the
 integration fixtures; vectorized execution is covered by
@@ -159,10 +171,16 @@ command; interactive behavior remains optional when input is not a terminal.
 
 ## Deferred notes
 
-- Parallel morsel-driven execution is not implemented yet; operators still run
-  on a single thread. Selection vectors, dictionary-encoded keys, radix
-  partitioning and statistics are in place so partitioning and worker-local
-  hash tables can be added without changing query semantics.
+- Parallel execution preserves serial semantics: rows are concatenated in
+  input order, the first error in input order wins, a satisfied `LIMIT` never
+  surfaces errors from skipped rows, and batch boundaries may differ from a
+  single-worker run. These paths remain serial: `DISTINCT`, join build,
+  single-group or order-sensitive aggregation, expression evaluation/text
+  interning, nested query execution inside workers, and scans without morsels
+  (catalogs that do not implement `scan_morsels`, or a Parquet file with a
+  single row group). Parquet row-group granularity limits speed-up on small
+  files. Parallelism defaults to one worker per available CPU;
+  `Engine::with_workers(1)` restores the serial baseline.
 - Execution uses exact cached statistics row counts as join-order estimates
   and as a join build-size/radix hint; finer predicate selectivity and cost
   decisions remain future work. Storage-side CSV predicate, limit and

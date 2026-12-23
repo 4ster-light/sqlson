@@ -36,9 +36,8 @@ pub(crate) use runtime::{EvalContext, Runtime};
 /// and many workers only differ in how much work runs concurrently, never in
 /// the rows or errors produced.
 ///
-/// The default uses a single worker, which runs every operator serially.
-/// Batch boundaries are not part of the contract and may differ between
-/// worker counts.
+/// The default uses one worker per available CPU. Batch boundaries are not
+/// part of the contract and may differ between worker counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
     workers: usize,
@@ -46,7 +45,9 @@ pub struct ExecutionConfig {
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
-        Self { workers: 1 }
+        Self {
+            workers: std::thread::available_parallelism().map_or(1, |count| count.get()),
+        }
     }
 }
 

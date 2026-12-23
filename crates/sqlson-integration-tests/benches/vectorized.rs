@@ -32,23 +32,52 @@ fn write_fixture(directory: &std::path::Path) -> Result<(), Box<dyn std::error::
 
 fn time_query(
     engine: &Engine,
-    name: &str,
     sql: &str,
     iterations: u32,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(Duration, String), Box<dyn std::error::Error>> {
     let mut best = Duration::MAX;
-    let mut rows = 0usize;
+    let mut digest = String::new();
     for _ in 0..iterations {
         let start = Instant::now();
         let result = engine.query(sql)?;
         let elapsed = start.elapsed();
-        rows = result.num_rows();
+        // Hash the ordered rows so a worker comparison cannot pass on a
+        // result that silently differs from the single-worker run.
+        let mut hash: u64 = 1469598103934665603;
+        for row in result.rows() {
+            let text = format!("{row:?}");
+            for byte in text.bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(1099511628211);
+            }
+        }
+        digest = format!("{} rows={}", hash, result.num_rows());
         black_box(result.num_rows());
         if elapsed < best {
             best = elapsed;
         }
     }
-    println!("{name:30} {best:>10.3?}  rows={rows}");
+    Ok((best, digest))
+}
+
+/// Times `sql` on one worker and on every available worker, and checks that
+/// both produce the same ordered rows.
+fn compare_workers(
+    serial: &Engine,
+    parallel: &Engine,
+    name: &str,
+    sql: &str,
+    iterations: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (one, one_digest) = time_query(serial, sql, iterations)?;
+    let (many, many_digest) = time_query(parallel, sql, iterations)?;
+    if one_digest != many_digest {
+        return Err(format!("{name}: results differ between worker counts").into());
+    }
+    println!(
+        "{name:30} speed-up {:.2}x",
+        one.as_secs_f64() / many.as_secs_f64().max(f64::EPSILON)
+    );
     Ok(())
 }
 
@@ -61,28 +90,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = engine.query("SELECT count(*) FROM sales s JOIN regions r ON s.region = r.code")?;
 
     std::hint::black_box(&engine);
-    time_query(
+    // The default configuration uses one worker per available CPU.
+    let parallel = engine.clone();
+    compare_workers(
         &engine,
+        &parallel,
         "filter+project (late)",
         "SELECT id, region FROM sales \
          WHERE amount > 220 AND units > 2 ORDER BY id",
         5,
     )?;
-    time_query(
+    compare_workers(
         &engine,
+        &parallel,
         "string group by",
         "SELECT region, count(*) AS n, sum(amount) AS total \
          FROM sales GROUP BY region ORDER BY region",
         5,
     )?;
-    time_query(
+    // Distinct stays serial: it is the control case that should not speed up.
+    compare_workers(
         &engine,
-        "distinct strings",
+        &parallel,
+        "distinct strings (control)",
         "SELECT DISTINCT region FROM sales ORDER BY region",
         5,
     )?;
-    time_query(
+    compare_workers(
         &engine,
+        &parallel,
+        "stable sort with ties",
+        "SELECT id, region FROM sales ORDER BY region, amount",
+        5,
+    )?;
+    compare_workers(
+        &engine,
+        &parallel,
         "radix+dict join",
         "SELECT s.region, r.name, count(*) AS n \
          FROM sales s JOIN regions r ON s.region = r.code \

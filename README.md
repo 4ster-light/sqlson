@@ -356,6 +356,27 @@ A query goes through four stages:
    Write statements plan their source query and atomically commit through the
    catalog; `COPY TO` streams rows to a temporary CSV file.
 
+Execution can use a shared worker pool, configured with `Engine::with_workers`
+or `ExecutionConfig` (one worker per available CPU by default; one worker runs
+every operator serially). Parallel operators split work into independent tasks
+and keep the serial contract: outputs are concatenated in input order, the
+first error in input order is the one reported, and dropping a result stream or
+satisfying a `LIMIT` cancels outstanding work without surfacing errors from
+skipped rows. Batch boundaries are not part of the contract.
+
+Parallel paths: CSV scans split into record-range morsels found with the same
+record reader as a serial scan (quoted newlines, CRLF, quotes, null markers and
+gzip included), written tables split by page range, and Parquet scans split by
+row group (a single-row-group file scans serially). Filter, filter-project and
+project evaluate batches as ordered tasks; hash joins build serially and probe
+in parallel against the shared build side; grouped aggregation routes rows by
+group-key hash to partitions that each worker accumulates in input order, then
+merges groups by first-seen position; and stable sorting sorts chunks
+independently and merges them with chunk order as the tie-breaker. Catalogs opt
+in through `Catalog::scan_morsels`, which defaults to `Ok(None)` so existing
+catalogs keep working. `DISTINCT`, join build, single-group/order-sensitive
+aggregates and nested subqueries inside workers stay serial.
+
 Join-order selection treats maximal inner-join regions as reorderable and
 estimates leaf cardinalities from `Catalog::table_statistics` when available
 (CSV catalogs report lazily cached exact row/column statistics over all parts)

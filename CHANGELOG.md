@@ -10,6 +10,20 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Parallel morsel-driven execution, enabled by default (one worker per
+  available CPU) and configurable with `Engine::with_workers`,
+  `Snapshot::execution_config` and `ExecutionConfig`: a shared worker pool
+  with bounded in-flight work, ordered result collection, first-error-in-order
+  reporting and cancellation on stream drop.
+- `Catalog::scan_morsels` / `ScanMorselSource` / `ScanMorsel` (with a default
+  `Ok(None)`), CSV record-range morsels, written-table page morsels and
+  Parquet row-group morsels; `hash_keys` and the canonical key hash contract
+  in `sqlson-types`.
+- Parallel paths for filter/project, hash-join probing, grouped aggregation
+  and stable sorting, with serial fallbacks; `DISTINCT`, join build,
+  single-group aggregates and nested worker subqueries remain serial.
+- Differential and concurrency integration tests (`tests/parallel.rs`) and a
+  worker-count comparison in the vectorized benchmark.
 - `WITH` common table expressions (single and multiple, optional column lists,
   earlier definitions visible to later ones and nested `WITH` scopes), derived
   tables in `FROM`/joins with aliases and optional column lists, and scalar,
