@@ -1,6 +1,7 @@
 //! Blocking sort over materialized rows.
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use sqlson_planner::{PhysicalSortKey, SortDirection};
@@ -9,6 +10,7 @@ use sqlson_types::{BATCH_SIZE, Batch, BatchBuilder, BatchStream, Result, Schema,
 use crate::EvalContext;
 use crate::eval::evaluate;
 use crate::operators::row_values;
+use crate::parallel::{OrderedTasks, TaskOutput, TaskSource};
 
 /// Sorts all input rows and emits them in batches.
 ///
@@ -50,15 +52,7 @@ impl SortStream {
             }
         }
 
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by(|left, right| {
-            let left = key_values.get(*left).map(Vec::as_slice).unwrap_or_default();
-            let right = key_values
-                .get(*right)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            compare_keys(left, right, keys)
-        });
+        let order = sort_order(&key_values, keys, &ctx)?;
 
         let mut sorted = Vec::with_capacity(rows.len());
         for index in order {
@@ -137,6 +131,137 @@ fn compare_keys(left: &[Value], right: &[Value], keys: &[PhysicalSortKey]) -> Or
         }
     }
     Ordering::Equal
+}
+
+/// Rows per chunk when the sort is split across workers.
+const SORT_CHUNK_ROWS: usize = 8_192;
+
+/// Sorts row indices stably by `keys`.
+///
+/// With workers available and enough rows, chunks of indices are sorted
+/// independently and merged; the merge visits equal keys in chunk order and
+/// each chunk keeps its internal order, so the result is the stable order.
+fn sort_order(
+    key_values: &[Vec<Value>],
+    keys: &[PhysicalSortKey],
+    ctx: &EvalContext,
+) -> Result<Vec<usize>> {
+    let total = key_values.len();
+    let parallel = ctx.runtime.parallel_enabled() && total >= 2 * SORT_CHUNK_ROWS;
+    if !parallel {
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by(|left, right| {
+            let left = key_values.get(*left).map(Vec::as_slice).unwrap_or_default();
+            let right = key_values
+                .get(*right)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            compare_keys(left, right, keys)
+        });
+        return Ok(order);
+    }
+
+    let key_values: Arc<[Vec<Value>]> = Arc::from(key_values);
+    let keys: Arc<[PhysicalSortKey]> = Arc::from(keys);
+    let mut next = 0usize;
+    let source: TaskSource<Vec<usize>> = {
+        let key_values = Arc::clone(&key_values);
+        let keys = Arc::clone(&keys);
+        Box::new(move || {
+            if next >= total {
+                return None;
+            }
+            let end = (next + SORT_CHUNK_ROWS).min(total);
+            let chunk = next..end;
+            next = end;
+            let key_values = Arc::clone(&key_values);
+            let keys = Arc::clone(&keys);
+            Some(Box::new(move || {
+                TaskOutput::catching_panics(|| {
+                    let mut order: Vec<usize> = chunk.collect();
+                    order.sort_by(|left, right| {
+                        compare_keys(&key_values[*left], &key_values[*right], &keys)
+                    });
+                    TaskOutput::ok(order)
+                })
+            }))
+        })
+    };
+    let chunks = OrderedTasks::new(Arc::clone(&ctx.runtime), 0, source).collect_all()?;
+    Ok(merge_sorted_chunks(key_values, keys, chunks))
+}
+
+/// K-way merge of sorted chunks; ties go to the earlier chunk.
+fn merge_sorted_chunks(
+    key_values: Arc<[Vec<Value>]>,
+    keys: Arc<[PhysicalSortKey]>,
+    chunks: Vec<Vec<usize>>,
+) -> Vec<usize> {
+    /// One chunk's smallest unmerged row. Ordering compares sort keys first
+    /// and the chunk index second, which makes the merge stable.
+    struct Head {
+        row: usize,
+        chunk: usize,
+        key_values: Arc<[Vec<Value>]>,
+        keys: Arc<[PhysicalSortKey]>,
+    }
+
+    impl PartialEq for Head {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == Ordering::Equal
+        }
+    }
+
+    impl Eq for Head {}
+
+    impl PartialOrd for Head {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Head {
+        fn cmp(&self, other: &Self) -> Ordering {
+            let left = self
+                .key_values
+                .get(self.row)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let right = other
+                .key_values
+                .get(other.row)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            compare_keys(left, right, &self.keys).then_with(|| self.chunk.cmp(&other.chunk))
+        }
+    }
+
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total);
+    let mut positions = vec![0usize; chunks.len()];
+    let mut heap: BinaryHeap<std::cmp::Reverse<Head>> = BinaryHeap::new();
+    let head = |row: usize, chunk: usize| {
+        std::cmp::Reverse(Head {
+            row,
+            chunk,
+            key_values: Arc::clone(&key_values),
+            keys: Arc::clone(&keys),
+        })
+    };
+    for (chunk, rows) in chunks.iter().enumerate() {
+        if let Some(&row) = rows.first() {
+            heap.push(head(row, chunk));
+        }
+    }
+    while let Some(std::cmp::Reverse(current)) = heap.pop() {
+        merged.push(current.row);
+        let next = positions[current.chunk] + 1;
+        positions[current.chunk] = next;
+        if let Some(&row) = chunks[current.chunk].get(next) {
+            heap.push(head(row, current.chunk));
+        }
+    }
+    merged
 }
 
 #[cfg(test)]

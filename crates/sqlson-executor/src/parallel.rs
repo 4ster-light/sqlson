@@ -26,7 +26,6 @@
 //!
 //! Batch boundaries are not part of the contract: a parallel stream may
 //! yield the same rows in a different number of batches than a serial one.
-#![allow(dead_code)]
 
 use std::any::Any;
 use std::cell::Cell;
