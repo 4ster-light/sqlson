@@ -6,15 +6,18 @@ use std::sync::Arc;
 use sqlson_planner::{AggregateFunction, AggregateSpec, ScalarExpr};
 use sqlson_types::{
     Array, BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Decimal, Error, Key, Result,
-    Schema, StringDictionary, Value, int64_to_float64,
+    Schema, StringDictionary, Value, hash_keys, int64_to_float64,
 };
 
 use crate::EvalContext;
 use crate::eval::evaluate;
+use crate::parallel::{OrderedTasks, TaskOutput, TaskSource};
 
 /// Groups its input and emits one row per group.
 ///
 /// Group output order is unspecified; use `ORDER BY` for deterministic output.
+/// Groups are nevertheless emitted in first-seen order, with or without
+/// workers, so results do not depend on the worker count.
 #[derive(Debug)]
 pub(crate) struct HashAggregateStream {
     groups: Vec<GroupEntry>,
@@ -26,7 +29,28 @@ pub(crate) struct HashAggregateStream {
 struct GroupEntry {
     key_values: Vec<Value>,
     accumulators: Vec<Accumulator>,
+    /// Global input position of the row that first created this group.
+    first_seen: usize,
 }
+
+/// Group and argument arrays evaluated for one input batch.
+#[derive(Debug)]
+struct EvaluatedBatch {
+    groups: Vec<Array>,
+    encoded_utf8: Vec<Option<Vec<Option<u32>>>>,
+    args: Vec<Option<Array>>,
+    rows: usize,
+    /// Number of input rows before this batch.
+    row_offset: usize,
+}
+
+/// Minimum input rows before a grouped aggregate is partitioned across
+/// workers. Below this the serial hash table is cheaper than any dispatch.
+const AGGREGATE_MIN_PARALLEL_ROWS: usize = 16_384;
+
+/// Partitions per worker; several small partitions per worker balance skewed
+/// groups better than one.
+const AGGREGATE_PARTITIONS_PER_WORKER: usize = 4;
 
 impl HashAggregateStream {
     pub(crate) fn new(
@@ -36,12 +60,15 @@ impl HashAggregateStream {
         schema: Arc<Schema>,
         ctx: EvalContext,
     ) -> Result<Self> {
-        let mut groups: Vec<GroupEntry> = Vec::new();
-        let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
+        // Expression evaluation and text interning stay on the calling
+        // thread: the shared dictionary gives equal text the same code in
+        // every batch, which is what makes partition routing consistent.
         let mut dictionary = StringDictionary::new();
-
+        let mut batches: Vec<EvaluatedBatch> = Vec::new();
+        let mut row_offset = 0usize;
         for batch in input {
             let batch = batch?;
+            let rows = batch.num_rows();
             let mut group_arrays = Vec::with_capacity(group_exprs.len());
             for expr in group_exprs {
                 group_arrays.push(evaluate(expr, &batch, &ctx)?);
@@ -53,65 +80,48 @@ impl HashAggregateStream {
                     None => None,
                 });
             }
-
-            // Text grouping columns are dictionary-encoded once per batch so
-            // repeated string keys hash and compare as dense codes and no
-            // per-row owned string key is allocated.
             let encoded_utf8 = encode_utf8_group_columns(&group_arrays, &mut dictionary)?;
-            let mut key_buffer = Vec::with_capacity(group_arrays.len());
-
-            for row in 0..batch.num_rows() {
-                key_buffer.clear();
-                for (index, array) in group_arrays.iter().enumerate() {
-                    let key = match encoded_utf8.get(index).and_then(|column| column.as_ref()) {
-                        Some(codes) => match codes.get(row).copied().flatten() {
-                            Some(code) => Key::Int64(i64::from(code)),
-                            None => Key::Null,
-                        },
-                        None => array.value_ref(row).to_key(),
-                    };
-                    key_buffer.push(key);
-                }
-                let slot = match index.get(key_buffer.as_slice()) {
-                    Some(slot) => *slot,
-                    None => {
-                        let key_values: Vec<Value> = group_arrays
-                            .iter()
-                            .map(|array| array.value(row).unwrap_or(Value::Null))
-                            .collect();
-                        let slot = groups.len();
-                        index.insert(key_buffer.clone(), slot);
-                        groups.push(GroupEntry {
-                            key_values,
-                            accumulators: specs
-                                .iter()
-                                .map(Accumulator::new)
-                                .collect::<Result<Vec<_>>>()?,
-                        });
-                        slot
-                    }
-                };
-                let entry = groups.get_mut(slot).ok_or_else(|| {
-                    Error::Internal("group slot is missing from the aggregate state".to_string())
-                })?;
-                for (accumulator, array) in entry.accumulators.iter_mut().zip(&argument_arrays) {
-                    let value = array
-                        .as_ref()
-                        .map(|array| array.value(row).unwrap_or(Value::Null));
-                    accumulator.update(value.as_ref())?;
-                }
-            }
+            batches.push(EvaluatedBatch {
+                groups: group_arrays,
+                encoded_utf8,
+                args: argument_arrays,
+                rows,
+                row_offset,
+            });
+            row_offset += rows;
         }
+
+        // An aggregate without GROUP BY has a single group, so partitioning
+        // cannot help; it is always accumulated in one pass.
+        let partitioned = !group_exprs.is_empty()
+            && row_offset >= AGGREGATE_MIN_PARALLEL_ROWS
+            && ctx.runtime.parallel_enabled();
+        let batches = Arc::new(batches);
+        let groups = if partitioned {
+            let partition_count = ctx.runtime.workers() * AGGREGATE_PARTITIONS_PER_WORKER;
+            let routed = route_rows(&batches, partition_count);
+            partitioned_groups(Arc::clone(&batches), specs, routed, ctx.runtime.clone())?
+        } else {
+            let count = batches.len();
+            let all = (0..count)
+                .flat_map(|batch| (0..batch_rows(&batches[batch])).map(move |row| (batch, row)));
+            accumulate(&batches, specs, all)?
+        };
 
         // An aggregate without GROUP BY over an empty input still produces one
         // row, with count 0 and other aggregates null.
         if group_exprs.is_empty() && groups.is_empty() {
-            groups.push(GroupEntry {
-                key_values: Vec::new(),
-                accumulators: specs
-                    .iter()
-                    .map(Accumulator::new)
-                    .collect::<Result<Vec<_>>>()?,
+            return Ok(Self {
+                groups: vec![GroupEntry {
+                    key_values: Vec::new(),
+                    accumulators: specs
+                        .iter()
+                        .map(Accumulator::new)
+                        .collect::<Result<Vec<_>>>()?,
+                    first_seen: 0,
+                }],
+                schema,
+                emitted: 0,
             });
         }
 
@@ -121,6 +131,128 @@ impl HashAggregateStream {
             emitted: 0,
         })
     }
+}
+
+fn batch_rows(batch: &EvaluatedBatch) -> usize {
+    batch.rows
+}
+
+/// Fills `key` with the composite group key of one row.
+fn row_key(batch: &EvaluatedBatch, row: usize, key: &mut Vec<Key>) {
+    key.clear();
+    for (index, array) in batch.groups.iter().enumerate() {
+        let part = match batch
+            .encoded_utf8
+            .get(index)
+            .and_then(|column| column.as_ref())
+        {
+            Some(codes) => match codes.get(row).copied().flatten() {
+                Some(code) => Key::Int64(i64::from(code)),
+                None => Key::Null,
+            },
+            None => array.value_ref(row).to_key(),
+        };
+        key.push(part);
+    }
+}
+
+/// Assigns every input row to a hash partition of its group key.
+///
+/// Equal keys always hash alike (see `hash_keys`), so a group lives in
+/// exactly one partition.
+fn route_rows(batches: &[EvaluatedBatch], partition_count: usize) -> Vec<Vec<(usize, usize)>> {
+    let mut routed: Vec<Vec<(usize, usize)>> = vec![Vec::new(); partition_count];
+    let mut key = Vec::new();
+    for (batch_index, batch) in batches.iter().enumerate() {
+        for row in 0..batch_rows(batch) {
+            row_key(batch, row, &mut key);
+            let partition = (hash_keys(&key) as usize) % partition_count;
+            routed[partition].push((batch_index, row));
+        }
+    }
+    routed
+}
+
+/// Accumulates one partition per task and merges the groups in first-seen
+/// order.
+///
+/// A partition owns every row of each of its groups, and a task updates its
+/// groups in input order, so each accumulator sees exactly the value sequence
+/// the serial implementation feeds it.
+fn partitioned_groups(
+    batches: Arc<Vec<EvaluatedBatch>>,
+    specs: &[AggregateSpec],
+    routed: Vec<Vec<(usize, usize)>>,
+    runtime: Arc<crate::Runtime>,
+) -> Result<Vec<GroupEntry>> {
+    let specs: Arc<[AggregateSpec]> = Arc::from(specs);
+    let mut remaining = routed.into_iter();
+    let source: TaskSource<Vec<GroupEntry>> = Box::new(move || {
+        let rows = remaining.next()?;
+        let batches = Arc::clone(&batches);
+        let specs = Arc::clone(&specs);
+        Some(Box::new(move || {
+            TaskOutput::catching_panics(|| match accumulate(&batches, &specs, rows.into_iter()) {
+                Ok(groups) => TaskOutput::ok(groups),
+                Err(error) => TaskOutput::failed(Vec::new(), error),
+            })
+        }))
+    });
+    let partitions = OrderedTasks::new(runtime, 0, source).collect_all()?;
+    let mut groups: Vec<GroupEntry> = partitions.into_iter().flatten().collect();
+    // First-seen positions are distinct, so this stable sort is exactly the
+    // serial first-seen order.
+    groups.sort_by_key(|group| group.first_seen);
+    Ok(groups)
+}
+
+/// Updates one group's accumulators per distinct key over `rows`, taken in
+/// input order.
+fn accumulate(
+    batches: &[EvaluatedBatch],
+    specs: &[AggregateSpec],
+    rows: impl Iterator<Item = (usize, usize)>,
+) -> Result<Vec<GroupEntry>> {
+    let mut groups: Vec<GroupEntry> = Vec::new();
+    let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
+    let mut key = Vec::new();
+    for (batch_index, row) in rows {
+        let batch = batches
+            .get(batch_index)
+            .ok_or_else(|| Error::Internal("aggregate batch index is out of bounds".to_string()))?;
+        row_key(batch, row, &mut key);
+        let slot = match index.get(key.as_slice()) {
+            Some(slot) => *slot,
+            None => {
+                let key_values: Vec<Value> = batch
+                    .groups
+                    .iter()
+                    .map(|array| array.value(row).unwrap_or(Value::Null))
+                    .collect();
+                let slot = groups.len();
+                index.insert(key.clone(), slot);
+                groups.push(GroupEntry {
+                    key_values,
+                    accumulators: specs
+                        .iter()
+                        .map(Accumulator::new)
+                        .collect::<Result<Vec<_>>>()?,
+                    first_seen: batch.row_offset + row,
+                });
+                slot
+            }
+        };
+        let entry = groups.get_mut(slot).ok_or_else(|| {
+            Error::Internal("group slot is missing from the aggregate state".to_string())
+        })?;
+        for (accumulator, array) in entry.accumulators.iter_mut().zip(&batch.args) {
+            let value = array
+                .as_ref()
+                .map(|array| array.value(row).unwrap_or(Value::Null));
+            accumulator.update(value.as_ref())?;
+        }
+    }
+    Ok(groups)
 }
 
 fn encode_utf8_group_columns(
