@@ -17,6 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqlson_planner::{JoinType, ScalarExpr};
 use sqlson_types::{
@@ -26,6 +27,11 @@ use sqlson_types::{
 
 use crate::EvalContext;
 use crate::eval::{constant_array, evaluate};
+use crate::parallel::{BatchTaskStream, TaskOutput, TaskSource};
+
+/// Probe batches evaluated on the calling thread before probing moves to
+/// workers.
+const PROBE_INLINE_BATCHES: usize = 2;
 
 /// One key column encoded for hashing and equality.
 ///
@@ -293,9 +299,8 @@ fn bucket_for(hash: u64, radix_bits: u8) -> usize {
     }
 }
 
-/// Joins its left input against a fully materialized right input.
-pub(crate) struct HashJoinStream {
-    input: Box<dyn BatchStream>,
+/// Immutable build side plus the probe parameters shared by every probe task.
+struct JoinState {
     right_columns: Vec<Array>,
     build_keys: Vec<EncodedKeyColumn>,
     dictionary: StringDictionary,
@@ -307,11 +312,26 @@ pub(crate) struct HashJoinStream {
     schema: Arc<Schema>,
     left_width: usize,
     right_width: usize,
-    matched_right: Option<Vec<bool>>,
+    /// Which build rows matched, for RIGHT and FULL joins. Probe tasks mark
+    /// matches atomically; the unmatched tail is read after they all finish.
+    matched_right: Option<Vec<AtomicBool>>,
+    ctx: EvalContext,
+}
+
+/// Joins its left input against a fully materialized right input.
+///
+/// The build side is materialized serially while the stream is constructed.
+/// Probing is a pure function of one probe batch, so with workers available
+/// the probe batches run as ordered tasks against the shared build side.
+pub(crate) struct HashJoinStream {
+    state: Arc<JoinState>,
+    /// Serial probe input, when probing inline.
+    input: Option<Box<dyn BatchStream>>,
+    /// Parallel probe stream, when probing on workers.
+    probe: Option<BatchTaskStream>,
     pending: VecDeque<Batch>,
     done: bool,
     tail_emitted: bool,
-    ctx: EvalContext,
 }
 
 impl HashJoinStream {
@@ -386,12 +406,16 @@ impl HashJoinStream {
             .map(ArrayBuilder::finish)
             .collect();
         let matched_right = match join_type {
-            JoinType::Right | JoinType::Full => Some(vec![false; right_rows]),
+            JoinType::Right | JoinType::Full => {
+                Some((0..right_rows).map(|_| AtomicBool::new(false)).collect())
+            }
             JoinType::Inner | JoinType::Left => None,
         };
-
-        Ok(Self {
-            input: left_input,
+        // Probe batches are independent once the build side is complete.
+        // Inline probing keeps tiny joins free of dispatch overhead.
+        let parallel = ctx.runtime.parallel_enabled();
+        let runtime = Arc::clone(&ctx.runtime);
+        let state = Arc::new(JoinState {
             right_columns,
             build_keys,
             dictionary,
@@ -404,166 +428,66 @@ impl HashJoinStream {
             left_width,
             right_width,
             matched_right,
+            ctx,
+        });
+
+        let (input, probe) = if parallel {
+            let task_state = Arc::clone(&state);
+            let source: TaskSource<Vec<Batch>> = {
+                let mut input = left_input;
+                let mut exhausted = false;
+                Box::new(move || {
+                    if exhausted {
+                        return None;
+                    }
+                    match input.next() {
+                        None => {
+                            exhausted = true;
+                            None
+                        }
+                        Some(Err(error)) => {
+                            exhausted = true;
+                            Some(Box::new(move || TaskOutput::failed(Vec::new(), error)))
+                        }
+                        Some(Ok(batch)) => {
+                            let state = Arc::clone(&task_state);
+                            Some(Box::new(move || {
+                                TaskOutput::catching_panics(|| match probe_batch(&state, &batch) {
+                                    Ok(batches) => TaskOutput::ok(batches),
+                                    Err(error) => TaskOutput::failed(Vec::new(), error),
+                                })
+                            }))
+                        }
+                    }
+                })
+            };
+            (
+                None,
+                Some(BatchTaskStream::new(&runtime, PROBE_INLINE_BATCHES, source)),
+            )
+        } else {
+            (Some(left_input), None)
+        };
+
+        Ok(Self {
+            state,
+            input,
+            probe,
             pending: VecDeque::new(),
             done: false,
             tail_emitted: false,
-            ctx,
         })
-    }
-
-    fn join_batch(&mut self, batch: &Batch) -> Result<Vec<Batch>> {
-        let mut probe_keys = Vec::with_capacity(self.left_keys.len());
-        for expr in &self.left_keys {
-            let array = evaluate(expr, batch, &self.ctx)?;
-            probe_keys.push(EncodedKeyColumn::encode_probe(&array, &self.dictionary));
-        }
-
-        let mut batches = Vec::new();
-        let mut left_selector: Vec<Option<usize>> = Vec::new();
-        let mut right_selector: Vec<Option<usize>> = Vec::new();
-        let mut candidates: Vec<usize> = Vec::new();
-        let mut passing: Vec<usize> = Vec::new();
-
-        for row in 0..batch.num_rows() {
-            candidates.clear();
-            if let Some(hash) = row_hash(&probe_keys, row) {
-                let bucket = bucket_for(hash, self.radix_bits);
-                if let Some(list) = self
-                    .partitions
-                    .get(bucket)
-                    .and_then(|table| table.get(&hash))
-                {
-                    for &build_row in list {
-                        if keys_equal(&self.build_keys, build_row, &probe_keys, row) {
-                            candidates.push(build_row);
-                        }
-                    }
-                }
-            }
-
-            passing.clear();
-            if !candidates.is_empty() {
-                if let Some(filter) = &self.filter {
-                    self.passing_candidates(batch, row, &candidates, filter, &mut passing)?;
-                } else {
-                    passing.extend_from_slice(&candidates);
-                }
-            }
-
-            let matched = !passing.is_empty();
-            for &right_index in &passing {
-                if let Some(flags) = self.matched_right.as_mut() {
-                    if let Some(flag) = flags.get_mut(right_index) {
-                        *flag = true;
-                    }
-                }
-                left_selector.push(Some(row));
-                right_selector.push(Some(right_index));
-                if left_selector.len() >= BATCH_SIZE {
-                    batches.push(self.emit_probe_rows(batch, &left_selector, &right_selector)?);
-                    left_selector.clear();
-                    right_selector.clear();
-                }
-            }
-
-            if !matched && matches!(self.join_type, JoinType::Left | JoinType::Full) {
-                left_selector.push(Some(row));
-                right_selector.push(None);
-                if left_selector.len() >= BATCH_SIZE {
-                    batches.push(self.emit_probe_rows(batch, &left_selector, &right_selector)?);
-                    left_selector.clear();
-                    right_selector.clear();
-                }
-            }
-        }
-        if !left_selector.is_empty() {
-            batches.push(self.emit_probe_rows(batch, &left_selector, &right_selector)?);
-        }
-        Ok(batches)
-    }
-
-    fn emit_probe_rows(
-        &self,
-        probe_batch: &Batch,
-        left_selector: &[Option<usize>],
-        right_selector: &[Option<usize>],
-    ) -> Result<Batch> {
-        let mut columns = Vec::with_capacity(self.schema.len());
-        for column_index in 0..self.left_width {
-            columns.push(
-                probe_batch
-                    .column(column_index)?
-                    .take_optional(left_selector),
-            );
-        }
-        for column_index in 0..self.right_width {
-            let column = self.right_columns.get(column_index).ok_or_else(|| {
-                Error::Internal(format!(
-                    "join build column {column_index} is missing from the materialized side"
-                ))
-            })?;
-            columns.push(column.take_optional(right_selector));
-        }
-        Batch::try_new(Arc::clone(&self.schema), columns)
-    }
-
-    /// Evaluates the residual `ON` predicate over the candidate pairs of one
-    /// probe row, building a small vectorized batch for the candidates.
-    #[allow(clippy::too_many_arguments)]
-    fn passing_candidates(
-        &self,
-        probe_batch: &Batch,
-        probe_row: usize,
-        candidates: &[usize],
-        filter: &ScalarExpr,
-        output: &mut Vec<usize>,
-    ) -> Result<()> {
-        let rows = candidates.len();
-        let mut columns = Vec::with_capacity(self.schema.len());
-        for column_index in 0..self.left_width {
-            let value = probe_batch
-                .column(column_index)?
-                .value(probe_row)
-                .unwrap_or(Value::Null);
-            columns.push(constant_array(&value, rows));
-        }
-        for column_index in 0..self.right_width {
-            let column = self.right_columns.get(column_index).ok_or_else(|| {
-                Error::Internal(format!(
-                    "join build column {column_index} is missing from the materialized side"
-                ))
-            })?;
-            columns.push(column.take(candidates));
-        }
-        let candidate_batch = Batch::try_new(Arc::clone(&self.schema), columns)?;
-        let mask = evaluate(filter, &candidate_batch, &self.ctx)?;
-        match mask {
-            Array::Boolean(flags) => {
-                for (offset, candidate) in candidates.iter().enumerate() {
-                    if flags.get(offset).copied().flatten() == Some(true) {
-                        output.push(*candidate);
-                    }
-                }
-            }
-            Array::Null(_) => {}
-            other => {
-                return Err(Error::type_error(format!(
-                    "join predicate produced {}, expected boolean",
-                    other.data_type()
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Emits build rows that never matched, padded with nulls on the left,
     /// for RIGHT and FULL joins.
     fn emit_unmatched_right(&mut self) -> Result<()> {
-        let unmatched: Vec<usize> = match self.matched_right.as_ref() {
+        let state = &self.state;
+        let unmatched: Vec<usize> = match state.matched_right.as_ref() {
             Some(flags) => flags
                 .iter()
                 .enumerate()
-                .filter(|(_, matched)| !**matched)
+                .filter(|(_, matched)| !matched.load(Ordering::Acquire))
                 .map(|(index, _)| index)
                 .collect(),
             None => Vec::new(),
@@ -572,12 +496,12 @@ impl HashJoinStream {
             let rows = chunk.len();
             let right_selector: Vec<Option<usize>> =
                 chunk.iter().map(|index| Some(*index)).collect();
-            let mut columns = Vec::with_capacity(self.schema.len());
-            for field in self.schema.fields().iter().take(self.left_width) {
+            let mut columns = Vec::with_capacity(state.schema.len());
+            for field in state.schema.fields().iter().take(state.left_width) {
                 columns.push(null_array(field.data_type, rows));
             }
-            for column_index in 0..self.right_width {
-                let column = self.right_columns.get(column_index).ok_or_else(|| {
+            for column_index in 0..state.right_width {
+                let column = state.right_columns.get(column_index).ok_or_else(|| {
                     Error::Internal(format!(
                         "join build column {column_index} is missing from the materialized side"
                     ))
@@ -585,21 +509,174 @@ impl HashJoinStream {
                 columns.push(column.take_optional(&right_selector));
             }
             self.pending
-                .push_back(Batch::try_new(Arc::clone(&self.schema), columns)?);
+                .push_back(Batch::try_new(Arc::clone(&state.schema), columns)?);
         }
         Ok(())
     }
 }
 
-fn null_array(data_type: DataType, rows: usize) -> Array {
-    match data_type {
-        DataType::Boolean => Array::Boolean(vec![None; rows]),
-        DataType::Int64 => Array::Int64(vec![None; rows]),
-        DataType::Float64 => Array::Float64(vec![None; rows]),
-        DataType::Decimal => Array::Decimal(vec![None; rows]),
-        DataType::Utf8 => Array::Utf8(vec![None; rows]),
-        DataType::Null => Array::Null(rows),
+/// Probes `batch` against the shared build side, producing the join output
+/// for its rows in probe order.
+///
+/// Every probe row visits its matching build rows in build order, so output
+/// rows appear in exactly the order a serial probe would produce them.
+fn probe_batch(state: &JoinState, batch: &Batch) -> Result<Vec<Batch>> {
+    let mut probe_keys = Vec::with_capacity(state.left_keys.len());
+    for expr in &state.left_keys {
+        let array = evaluate(expr, batch, &state.ctx)?;
+        probe_keys.push(EncodedKeyColumn::encode_probe(&array, &state.dictionary));
     }
+
+    let mut batches = Vec::new();
+    let mut left_selector: Vec<Option<usize>> = Vec::new();
+    let mut right_selector: Vec<Option<usize>> = Vec::new();
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut passing: Vec<usize> = Vec::new();
+
+    for row in 0..batch.num_rows() {
+        candidates.clear();
+        if let Some(hash) = row_hash(&probe_keys, row) {
+            let bucket = bucket_for(hash, state.radix_bits);
+            if let Some(list) = state
+                .partitions
+                .get(bucket)
+                .and_then(|table| table.get(&hash))
+            {
+                for &build_row in list {
+                    if keys_equal(&state.build_keys, build_row, &probe_keys, row) {
+                        candidates.push(build_row);
+                    }
+                }
+            }
+        }
+
+        passing.clear();
+        if !candidates.is_empty() {
+            if let Some(filter) = &state.filter {
+                passing_candidates(state, batch, row, &candidates, filter, &mut passing)?;
+            } else {
+                passing.extend_from_slice(&candidates);
+            }
+        }
+
+        let matched = !passing.is_empty();
+        for &right_index in &passing {
+            if let Some(flags) = state.matched_right.as_ref() {
+                if let Some(flag) = flags.get(right_index) {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            left_selector.push(Some(row));
+            right_selector.push(Some(right_index));
+            if left_selector.len() >= BATCH_SIZE {
+                batches.push(emit_probe_rows(
+                    state,
+                    batch,
+                    &left_selector,
+                    &right_selector,
+                )?);
+                left_selector.clear();
+                right_selector.clear();
+            }
+        }
+
+        if !matched && matches!(state.join_type, JoinType::Left | JoinType::Full) {
+            left_selector.push(Some(row));
+            right_selector.push(None);
+            if left_selector.len() >= BATCH_SIZE {
+                batches.push(emit_probe_rows(
+                    state,
+                    batch,
+                    &left_selector,
+                    &right_selector,
+                )?);
+                left_selector.clear();
+                right_selector.clear();
+            }
+        }
+    }
+    if !left_selector.is_empty() {
+        batches.push(emit_probe_rows(
+            state,
+            batch,
+            &left_selector,
+            &right_selector,
+        )?);
+    }
+    Ok(batches)
+}
+
+fn emit_probe_rows(
+    state: &JoinState,
+    probe_batch: &Batch,
+    left_selector: &[Option<usize>],
+    right_selector: &[Option<usize>],
+) -> Result<Batch> {
+    let mut columns = Vec::with_capacity(state.schema.len());
+    for column_index in 0..state.left_width {
+        columns.push(
+            probe_batch
+                .column(column_index)?
+                .take_optional(left_selector),
+        );
+    }
+    for column_index in 0..state.right_width {
+        let column = state.right_columns.get(column_index).ok_or_else(|| {
+            Error::Internal(format!(
+                "join build column {column_index} is missing from the materialized side"
+            ))
+        })?;
+        columns.push(column.take_optional(right_selector));
+    }
+    Batch::try_new(Arc::clone(&state.schema), columns)
+}
+
+/// Evaluates the residual `ON` predicate over the candidate pairs of one
+/// probe row, building a small vectorized batch for the candidates.
+fn passing_candidates(
+    state: &JoinState,
+    probe_batch: &Batch,
+    probe_row: usize,
+    candidates: &[usize],
+    filter: &ScalarExpr,
+    output: &mut Vec<usize>,
+) -> Result<()> {
+    let rows = candidates.len();
+    let mut columns = Vec::with_capacity(state.schema.len());
+    for column_index in 0..state.left_width {
+        let value = probe_batch
+            .column(column_index)?
+            .value(probe_row)
+            .unwrap_or(Value::Null);
+        columns.push(constant_array(&value, rows));
+    }
+    for column_index in 0..state.right_width {
+        let column = state.right_columns.get(column_index).ok_or_else(|| {
+            Error::Internal(format!(
+                "join build column {column_index} is missing from the materialized side"
+            ))
+        })?;
+        columns.push(column.take(candidates));
+    }
+    let candidate_batch = Batch::try_new(Arc::clone(&state.schema), columns)?;
+    let mask = evaluate(filter, &candidate_batch, &state.ctx)?;
+    match mask {
+        Array::Boolean(flags) => {
+            for (offset, candidate) in candidates.iter().enumerate() {
+                if flags.get(offset).copied().flatten() == Some(true) {
+                    output.push(*candidate);
+                }
+            }
+        }
+        Array::Null(_) => {}
+        other => {
+            return Err(Error::type_error(format!(
+                "join predicate produced {}, expected boolean",
+                other.data_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Iterator for HashJoinStream {
@@ -615,7 +692,7 @@ impl Iterator for HashJoinStream {
                     return None;
                 }
                 self.tail_emitted = true;
-                if matches!(self.join_type, JoinType::Right | JoinType::Full) {
+                if matches!(self.state.join_type, JoinType::Right | JoinType::Full) {
                     if let Err(error) = self.emit_unmatched_right() {
                         return Some(Err(error));
                     }
@@ -623,21 +700,45 @@ impl Iterator for HashJoinStream {
                 }
                 return None;
             }
-            match self.input.next() {
+            // Pull from whichever probe path is active.
+            let pulled = match (self.probe.as_mut(), self.input.as_mut()) {
+                (Some(probe), _) => probe.next(),
+                (None, Some(input)) => input.next(),
+                (None, None) => None,
+            };
+            match pulled {
                 None => self.done = true,
                 Some(Err(error)) => {
                     self.done = true;
                     return Some(Err(error));
                 }
-                Some(Ok(batch)) => match self.join_batch(&batch) {
-                    Ok(batches) => self.pending.extend(batches),
-                    Err(error) => {
-                        self.done = true;
-                        return Some(Err(error));
+                Some(Ok(batch)) => {
+                    // The parallel path yields already-probed output batches.
+                    if self.probe.is_some() {
+                        self.pending.push_back(batch);
+                        continue;
                     }
-                },
+                    match probe_batch(&self.state, &batch) {
+                        Ok(batches) => self.pending.extend(batches),
+                        Err(error) => {
+                            self.done = true;
+                            return Some(Err(error));
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+fn null_array(data_type: DataType, rows: usize) -> Array {
+    match data_type {
+        DataType::Boolean => Array::Boolean(vec![None; rows]),
+        DataType::Int64 => Array::Int64(vec![None; rows]),
+        DataType::Float64 => Array::Float64(vec![None; rows]),
+        DataType::Decimal => Array::Decimal(vec![None; rows]),
+        DataType::Utf8 => Array::Utf8(vec![None; rows]),
+        DataType::Null => Array::Null(rows),
     }
 }
 
@@ -1158,7 +1259,7 @@ mod tests {
             crate::runtime::test_context(),
         )
         .unwrap();
-        assert_eq!(join.dictionary.len(), 2);
+        assert_eq!(join.state.dictionary.len(), 2);
     }
 
     #[test]
@@ -1179,7 +1280,7 @@ mod tests {
             crate::runtime::test_context(),
         )
         .unwrap();
-        assert_eq!(join.radix_bits, radix_bits_for_rows(1_000_000));
-        assert_eq!(join.partitions.len(), 1usize << join.radix_bits);
+        assert_eq!(join.state.radix_bits, radix_bits_for_rows(1_000_000));
+        assert_eq!(join.state.partitions.len(), 1usize << join.state.radix_bits);
     }
 }
