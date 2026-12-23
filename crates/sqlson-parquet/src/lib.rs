@@ -29,7 +29,8 @@
 //! Only projection is pushed into Parquet scans. Predicate, limit and
 //! statistics hints on [`ScanRequest`](sqlson_types::ScanRequest) are left to
 //! the executor's filter stream through the default `Catalog::scan_with`
-//! implementation.
+//! implementation. Scans can be split into one morsel per row group for
+//! parallel execution; a single-row-group file is scanned serially.
 
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -40,7 +41,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sqlson_types::{BatchStream, Catalog, Error, Result, Schema};
+use sqlson_types::{BatchStream, Catalog, Error, Result, ScanMorselSource, ScanRequest, Schema};
 
 use crate::table::Table;
 
@@ -137,6 +138,20 @@ impl Catalog for ParquetCatalog {
             .get(table)
             .ok_or_else(|| self.unknown_table(table))?;
         Ok(Box::new(table.scan(projection)?))
+    }
+
+    /// One slice per row group. A file with a single row group therefore
+    /// cannot scan in parallel; predicate and limit hints stay executor-side.
+    fn scan_morsels(
+        &self,
+        table: &str,
+        request: &ScanRequest,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| self.unknown_table(table))?;
+        Ok(Some(Box::new(table.scan_morsels(request))))
     }
 }
 

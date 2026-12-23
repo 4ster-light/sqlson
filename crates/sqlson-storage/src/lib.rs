@@ -381,11 +381,13 @@ impl TableEntry {
         request: &ScanRequest,
         pool: Arc<BufferPool>,
     ) -> Result<Option<Box<dyn ScanMorselSource>>> {
-        let _ = pool;
         match entry.as_ref() {
             Self::Csv(table) => Ok(Some(Box::new(table.scan_morsels(request)?))),
-            // Written tables gain morsel scans in a following change.
-            Self::Written(_) => Ok(None),
+            Self::Written(table) => Ok(Some(Box::new(WrittenTable::scan_morsels(
+                Arc::clone(table),
+                request,
+                pool,
+            )?))),
         }
     }
 

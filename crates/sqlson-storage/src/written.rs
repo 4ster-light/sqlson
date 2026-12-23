@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use sqlson_types::{
-    Batch, BatchBuilder, ColumnStatistics, Error, Result, ScanExpr, ScanPredicate, ScanRequest,
-    Schema, TableStatistics, Value, ValueRef, compare_values,
+    Batch, BatchBuilder, ColumnStatistics, Error, Result, ScanExpr, ScanMorsel, ScanMorselSource,
+    ScanPredicate, ScanRequest, Schema, TableStatistics, Value, ValueRef, compare_values,
 };
 
 use crate::buffer::{BufferPool, PageKey};
@@ -191,15 +191,141 @@ impl WrittenTable {
         } else {
             (predicate, request.limit)
         };
-        Ok(WrittenBatchStream {
+        Ok(Self::scan_pages(
+            table,
+            request,
+            schema,
+            pool,
+            0,
+            usize::MAX,
+            predicate,
+            remaining,
+        ))
+    }
+
+    /// Builds a stream over pages `[start, end)` with an already resolved
+    /// projection and predicate.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_pages(
+        table: Arc<Self>,
+        request: &ScanRequest,
+        schema: Arc<Schema>,
+        pool: Arc<BufferPool>,
+        start: usize,
+        end: usize,
+        predicate: Option<ScanExpr>,
+        remaining: Option<usize>,
+    ) -> WrittenBatchStream {
+        let end_page = end.min(table.pages.len());
+        WrittenBatchStream {
             table,
             projection: request.projection.clone(),
             schema,
             pool,
-            next_page: 0,
+            next_page: start,
+            end_page,
             predicate,
             remaining,
+        }
+    }
+
+    /// Splits the table into slices of [`MORSEL_PAGES`] pages.
+    pub(crate) fn scan_morsels(
+        table: Arc<Self>,
+        request: &ScanRequest,
+        pool: Arc<BufferPool>,
+    ) -> Result<WrittenMorselSource> {
+        if request.projection.is_empty() {
+            return Err(Error::Internal(
+                "scan projection must contain at least one column".to_string(),
+            ));
+        }
+        let schema = Arc::new(table.schema.project(&request.projection)?);
+        let predicate = request
+            .predicate
+            .as_ref()
+            .and_then(ScanPredicate::as_expr)
+            .cloned();
+        if let Some(predicate) = &predicate {
+            predicate.validate_columns(request.projection.len())?;
+        }
+        let pruned = if request.statistics {
+            match &predicate {
+                Some(predicate) => {
+                    let statistics = table.statistics()?;
+                    let mut projected = Vec::with_capacity(request.projection.len());
+                    let mut valid = true;
+                    for index in &request.projection {
+                        match statistics.columns.get(*index) {
+                            Some(column) => projected.push(column.clone()),
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    valid && !predicate.can_match(statistics.row_count, &projected)
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        let pages = if pruned { 0 } else { table.pages.len() };
+        Ok(WrittenMorselSource {
+            table,
+            pool,
+            schema,
+            request: request.clone(),
+            predicate: if pruned { None } else { predicate },
+            pages,
+            next_page: 0,
         })
+    }
+}
+
+/// Pages per written-table scan morsel.
+pub(crate) const MORSEL_PAGES: usize = 8;
+
+/// Produces page-range slices of one written table.
+#[derive(Debug)]
+pub(crate) struct WrittenMorselSource {
+    table: Arc<WrittenTable>,
+    pool: Arc<BufferPool>,
+    schema: Arc<Schema>,
+    request: ScanRequest,
+    predicate: Option<ScanExpr>,
+    pages: usize,
+    next_page: usize,
+}
+
+impl ScanMorselSource for WrittenMorselSource {
+    fn next_morsel(&mut self) -> Result<Option<ScanMorsel>> {
+        if self.next_page >= self.pages {
+            return Ok(None);
+        }
+        let ordinal = self.next_page / MORSEL_PAGES;
+        let start = self.next_page;
+        let end = (start + MORSEL_PAGES).min(self.pages);
+        self.next_page = end;
+        let stream = WrittenTable::scan_pages(
+            Arc::clone(&self.table),
+            &self.request,
+            Arc::clone(&self.schema),
+            Arc::clone(&self.pool),
+            start,
+            end,
+            self.predicate.clone(),
+            None,
+        );
+        Ok(Some(ScanMorsel {
+            ordinal,
+            stream: Box::new(stream),
+        }))
+    }
+
+    fn morsel_count(&self) -> Option<usize> {
+        Some(self.pages.div_ceil(MORSEL_PAGES))
     }
 }
 
@@ -237,6 +363,8 @@ pub(crate) struct WrittenBatchStream {
     schema: Arc<Schema>,
     pool: Arc<BufferPool>,
     next_page: usize,
+    /// Exclusive upper bound of pages this stream may read.
+    end_page: usize,
     predicate: Option<ScanExpr>,
     remaining: Option<usize>,
 }
@@ -249,7 +377,7 @@ impl Iterator for WrittenBatchStream {
             return None;
         }
         loop {
-            if self.next_page >= self.table.pages.len() {
+            if self.next_page >= self.end_page {
                 return None;
             }
             let page_index = self.next_page;
@@ -269,7 +397,7 @@ impl Iterator for WrittenBatchStream {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(error) => {
-                    self.next_page = self.table.pages.len();
+                    self.next_page = self.end_page;
                     return Some(Err(error));
                 }
             };
@@ -283,13 +411,13 @@ impl Iterator for WrittenBatchStream {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
-                            self.next_page = self.table.pages.len();
+                            self.next_page = self.end_page;
                             return Some(Err(error));
                         }
                     }
                 }
                 if let Err(error) = builder.push_row(&row) {
-                    self.next_page = self.table.pages.len();
+                    self.next_page = self.end_page;
                     return Some(Err(error));
                 }
                 if let Some(remaining) = &mut self.remaining {

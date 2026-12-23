@@ -19,8 +19,11 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
     ParquetRecordBatchReaderBuilder,
 };
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::ParquetMetaDataReader;
 use sqlson_types::{
-    ArrayBuilder, BATCH_SIZE, Batch, DataType, Error, Field, Result, Schema, Value,
+    ArrayBuilder, BATCH_SIZE, Batch, DataType, Error, Field, Result, ScanMorsel, ScanMorselSource,
+    ScanRequest, Schema, Value,
 };
 
 /// One Parquet file exposed as a read-only table.
@@ -29,6 +32,7 @@ pub(crate) struct Table {
     path: PathBuf,
     schema: Arc<Schema>,
     metadata: ArrowReaderMetadata,
+    row_groups: usize,
 }
 
 impl Table {
@@ -37,14 +41,42 @@ impl Table {
         let path = path.into();
         let name = name.into();
         let file = File::open(&path).map_err(|error| Error::io(&path, error))?;
-        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+        let footer: Arc<ParquetMetaData> = Arc::new(
+            ParquetMetaDataReader::new()
+                .parse_and_finish(&file)
+                .map_err(|error| Error::parquet(&path, error.to_string()))?,
+        );
+        let row_groups = footer.num_row_groups();
+        let metadata = ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::default())
             .map_err(|error| Error::parquet(&path, error.to_string()))?;
         let schema = Arc::new(map_schema(&path, &name, metadata.schema())?);
         Ok(Self {
             path,
             schema,
             metadata,
+            row_groups,
         })
+    }
+
+    /// Splits the file into one slice per row group.
+    ///
+    /// As with [`Table::scan`], only the projection reaches the Parquet
+    /// reader; predicate and limit hints stay with the executor.
+    pub(crate) fn scan_morsels(&self, request: &ScanRequest) -> ParquetMorselSource {
+        ParquetMorselSource {
+            table: self.clone_ref(),
+            projection: request.projection.clone(),
+            row_groups: self.row_groups,
+            next: 0,
+        }
+    }
+
+    fn clone_ref(&self) -> TableRef {
+        TableRef {
+            path: self.path.clone(),
+            schema: Arc::clone(&self.schema),
+            metadata: self.metadata.clone(),
+        }
     }
 
     /// Full, unprojected schema.
@@ -95,6 +127,75 @@ impl Table {
             schema,
             column_sources,
         })
+    }
+}
+
+/// The immutable parts of a [`Table`] a morsel stream needs.
+#[derive(Debug, Clone)]
+struct TableRef {
+    path: PathBuf,
+    schema: Arc<Schema>,
+    metadata: ArrowReaderMetadata,
+}
+
+impl TableRef {
+    /// Scans one row group with the same column mapping as [`Table::scan`].
+    fn scan_row_group(&self, projection: &[usize], row_group: usize) -> Result<ParquetBatchStream> {
+        let schema = Arc::new(self.schema.project(projection)?);
+        let mut selected = projection.to_vec();
+        selected.sort_unstable();
+        selected.dedup();
+        let mut column_sources = Vec::with_capacity(projection.len());
+        for index in projection {
+            let position = selected.binary_search(index).map_err(|_| {
+                Error::Internal(format!("projection column {index} was not selected"))
+            })?;
+            column_sources.push(position);
+        }
+        let file = File::open(&self.path).map_err(|error| Error::io(&self.path, error))?;
+        let mask = ProjectionMask::roots(self.metadata.parquet_schema(), selected);
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(file, self.metadata.clone())
+                .with_batch_size(BATCH_SIZE)
+                .with_projection(mask)
+                .with_row_groups(vec![row_group]);
+        let reader = builder
+            .build()
+            .map_err(|error| Error::parquet(&self.path, error.to_string()))?;
+        Ok(ParquetBatchStream {
+            path: self.path.clone(),
+            reader,
+            schema,
+            column_sources,
+        })
+    }
+}
+
+/// Produces one slice per Parquet row group, in file order.
+#[derive(Debug)]
+pub(crate) struct ParquetMorselSource {
+    table: TableRef,
+    projection: Vec<usize>,
+    row_groups: usize,
+    next: usize,
+}
+
+impl ScanMorselSource for ParquetMorselSource {
+    fn next_morsel(&mut self) -> Result<Option<ScanMorsel>> {
+        let total = self.row_groups;
+        if self.next >= total {
+            return Ok(None);
+        }
+        let ordinal = self.next;
+        self.next += 1;
+        Ok(Some(ScanMorsel {
+            ordinal,
+            stream: Box::new(self.table.scan_row_group(&self.projection, ordinal)?),
+        }))
+    }
+
+    fn morsel_count(&self) -> Option<usize> {
+        Some(self.row_groups)
     }
 }
 
