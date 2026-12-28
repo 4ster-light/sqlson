@@ -68,16 +68,38 @@ west   | edsger  | 4.75
 
 ## Install and run
 
+### Prebuilt binaries
+
+Download a release archive (`x86_64` Linux static musl/glibc, `aarch64` macOS,
+or `x86_64` Windows) and verify with `SHA256SUMS.txt` from the
+[GitHub Releases](https://github.com/4ster-light/sqlson/releases) page, or
+install via `cargo-binstall`:
+
+```console
+cargo binstall --git https://github.com/4ster-light/sqlson sqlson-cli
+```
+
+### Nix
+
+```console
+nix profile add github:4ster-light/sqlson
+# or run without installing:
+nix run github:4ster-light/sqlson -- examples/sales -q "SELECT count(*) FROM sales"
+```
+
+### Cargo (from source)
+
+```console
+cargo install --git https://github.com/4ster-light/sqlson sqlson-cli
+```
+
+### From a local checkout
+
 ```console
 nix build              # result/bin/sqlson
 nix run . -- examples/sales -q "SELECT count(*) FROM sales"
 cargo run -p sqlson-cli -- examples/sales -q "SELECT count(*) FROM sales"
 ```
-
-Prebuilt release archives (`x86_64` Linux static musl/glibc, `aarch64` macOS,
-`x86_64` Windows) with `SHA256SUMS.txt` are published on GitHub Releases for
-tagged versions, and `crates/sqlson-cli/Cargo.toml` includes `cargo-binstall`
-metadata for automated binary installation.
 
 Without `-q`, the CLI starts a shell:
 
