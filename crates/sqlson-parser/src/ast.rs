@@ -149,6 +149,42 @@ impl Default for CopyOptions {
     }
 }
 
+/// Set operator combining two query branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOperator {
+    /// `UNION`
+    Union,
+    /// `INTERSECT`
+    Intersect,
+    /// `EXCEPT`
+    Except,
+}
+
+impl SetOperator {
+    /// Canonical SQL spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Union => "UNION",
+            Self::Intersect => "INTERSECT",
+            Self::Except => "EXCEPT",
+        }
+    }
+}
+
+/// A binary set operation between two query blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOperation {
+    /// Operator (`UNION`, `INTERSECT`, or `EXCEPT`).
+    pub op: SetOperator,
+    /// True when `ALL` was specified (preserving duplicate multiplicity).
+    pub all: bool,
+    /// Left query branch.
+    pub left: Box<Select>,
+    /// Right query branch.
+    pub right: Box<Select>,
+}
+
 /// A complete `SELECT` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
@@ -159,8 +195,8 @@ pub struct Select {
     pub distinct: bool,
     /// Projected expressions, in order.
     pub projection: Vec<SelectItem>,
-    /// The table in the `FROM` clause.
-    pub from: TableRef,
+    /// The table in the `FROM` clause, absent for `FROM`-less queries.
+    pub from: Option<TableRef>,
     /// Explicit joins, left to right.
     pub joins: Vec<Join>,
     /// Optional `WHERE` predicate.
@@ -173,6 +209,13 @@ pub struct Select {
     pub having: Option<Expr>,
     /// Optional row limit.
     pub limit: Option<u64>,
+    /// Optional row offset.
+    pub offset: Option<u64>,
+    /// Set operation combined at the top level of this query block.
+    ///
+    /// When present, `ctes`, `order_by`, `limit`, and `offset` apply to the
+    /// combined result while the branch fields on this node remain empty.
+    pub set_op: Option<Box<SetOperation>>,
 }
 
 /// One projected expression with an optional alias.
@@ -518,8 +561,54 @@ pub enum Expr {
     Function {
         /// Function name as written.
         name: String,
+        /// True when `DISTINCT` precedes the argument list (aggregates only).
+        distinct: bool,
         /// Arguments, with [`Expr::Wildcard`] representing `*`.
         args: Vec<Expr>,
+        /// Optional `FILTER (WHERE predicate)` clause (aggregates only).
+        filter: Option<Box<Expr>>,
+    },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`.
+    Case {
+        /// Optional operand for simple `CASE operand WHEN value THEN ...`.
+        operand: Option<Box<Expr>>,
+        /// Ordered `(when, then)` branches.
+        when_then: Vec<(Expr, Expr)>,
+        /// Optional `ELSE` result expression.
+        else_expr: Option<Box<Expr>>,
+    },
+    /// `expr [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
+    Like {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Pattern expression.
+        pattern: Box<Expr>,
+        /// Optional single-character escape expression.
+        escape: Option<Box<Expr>>,
+        /// True for `NOT LIKE` / `NOT ILIKE`.
+        negated: bool,
+        /// True for `ILIKE` / `NOT ILIKE`.
+        case_insensitive: bool,
+    },
+    /// `expr [NOT] BETWEEN low AND high`.
+    Between {
+        /// Tested expression.
+        expr: Box<Expr>,
+        /// Lower bound expression.
+        low: Box<Expr>,
+        /// Upper bound expression.
+        high: Box<Expr>,
+        /// True for `NOT BETWEEN`.
+        negated: bool,
+    },
+    /// `expr [NOT] IN (expr, ...)`.
+    InList {
+        /// Left hand expression.
+        expr: Box<Expr>,
+        /// Candidate expressions.
+        list: Vec<Expr>,
+        /// True for `NOT IN`.
+        negated: bool,
     },
     /// Scalar subquery: `(SELECT ...)`.
     ScalarSubquery {
@@ -566,15 +655,87 @@ impl fmt::Display for Expr {
             Self::IsNull { expr, negated } => {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
             }
-            Self::Function { name, args } => {
+            Self::Function {
+                name,
+                distinct,
+                args,
+                filter,
+            } => {
                 write!(f, "{name}(")?;
+                if *distinct {
+                    f.write_str("DISTINCT ")?;
+                }
                 for (index, arg) in args.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
                     write!(f, "{arg}")?;
                 }
+                f.write_str(")")?;
+                if let Some(filter) = filter {
+                    write!(f, " FILTER (WHERE {filter})")?;
+                }
+                Ok(())
+            }
+            Self::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                f.write_str("CASE")?;
+                if let Some(operand) = operand {
+                    write!(f, " {operand}")?;
+                }
+                for (when, then) in when_then {
+                    write!(f, " WHEN {when} THEN {then}")?;
+                }
+                if let Some(else_expr) = else_expr {
+                    write!(f, " ELSE {else_expr}")?;
+                }
+                f.write_str(" END")
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                negated,
+                case_insensitive,
+            } => {
+                let keyword = match (*negated, *case_insensitive) {
+                    (false, false) => "LIKE",
+                    (true, false) => "NOT LIKE",
+                    (false, true) => "ILIKE",
+                    (true, true) => "NOT ILIKE",
+                };
+                write!(f, "({expr} {keyword} {pattern}")?;
+                if let Some(escape) = escape {
+                    write!(f, " ESCAPE {escape}")?;
+                }
                 f.write_str(")")
+            }
+            Self::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => write!(
+                f,
+                "({expr} {}BETWEEN {low} AND {high})",
+                if *negated { "NOT " } else { "" }
+            ),
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                write!(f, "({expr} {}IN (", if *negated { "NOT " } else { "" })?;
+                for (index, item) in list.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("))")
             }
             Self::ScalarSubquery { .. } => f.write_str("(subquery)"),
             Self::InSubquery { expr, negated, .. } => {

@@ -169,18 +169,18 @@ decisions and remaining serial paths are recorded under deferred notes.
 Acceptance criteria: CLI tests cover non-interactive invocation and each new
 command; interactive behavior remains optional when input is not a terminal.
 
-## Milestone 0.8 - Everyday SQL expressions, set operations and richer aggregates
+## Milestone 0.8 - Everyday SQL expressions, set operations and richer aggregates (completed)
 
-- [ ] Everyday expressions and clauses: `CASE ... WHEN ... THEN ... ELSE ... END`
+- [x] Everyday expressions and clauses: `CASE ... WHEN ... THEN ... ELSE ... END`
       (searched and simple forms), `LIKE`/`ILIKE` (with optional `ESCAPE`),
       `BETWEEN ... AND ...`, `IN (value, ...)` value lists with SQL null
       semantics, `OFFSET`, and `FROM`-less `SELECT` queries.
-- [ ] Scalar string and null helpers: `substr`/`substring`, `trim`/`ltrim`/`rtrim`,
+- [x] Scalar string and null helpers: `substr`/`substring`, `trim`/`ltrim`/`rtrim`,
       `concat`, `replace`, and `nullif`.
-- [ ] Set operations: `UNION [ALL]`, `INTERSECT [ALL]`, and `EXCEPT [ALL]`
+- [x] Set operations: `UNION [ALL]`, `INTERSECT [ALL]`, and `EXCEPT [ALL]`
       with schema compatibility/type promotion, `ORDER BY`, `LIMIT`, and
       `OFFSET` on combined queries.
-- [ ] Richer aggregates: `COUNT(DISTINCT expr)` (and `DISTINCT` modifiers on
+- [x] Richer aggregates: `COUNT(DISTINCT expr)` (and `DISTINCT` modifiers on
       other applicable aggregates) and `agg(...) FILTER (WHERE predicate)`.
 
 Acceptance criteria: unit and integration tests cover SQL null semantics,

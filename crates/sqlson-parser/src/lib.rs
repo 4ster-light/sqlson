@@ -1,9 +1,11 @@
 //! Recursive-descent SQL parser for sqlson.
 //!
 //! The grammar covers `WITH` common table expressions, derived tables in
-//! `FROM`, joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and scalar,
-//! `IN` and `EXISTS` subqueries in expressions. Set operations are
-//! rejected by the parser; write statements are parsed by [`parse_statement`].
+//! `FROM`, `FROM`-less `SELECT`, joins, `WHERE`, `GROUP BY`, `HAVING`,
+//! set operations (`UNION`, `INTERSECT`, `EXCEPT`), `ORDER BY`, `LIMIT`,
+//! `OFFSET`, `CASE`, `LIKE`/`ILIKE`, `BETWEEN`, `IN` value lists and subqueries,
+//! scalar/`EXISTS` subqueries, aggregate `DISTINCT` and `FILTER (WHERE ...)`.
+//! Write statements are parsed by [`parse_statement`].
 
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -13,7 +15,8 @@ pub mod ast;
 pub use ast::{
     BinaryOp, CastTarget, ColumnDefinition, ColumnRef, Copy, CopyDirection, CopyOptions,
     CopyTarget, CreateTable, CreateTableBody, Cte, Expr, Insert, InsertSource, Join, JoinType,
-    Literal, OrderBy, Select, SelectItem, SortDirection, Statement, TableRef, UnaryOp,
+    Literal, OrderBy, Select, SelectItem, SetOperation, SetOperator, SortDirection, Statement,
+    TableRef, UnaryOp,
 };
 
 use sqlson_lexer::{Keyword, Token, TokenKind, tokenize};
@@ -28,7 +31,7 @@ use sqlson_types::{DataType, Error, Location, Result};
 /// use sqlson_parser::parse_sql;
 ///
 /// let select = parse_sql("SELECT region, sum(amount) FROM sales GROUP BY region").unwrap();
-/// assert_eq!(select.from.name(), Some("sales"));
+/// assert_eq!(select.from.as_ref().and_then(sqlson_parser::TableRef::name), Some("sales"));
 /// assert_eq!(select.projection.len(), 2);
 /// ```
 pub fn parse_sql(input: &str) -> Result<Select> {
@@ -188,10 +191,41 @@ impl Parser {
         )
     }
 
+    fn peek_next(&self) -> &Token {
+        self.tokens.get(self.index + 1).unwrap_or(&EOF_TOKEN)
+    }
+
     fn next_is_keyword(&self, keyword: Keyword) -> bool {
-        self.tokens
-            .get(self.index + 1)
-            .is_some_and(|token| token.is_keyword(keyword))
+        self.peek_next().is_keyword(keyword)
+    }
+
+    fn at_ident_ci(&self, expected: &str) -> bool {
+        matches!(
+            &self.current().kind,
+            TokenKind::Ident(name) if name.eq_ignore_ascii_case(expected)
+        )
+    }
+
+    fn consume_ident_ci(&mut self, expected: &str) -> bool {
+        if self.at_ident_ci(expected) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn starts_query(&self) -> bool {
+        let mut offset = self.index;
+        while matches!(
+            self.tokens.get(offset).map(|token| &token.kind),
+            Some(TokenKind::LParen)
+        ) {
+            offset += 1;
+        }
+        self.tokens.get(offset).is_some_and(|token| {
+            token.is_keyword(Keyword::Select) || token.is_keyword(Keyword::With)
+        })
     }
 
     fn at_query_start(&self) -> bool {
@@ -246,6 +280,136 @@ impl Parser {
         } else {
             Vec::new()
         };
+
+        let mut query = self.parse_set_union()?;
+
+        let mut order_by = Vec::new();
+        if self.consume_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            loop {
+                let expr = self.parse_expr()?;
+                let direction = if self.consume_keyword(Keyword::Desc) {
+                    SortDirection::Desc
+                } else {
+                    self.consume_keyword(Keyword::Asc);
+                    SortDirection::Asc
+                };
+                order_by.push(OrderBy { expr, direction });
+                if !self.consume_punct(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let mut limit = None;
+        let mut offset = None;
+        loop {
+            if self.consume_keyword(Keyword::Limit) {
+                if limit.is_some() {
+                    return Err(Error::syntax(
+                        "duplicate LIMIT clause",
+                        self.current().location,
+                    ));
+                }
+                limit = Some(self.parse_non_negative_u64("LIMIT")?);
+            } else if self.consume_keyword(Keyword::Offset) {
+                if offset.is_some() {
+                    return Err(Error::syntax(
+                        "duplicate OFFSET clause",
+                        self.current().location,
+                    ));
+                }
+                offset = Some(self.parse_non_negative_u64("OFFSET")?);
+            } else {
+                break;
+            }
+        }
+
+        let has_outer_clauses =
+            !ctes.is_empty() || !order_by.is_empty() || limit.is_some() || offset.is_some();
+        if !has_outer_clauses {
+            return Ok(query);
+        }
+
+        let inner_has_clauses = !query.ctes.is_empty()
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some();
+        if query.set_op.is_none() && inner_has_clauses {
+            return Ok(Select {
+                ctes,
+                distinct: false,
+                projection: vec![SelectItem {
+                    expr: Expr::Wildcard,
+                    alias: None,
+                }],
+                from: Some(TableRef::Subquery {
+                    query: Box::new(query),
+                    alias: "__subquery".to_string(),
+                    columns: Vec::new(),
+                }),
+                joins: Vec::new(),
+                selection: None,
+                group_by: Vec::new(),
+                order_by,
+                having: None,
+                limit,
+                offset,
+                set_op: None,
+            });
+        }
+
+        query.ctes = ctes;
+        query.order_by = order_by;
+        query.limit = limit;
+        query.offset = offset;
+        Ok(query)
+    }
+
+    fn parse_set_union(&mut self) -> Result<Select> {
+        let mut left = self.parse_set_intersect()?;
+        loop {
+            let op = if self.consume_keyword(Keyword::Union) {
+                SetOperator::Union
+            } else if self.consume_keyword(Keyword::Except) {
+                SetOperator::Except
+            } else {
+                break;
+            };
+            let all = self.parse_set_quantifier();
+            let right = self.parse_set_intersect()?;
+            left = set_op_select(op, all, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_set_intersect(&mut self) -> Result<Select> {
+        let mut left = self.parse_select_branch()?;
+        while self.consume_keyword(Keyword::Intersect) {
+            let all = self.parse_set_quantifier();
+            let right = self.parse_select_branch()?;
+            left = set_op_select(SetOperator::Intersect, all, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_set_quantifier(&mut self) -> bool {
+        if self.consume_keyword(Keyword::All) {
+            true
+        } else {
+            self.consume_keyword(Keyword::Distinct);
+            false
+        }
+    }
+
+    fn parse_select_branch(&mut self) -> Result<Select> {
+        if self.at_punct(&TokenKind::LParen) && self.starts_query() {
+            self.advance();
+            let inner = self.parse_select()?;
+            self.expect_punct(&TokenKind::RParen, "')' after parenthesized query")?;
+            return Ok(inner);
+        }
+
         self.expect_keyword(Keyword::Select)?;
         let distinct = self.consume_keyword(Keyword::Distinct);
 
@@ -257,20 +421,25 @@ impl Parser {
             }
         }
 
-        self.expect_keyword(Keyword::From)?;
-        let from = self.parse_table_ref()?;
+        let from = if self.consume_keyword(Keyword::From) {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
 
         let mut joins = Vec::new();
-        loop {
-            if self.at_keyword(Keyword::Join)
-                || self.at_keyword(Keyword::Inner)
-                || self.at_keyword(Keyword::Left)
-                || self.at_keyword(Keyword::Right)
-                || self.at_keyword(Keyword::Full)
-            {
-                joins.push(self.parse_join()?);
-            } else {
-                break;
+        if from.is_some() {
+            loop {
+                if self.at_keyword(Keyword::Join)
+                    || self.at_keyword(Keyword::Inner)
+                    || self.at_keyword(Keyword::Left)
+                    || self.at_keyword(Keyword::Right)
+                    || self.at_keyword(Keyword::Full)
+                {
+                    joins.push(self.parse_join()?);
+                } else {
+                    break;
+                }
             }
         }
 
@@ -297,41 +466,19 @@ impl Parser {
             None
         };
 
-        let mut order_by = Vec::new();
-        if self.consume_keyword(Keyword::Order) {
-            self.expect_keyword(Keyword::By)?;
-            loop {
-                let expr = self.parse_expr()?;
-                let direction = if self.consume_keyword(Keyword::Desc) {
-                    SortDirection::Desc
-                } else {
-                    self.consume_keyword(Keyword::Asc);
-                    SortDirection::Asc
-                };
-                order_by.push(OrderBy { expr, direction });
-                if !self.consume_punct(&TokenKind::Comma) {
-                    break;
-                }
-            }
-        }
-
-        let limit = if self.consume_keyword(Keyword::Limit) {
-            Some(self.parse_limit()?)
-        } else {
-            None
-        };
-
         Ok(Select {
-            ctes,
+            ctes: Vec::new(),
             distinct,
             projection,
             from,
             joins,
             selection,
             group_by,
-            order_by,
+            order_by: Vec::new(),
             having,
-            limit,
+            limit: None,
+            offset: None,
+            set_op: None,
         })
     }
 
@@ -604,7 +751,7 @@ impl Parser {
         Ok(Statement::DropTable { name, if_exists })
     }
 
-    fn parse_limit(&mut self) -> Result<u64> {
+    fn parse_non_negative_u64(&mut self, clause: &str) -> Result<u64> {
         let location = self.current().location;
         match &self.current().kind {
             TokenKind::Number(text) => match text.parse::<u64>() {
@@ -613,11 +760,11 @@ impl Parser {
                     Ok(value)
                 }
                 Err(_) => Err(Error::syntax(
-                    "LIMIT expects a non-negative integer",
+                    format!("{clause} expects a non-negative integer"),
                     location,
                 )),
             },
-            _ => Err(self.unexpected("a non-negative integer after LIMIT")),
+            _ => Err(self.unexpected(&format!("a non-negative integer after {clause}"))),
         }
     }
 
@@ -824,19 +971,78 @@ impl Parser {
                 let negated = self.consume_keyword(Keyword::Not);
                 self.expect_keyword(Keyword::In)?;
                 self.expect_punct(&TokenKind::LParen, "'(' after IN")?;
-                if !self.at_query_start() {
+                if self.starts_query() {
+                    let query = self.parse_select()?;
+                    self.expect_punct(&TokenKind::RParen, "')' after IN subquery")?;
+                    self.charge_node(location)?;
+                    expr = Expr::InSubquery {
+                        expr: Box::new(expr),
+                        query: Box::new(query),
+                        negated,
+                    };
+                } else if self.at_punct(&TokenKind::RParen) {
                     return Err(Error::syntax(
-                        "expected a subquery after IN; value lists are not supported",
+                        "IN value list cannot be empty",
                         self.current().location,
                     ));
+                } else {
+                    let mut list = Vec::new();
+                    loop {
+                        list.push(self.parse_expr()?);
+                        if !self.consume_punct(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_punct(&TokenKind::RParen, "')' after IN value list")?;
+                    self.charge_node(location)?;
+                    expr = Expr::InList {
+                        expr: Box::new(expr),
+                        list,
+                        negated,
+                    };
                 }
-                let query = self.parse_select()?;
-                self.expect_punct(&TokenKind::RParen, "')' after IN subquery")?;
+            } else if self.at_keyword(Keyword::Between)
+                || (self.at_keyword(Keyword::Not) && self.next_is_keyword(Keyword::Between))
+            {
+                let negated = self.consume_keyword(Keyword::Not);
+                self.expect_keyword(Keyword::Between)?;
+                // Parse bounds with parse_additive so AND separates low and high.
+                let low = self.parse_additive()?;
+                self.expect_keyword(Keyword::And)?;
+                let high = self.parse_additive()?;
                 self.charge_node(location)?;
-                expr = Expr::InSubquery {
+                expr = Expr::Between {
                     expr: Box::new(expr),
-                    query: Box::new(query),
+                    low: Box::new(low),
+                    high: Box::new(high),
                     negated,
+                };
+            } else if self.at_keyword(Keyword::Like)
+                || self.at_keyword(Keyword::Ilike)
+                || (self.at_keyword(Keyword::Not)
+                    && (self.next_is_keyword(Keyword::Like)
+                        || self.next_is_keyword(Keyword::Ilike)))
+            {
+                let negated = self.consume_keyword(Keyword::Not);
+                let case_insensitive = if self.consume_keyword(Keyword::Ilike) {
+                    true
+                } else {
+                    self.expect_keyword(Keyword::Like)?;
+                    false
+                };
+                let pattern = self.parse_additive()?;
+                let escape = if self.consume_ident_ci("ESCAPE") {
+                    Some(Box::new(self.parse_additive()?))
+                } else {
+                    None
+                };
+                self.charge_node(location)?;
+                expr = Expr::Like {
+                    expr: Box::new(expr),
+                    pattern: Box::new(pattern),
+                    escape,
+                    negated,
+                    case_insensitive,
                 };
             } else {
                 break;
@@ -949,7 +1155,7 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
-                if self.at_query_start() {
+                if self.starts_query() {
                     let query = self.parse_select()?;
                     self.expect_punct(&TokenKind::RParen, "')' after subquery")?;
                     return Ok(Expr::ScalarSubquery {
@@ -960,10 +1166,14 @@ impl Parser {
                 self.expect_punct(&TokenKind::RParen, "')'")?;
                 Ok(expr)
             }
+            TokenKind::Keyword(Keyword::Case) => {
+                self.advance();
+                self.with_expression_depth(Self::parse_case)
+            }
             TokenKind::Keyword(Keyword::Exists) => {
                 self.advance();
                 self.expect_punct(&TokenKind::LParen, "'(' after EXISTS")?;
-                if !self.at_query_start() {
+                if !self.starts_query() {
                     return Err(Error::syntax(
                         "expected a subquery after EXISTS",
                         self.current().location,
@@ -1000,9 +1210,39 @@ impl Parser {
         }
     }
 
+    fn parse_case(&mut self) -> Result<Expr> {
+        let operand = if !self.at_keyword(Keyword::When) {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        let mut when_then = Vec::new();
+        while self.consume_keyword(Keyword::When) {
+            let when = self.parse_expr()?;
+            self.expect_keyword(Keyword::Then)?;
+            let then = self.parse_expr()?;
+            when_then.push((when, then));
+        }
+        if when_then.is_empty() {
+            return Err(self.unexpected("at least one WHEN branch in CASE"));
+        }
+        let else_expr = if self.consume_keyword(Keyword::Else) {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::End)?;
+        Ok(Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        })
+    }
+
     fn parse_name_or_function(&mut self) -> Result<Expr> {
         let name = self.parse_name("a column or function name")?;
         if self.consume_punct(&TokenKind::LParen) {
+            let mut distinct = false;
             let mut args = Vec::new();
             if self.consume_punct(&TokenKind::Star) {
                 args.push(Expr::Wildcard);
@@ -1010,6 +1250,7 @@ impl Parser {
             } else if self.consume_punct(&TokenKind::RParen) {
                 // no arguments
             } else {
+                distinct = self.consume_keyword(Keyword::Distinct);
                 loop {
                     args.push(self.parse_expr()?);
                     if !self.consume_punct(&TokenKind::Comma) {
@@ -1018,7 +1259,24 @@ impl Parser {
                 }
                 self.expect_punct(&TokenKind::RParen, "')'")?;
             }
-            return Ok(Expr::Function { name, args });
+            let filter = if self.at_ident_ci("FILTER")
+                && matches!(self.peek_next().kind, TokenKind::LParen)
+            {
+                self.advance();
+                self.expect_punct(&TokenKind::LParen, "'(' after FILTER")?;
+                self.expect_keyword(Keyword::Where)?;
+                let predicate = self.parse_expr()?;
+                self.expect_punct(&TokenKind::RParen, "')' after FILTER predicate")?;
+                Some(Box::new(predicate))
+            } else {
+                None
+            };
+            return Ok(Expr::Function {
+                name,
+                distinct,
+                args,
+                filter,
+            });
         }
 
         if self.consume_punct(&TokenKind::Dot) {
@@ -1033,6 +1291,28 @@ impl Parser {
             relation: None,
             name,
         }))
+    }
+}
+
+fn set_op_select(op: SetOperator, all: bool, left: Select, right: Select) -> Select {
+    Select {
+        ctes: Vec::new(),
+        distinct: false,
+        projection: Vec::new(),
+        from: None,
+        joins: Vec::new(),
+        selection: None,
+        group_by: Vec::new(),
+        order_by: Vec::new(),
+        having: None,
+        limit: None,
+        offset: None,
+        set_op: Some(Box::new(SetOperation {
+            op,
+            all,
+            left: Box::new(left),
+            right: Box::new(right),
+        })),
     }
 }
 
@@ -1058,8 +1338,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(select.from.name(), Some("sales"));
-        assert_eq!(select.from.alias(), Some("s"));
+        assert_eq!(select.from.as_ref().and_then(TableRef::name), Some("sales"));
+        assert_eq!(select.from.as_ref().and_then(TableRef::alias), Some("s"));
         assert_eq!(select.projection.len(), 2);
         assert_eq!(select.projection[1].alias.as_deref(), Some("total"));
         assert!(select.selection.is_some());
@@ -1283,7 +1563,10 @@ mod tests {
         assert!(select.ctes[0].columns.is_empty());
         assert_eq!(select.ctes[1].name, "second");
         assert_eq!(select.ctes[1].columns, vec!["x", "y"]);
-        assert_eq!(select.from.name(), Some("second"));
+        assert_eq!(
+            select.from.as_ref().and_then(TableRef::name),
+            Some("second")
+        );
     }
 
     #[test]
@@ -1293,8 +1576,8 @@ mod tests {
              WHERE EXISTS (SELECT 1 FROM s) AND (SELECT max(a) FROM s) > 1",
         )
         .unwrap();
-        assert!(matches!(select.from, TableRef::Subquery { .. }));
-        assert_eq!(select.from.alias(), Some("t"));
+        assert!(matches!(select.from, Some(TableRef::Subquery { .. })));
+        assert_eq!(select.from.as_ref().and_then(TableRef::alias), Some("t"));
         let selection = select.selection.unwrap();
         assert!(matches!(
             selection,
@@ -1306,7 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_recursive_ctes_and_in_value_lists() {
+    fn rejects_recursive_ctes_and_empty_in_lists() {
         let error = parse_sql("WITH RECURSIVE c AS (SELECT a FROM t) SELECT * FROM c").unwrap_err();
         assert!(
             error
@@ -1314,13 +1597,106 @@ mod tests {
                 .contains("WITH RECURSIVE is not supported"),
             "{error}"
         );
-        let error = parse_sql("SELECT a FROM t WHERE a IN (1, 2)").unwrap_err();
-        assert!(
-            error.to_string().contains("value lists are not supported"),
-            "{error}"
-        );
+        let error = parse_sql("SELECT a FROM t WHERE a IN ()").unwrap_err();
+        assert!(error.to_string().contains("cannot be empty"), "{error}");
         let error = parse_sql("SELECT * FROM (SELECT a FROM t)").unwrap_err();
         assert!(error.to_string().contains("requires an alias"), "{error}");
+    }
+
+    #[test]
+    fn parses_case_like_between_and_in_list() {
+        let select = parse_sql(
+            "SELECT CASE WHEN a > 0 THEN 1 ELSE 0 END,
+                    CASE b WHEN 'x' THEN 1 END
+             FROM t
+             WHERE a BETWEEN 1 + 0 AND 10
+               AND a NOT IN (2, 3)
+               AND b ILIKE '%ab\\_%' ESCAPE '\\'
+               AND b NOT LIKE 'z%'",
+        )
+        .unwrap();
+        assert!(matches!(
+            select.projection[0].expr,
+            Expr::Case {
+                operand: None,
+                else_expr: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            select.projection[1].expr,
+            Expr::Case {
+                operand: Some(_),
+                else_expr: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            select.selection,
+            Some(Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            })
+        ));
+
+        let error = parse_sql("SELECT CASE END FROM t").unwrap_err();
+        assert!(error.to_string().contains("WHEN"), "{error}");
+    }
+
+    #[test]
+    fn parses_fromless_offset_set_ops_and_aggregate_modifiers() {
+        let fromless = parse_sql("SELECT 1 + 2").unwrap();
+        assert!(fromless.from.is_none());
+
+        let offset_first = parse_sql("SELECT a FROM t OFFSET 5 LIMIT 3").unwrap();
+        assert_eq!(offset_first.limit, Some(3));
+        assert_eq!(offset_first.offset, Some(5));
+
+        let limit_first = parse_sql("SELECT a FROM t LIMIT 3 OFFSET 5").unwrap();
+        assert_eq!(limit_first.limit, Some(3));
+        assert_eq!(limit_first.offset, Some(5));
+
+        // INTERSECT binds tighter than UNION.
+        let set_op = parse_sql(
+            "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3 EXCEPT ALL SELECT 4 ORDER BY 1 LIMIT 2 OFFSET 1",
+        )
+        .unwrap();
+        assert_eq!(set_op.limit, Some(2));
+        assert_eq!(set_op.offset, Some(1));
+        assert_eq!(set_op.order_by.len(), 1);
+        let root = set_op.set_op.unwrap();
+        assert_eq!(root.op, SetOperator::Except);
+        assert!(root.all);
+        let left_union = root.left.set_op.unwrap();
+        assert_eq!(left_union.op, SetOperator::Union);
+        assert!(!left_union.all);
+        let right_intersect = left_union.right.set_op.unwrap();
+        assert_eq!(right_intersect.op, SetOperator::Intersect);
+        assert!(!right_intersect.all);
+
+        let agg =
+            parse_sql("SELECT count(DISTINCT a) FILTER (WHERE b > 0) AS filter FROM t").unwrap();
+        assert!(matches!(
+            &agg.projection[0].expr,
+            Expr::Function {
+                name,
+                distinct: true,
+                filter: Some(_),
+                ..
+            } if name == "count"
+        ));
+        assert_eq!(agg.projection[0].alias.as_deref(), Some("filter"));
+
+        // Contextual identifier filter still works as a column name.
+        assert!(parse_sql("SELECT filter, escape FROM t").is_ok());
+
+        // Parenthesized query branches with inner LIMIT/OFFSET.
+        let parens =
+            parse_sql("(SELECT a FROM t LIMIT 2) UNION ALL (SELECT a FROM u LIMIT 3)").unwrap();
+        assert!(parens.set_op.is_some());
+
+        // Duplicate LIMIT rejected.
+        assert!(parse_sql("SELECT a FROM t LIMIT 1 LIMIT 2").is_err());
     }
 
     #[test]

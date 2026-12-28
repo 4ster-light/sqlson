@@ -9,13 +9,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use sqlson_parser::{
-    BinaryOp, ColumnRef, Expr, JoinType, Literal, OrderBy, Select, SelectItem, SortDirection,
-    TableRef,
+    BinaryOp, ColumnRef, Expr, JoinType, Literal, OrderBy, Select, SelectItem, SetOperator,
+    SortDirection, TableRef,
 };
 use sqlson_types::{Catalog, DataType, Error, Field, Result, Schema};
 
 pub use crate::expr::LogicalExpr;
-use crate::expr::{AggregateFunction, is_aggregate_name, logical_type};
+use crate::expr::{
+    AggregateFunction, common_expr_type, is_aggregate_name, logical_type, require_boolean_type,
+};
 
 /// One item of a logical projection.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,14 +33,24 @@ pub struct ProjectionItem {
 pub struct AggregateCall {
     /// Aggregate function.
     pub function: AggregateFunction,
+    /// True when `DISTINCT` modifies this aggregate call.
+    pub distinct: bool,
     /// Argument expression, or `None` for `count(*)`.
     pub argument: Option<LogicalExpr>,
+    /// Optional `FILTER (WHERE predicate)` condition.
+    pub filter: Option<LogicalExpr>,
 }
 
 impl AggregateCall {
     /// Builds a call from an aggregate function expression.
     fn from_expr(expr: &LogicalExpr) -> Result<Self> {
-        let LogicalExpr::Function { name, args } = expr else {
+        let LogicalExpr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        } = expr
+        else {
             return Err(Error::Internal(
                 "aggregate call must be a function expression".to_string(),
             ));
@@ -62,6 +74,11 @@ impl AggregateCall {
                 )));
             }
         };
+        if *distinct && argument.is_none() {
+            return Err(Error::semantic(
+                "COUNT(DISTINCT *) is not supported; specify an expression".to_string(),
+            ));
+        }
         if let Some(argument) = &argument {
             if contains_aggregate(argument) {
                 return Err(Error::semantic(
@@ -69,15 +86,36 @@ impl AggregateCall {
                 ));
             }
         }
-        Ok(Self { function, argument })
+        let filter = match filter {
+            Some(filter) => {
+                if contains_aggregate(filter) {
+                    return Err(Error::semantic(
+                        "aggregate functions are not allowed in FILTER".to_string(),
+                    ));
+                }
+                Some((**filter).clone())
+            }
+            None => None,
+        };
+        Ok(Self {
+            function,
+            distinct: *distinct,
+            argument,
+            filter,
+        })
     }
 
-    /// Rendered form such as `sum(amount)` or `count(*)`.
+    /// Rendered form such as `sum(amount)`, `count(DISTINCT region)`, or `count(*) FILTER (WHERE x > 0)`.
     #[must_use]
     pub fn label(&self) -> String {
-        match &self.argument {
-            Some(argument) => format!("{}({argument})", self.function.as_str()),
+        let distinct = if self.distinct { "DISTINCT " } else { "" };
+        let base = match &self.argument {
+            Some(argument) => format!("{}({distinct}{argument})", self.function.as_str()),
             None => format!("{}(*)", self.function.as_str()),
+        };
+        match &self.filter {
+            Some(filter) => format!("{base} FILTER (WHERE {filter})"),
+            None => base,
         }
     }
 }
@@ -103,6 +141,19 @@ pub struct SortKey {
 /// A node of the logical plan.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogicalPlan {
+    /// A single-row, zero-column relation produced for `FROM`-less queries.
+    EmptyRelation,
+    /// Set operation (`UNION`, `INTERSECT`, `EXCEPT`) combining two branches.
+    SetOp {
+        /// Operator kind.
+        op: SetOperator,
+        /// True when duplicate multiplicity is preserved (`ALL`).
+        all: bool,
+        /// Left query branch.
+        left: Box<LogicalPlan>,
+        /// Right query branch.
+        right: Box<LogicalPlan>,
+    },
     /// Read a table, optionally decoding only some columns and carrying
     /// logically pushed-down filters.
     Scan {
@@ -179,12 +230,14 @@ pub enum LogicalPlan {
         /// Input plan.
         input: Box<LogicalPlan>,
     },
-    /// Keep at most `limit` rows.
+    /// Skip `offset` rows and keep at most `limit` rows.
     Limit {
         /// Input plan.
         input: Box<LogicalPlan>,
-        /// Maximum number of rows.
-        limit: usize,
+        /// Maximum number of rows, or `None` when only `OFFSET` was specified.
+        limit: Option<usize>,
+        /// Number of leading rows to skip.
+        offset: usize,
     },
 }
 
@@ -240,10 +293,50 @@ pub(crate) fn aliased_schema(
     Ok(Arc::new(Schema::new(fields)))
 }
 
+/// Computes the output schema of a set operation, checking column counts and
+/// pairwise type compatibility.
+pub(crate) fn set_op_schema(op: SetOperator, left: &Schema, right: &Schema) -> Result<Arc<Schema>> {
+    if left.len() != right.len() {
+        return Err(Error::semantic(format!(
+            "{} branches have different numbers of columns: {} and {}",
+            op.as_str(),
+            left.len(),
+            right.len()
+        )));
+    }
+    let mut fields = Vec::with_capacity(left.len());
+    for (index, (left_field, right_field)) in left.fields().iter().zip(right.fields()).enumerate() {
+        let data_type =
+            common_expr_type(left_field.data_type, right_field.data_type).ok_or_else(|| {
+                Error::type_error(format!(
+                    "{} column {} has incompatible types {} and {}",
+                    op.as_str(),
+                    index + 1,
+                    left_field.data_type,
+                    right_field.data_type
+                ))
+            })?;
+        fields.push(Field::new(
+            left_field.name.clone(),
+            data_type,
+            left_field.nullable || right_field.nullable,
+        ));
+    }
+    Ok(Arc::new(Schema::new(fields)))
+}
+
 impl LogicalPlan {
     /// Schema produced by this node.
     pub fn schema(&self, catalog: &dyn Catalog) -> Result<Arc<Schema>> {
         match self {
+            Self::EmptyRelation => Ok(Arc::new(Schema::empty())),
+            Self::SetOp {
+                op, left, right, ..
+            } => {
+                let left = left.schema(catalog)?;
+                let right = right.schema(catalog)?;
+                set_op_schema(*op, &left, &right)
+            }
             Self::Scan {
                 table,
                 alias,
@@ -303,7 +396,7 @@ impl LogicalPlan {
     #[must_use]
     pub fn children(&self) -> Vec<&LogicalPlan> {
         match self {
-            Self::Scan { .. } => Vec::new(),
+            Self::EmptyRelation | Self::Scan { .. } => Vec::new(),
             Self::SubqueryAlias { input, .. }
             | Self::Filter { input, .. }
             | Self::Project { input, .. }
@@ -311,7 +404,7 @@ impl LogicalPlan {
             | Self::Distinct { input }
             | Self::Sort { input, .. }
             | Self::Limit { input, .. } => vec![input],
-            Self::Join { left, right, .. } => vec![left, right],
+            Self::Join { left, right, .. } | Self::SetOp { left, right, .. } => vec![left, right],
         }
     }
 }
@@ -326,6 +419,15 @@ impl LogicalPlan {
     fn fmt_node(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         let indent = "  ".repeat(depth);
         match self {
+            Self::EmptyRelation => writeln!(f, "{indent}EmptyRelation")?,
+            Self::SetOp { op, all, .. } => {
+                writeln!(
+                    f,
+                    "{indent}{}{}",
+                    op.as_str(),
+                    if *all { " ALL" } else { "" }
+                )?;
+            }
             Self::Scan {
                 table,
                 alias,
@@ -426,7 +528,14 @@ impl LogicalPlan {
                 writeln!(f, "{indent}Sort [{keys}]{dropped}")?;
             }
             Self::Distinct { .. } => writeln!(f, "{indent}Distinct")?,
-            Self::Limit { limit, .. } => writeln!(f, "{indent}Limit {limit}")?,
+            Self::Limit { limit, offset, .. } => {
+                let limit_text = limit.map_or_else(|| "ALL".to_string(), |value| value.to_string());
+                if *offset > 0 {
+                    writeln!(f, "{indent}Limit {limit_text} OFFSET {offset}")?;
+                } else {
+                    writeln!(f, "{indent}Limit {limit_text}")?;
+                }
+            }
         }
         for child in self.children() {
             child.fmt_node(f, depth + 1)?;
@@ -454,6 +563,9 @@ fn aggregate_schema(
             Some(argument) => logical_type(argument, input_schema)?,
             None => DataType::Null,
         };
+        if let Some(filter) = &aggregate.filter {
+            require_boolean_type(logical_type(filter, input_schema)?, "FILTER")?;
+        }
         fields.push(Field::new(
             format!("__agg_{index}"),
             aggregate.function.result_type(argument_type)?,
@@ -557,14 +669,93 @@ impl<'a> BuildContext<'a> {
                 expr: Box::new(self.lower_expr(expr, scope)?),
                 target: *target,
             }),
-            Expr::Function { name, args } => {
+            Expr::Function {
+                name,
+                distinct,
+                args,
+                filter,
+            } => {
                 let mut lowered = Vec::with_capacity(args.len());
                 for arg in args {
                     lowered.push(self.lower_expr(arg, scope)?);
                 }
+                let filter = match filter {
+                    Some(filter) => Some(Box::new(self.lower_expr(filter, scope)?)),
+                    None => None,
+                };
                 Ok(LogicalExpr::Function {
                     name: name.clone(),
+                    distinct: *distinct,
                     args: lowered,
+                    filter,
+                })
+            }
+            Expr::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                let operand = match operand {
+                    Some(operand) => Some(Box::new(self.lower_expr(operand, scope)?)),
+                    None => None,
+                };
+                let mut branches = Vec::with_capacity(when_then.len());
+                for (when, then) in when_then {
+                    branches.push((self.lower_expr(when, scope)?, self.lower_expr(then, scope)?));
+                }
+                let else_expr = match else_expr {
+                    Some(else_expr) => Some(Box::new(self.lower_expr(else_expr, scope)?)),
+                    None => None,
+                };
+                Ok(LogicalExpr::Case {
+                    operand,
+                    when_then: branches,
+                    else_expr,
+                })
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+                negated,
+                case_insensitive,
+            } => {
+                let escape = match escape {
+                    Some(escape) => Some(Box::new(self.lower_expr(escape, scope)?)),
+                    None => None,
+                };
+                Ok(LogicalExpr::Like {
+                    expr: Box::new(self.lower_expr(expr, scope)?),
+                    pattern: Box::new(self.lower_expr(pattern, scope)?),
+                    escape,
+                    negated: *negated,
+                    case_insensitive: *case_insensitive,
+                })
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Ok(LogicalExpr::Between {
+                expr: Box::new(self.lower_expr(expr, scope)?),
+                low: Box::new(self.lower_expr(low, scope)?),
+                high: Box::new(self.lower_expr(high, scope)?),
+                negated: *negated,
+            }),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let mut items = Vec::with_capacity(list.len());
+                for item in list {
+                    items.push(self.lower_expr(item, scope)?);
+                }
+                Ok(LogicalExpr::InList {
+                    expr: Box::new(self.lower_expr(expr, scope)?),
+                    list: items,
+                    negated: *negated,
                 })
             }
             Expr::ScalarSubquery { query } => {
@@ -754,6 +945,33 @@ fn build_select_internal(
         outer: outer_scopes.to_vec(),
     };
 
+    if let Some(set_op) = &select.set_op {
+        let left = build_select_internal(&set_op.left, catalog, &ctx.ctes, outer_scopes)?;
+        let right = build_select_internal(&set_op.right, catalog, &ctx.ctes, outer_scopes)?;
+        let mut plan = LogicalPlan::SetOp {
+            op: set_op.op,
+            all: set_op.all,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+        let output_schema = plan.schema(catalog)?;
+        if !select.order_by.is_empty() {
+            let mut keys = Vec::with_capacity(select.order_by.len());
+            for order_by in &select.order_by {
+                keys.push(SortKey {
+                    key: resolve_set_op_order_key(order_by, &output_schema, &ctx)?,
+                    direction: order_by.direction,
+                });
+            }
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                keys,
+                dropped: 0,
+            };
+        }
+        return Ok(wrap_limit(plan, select.limit, select.offset));
+    }
+
     let (mut plan, scope) = build_from(select, &ctx)?;
 
     if let Some(selection) = &select.selection {
@@ -924,14 +1142,43 @@ fn build_select_internal(
         };
     }
 
-    if let Some(limit) = select.limit {
-        plan = LogicalPlan::Limit {
-            input: Box::new(plan),
-            limit: usize::try_from(limit).unwrap_or(usize::MAX),
-        };
-    }
+    plan = wrap_limit(plan, select.limit, select.offset);
 
     Ok(plan)
+}
+
+fn wrap_limit(plan: LogicalPlan, limit: Option<u64>, offset: Option<u64>) -> LogicalPlan {
+    if limit.is_none() && offset.is_none() {
+        return plan;
+    }
+    LogicalPlan::Limit {
+        input: Box::new(plan),
+        limit: limit.map(|value| usize::try_from(value).unwrap_or(usize::MAX)),
+        offset: offset.map_or(0, |value| usize::try_from(value).unwrap_or(usize::MAX)),
+    }
+}
+
+fn resolve_set_op_order_key(
+    order_by: &OrderBy,
+    output_schema: &Schema,
+    ctx: &BuildContext<'_>,
+) -> Result<OrderKey> {
+    if let Expr::Literal(Literal::Int64(ordinal)) = &order_by.expr {
+        let index = usize::try_from(*ordinal)
+            .ok()
+            .and_then(|value| value.checked_sub(1))
+            .filter(|index| *index < output_schema.len())
+            .ok_or_else(|| {
+                Error::semantic(format!(
+                    "ORDER BY position {ordinal} is out of range; the result has {} columns",
+                    output_schema.len()
+                ))
+            })?;
+        return Ok(OrderKey::Ordinal(index));
+    }
+    let expr = ctx.lower_expr(&order_by.expr, output_schema)?;
+    logical_type(&expr, output_schema)?;
+    Ok(OrderKey::Expression(expr))
 }
 
 fn lower_projection(
@@ -944,6 +1191,9 @@ fn lower_projection(
         if item.expr == Expr::Wildcard {
             if item.alias.is_some() {
                 return Err(Error::semantic("'*' cannot have an alias".to_string()));
+            }
+            if scope.is_empty() {
+                return Err(Error::semantic("'*' requires a FROM clause".to_string()));
             }
             for field in scope.fields() {
                 expanded.push(ProjectionItem {
@@ -967,7 +1217,10 @@ fn lower_projection(
 }
 
 fn build_from(select: &Select, ctx: &BuildContext<'_>) -> Result<(LogicalPlan, Arc<Schema>)> {
-    let (mut plan, mut schema) = ctx.build_table_ref(&select.from)?;
+    let Some(from) = &select.from else {
+        return Ok((LogicalPlan::EmptyRelation, Arc::new(Schema::empty())));
+    };
+    let (mut plan, mut schema) = ctx.build_table_ref(from)?;
 
     for join in &select.joins {
         let (right, right_schema) = ctx.build_table_ref(&join.table)?;
@@ -1231,9 +1484,53 @@ fn collect_current_expr_columns(expr: &LogicalExpr, columns: &mut Vec<ColumnRef>
             collect_current_expr_columns(left, columns);
             collect_current_expr_columns(right, columns);
         }
-        LogicalExpr::Function { args, .. } => {
+        LogicalExpr::Function { args, filter, .. } => {
             for arg in args {
                 collect_current_expr_columns(arg, columns);
+            }
+            if let Some(filter) = filter {
+                collect_current_expr_columns(filter, columns);
+            }
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                collect_current_expr_columns(operand, columns);
+            }
+            for (when, then) in when_then {
+                collect_current_expr_columns(when, columns);
+                collect_current_expr_columns(then, columns);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_current_expr_columns(else_expr, columns);
+            }
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_current_expr_columns(expr, columns);
+            collect_current_expr_columns(pattern, columns);
+            if let Some(escape) = escape {
+                collect_current_expr_columns(escape, columns);
+            }
+        }
+        LogicalExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_current_expr_columns(expr, columns);
+            collect_current_expr_columns(low, columns);
+            collect_current_expr_columns(high, columns);
+        }
+        LogicalExpr::InList { expr, list, .. } => {
+            collect_current_expr_columns(expr, columns);
+            for item in list {
+                collect_current_expr_columns(item, columns);
             }
         }
         LogicalExpr::ScalarSubquery { plan, .. } | LogicalExpr::Exists { plan } => {
@@ -1252,6 +1549,11 @@ fn collect_plan_parent_columns(
     columns: &mut Vec<ColumnRef>,
 ) {
     match plan {
+        LogicalPlan::EmptyRelation => {}
+        LogicalPlan::SetOp { left, right, .. } => {
+            collect_plan_parent_columns(left, block_depth, columns);
+            collect_plan_parent_columns(right, block_depth, columns);
+        }
         LogicalPlan::Scan { filters, .. } => {
             for filter in filters {
                 collect_subquery_expr_columns(filter, block_depth, columns);
@@ -1281,6 +1583,9 @@ fn collect_plan_parent_columns(
             for aggregate in aggregates {
                 if let Some(argument) = &aggregate.argument {
                     collect_subquery_expr_columns(argument, block_depth, columns);
+                }
+                if let Some(filter) = &aggregate.filter {
+                    collect_subquery_expr_columns(filter, block_depth, columns);
                 }
             }
             collect_plan_parent_columns(input, block_depth, columns);
@@ -1340,9 +1645,53 @@ fn collect_subquery_expr_columns(
             collect_subquery_expr_columns(left, block_depth, columns);
             collect_subquery_expr_columns(right, block_depth, columns);
         }
-        LogicalExpr::Function { args, .. } => {
+        LogicalExpr::Function { args, filter, .. } => {
             for arg in args {
                 collect_subquery_expr_columns(arg, block_depth, columns);
+            }
+            if let Some(filter) = filter {
+                collect_subquery_expr_columns(filter, block_depth, columns);
+            }
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                collect_subquery_expr_columns(operand, block_depth, columns);
+            }
+            for (when, then) in when_then {
+                collect_subquery_expr_columns(when, block_depth, columns);
+                collect_subquery_expr_columns(then, block_depth, columns);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_subquery_expr_columns(else_expr, block_depth, columns);
+            }
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_subquery_expr_columns(expr, block_depth, columns);
+            collect_subquery_expr_columns(pattern, block_depth, columns);
+            if let Some(escape) = escape {
+                collect_subquery_expr_columns(escape, block_depth, columns);
+            }
+        }
+        LogicalExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_subquery_expr_columns(expr, block_depth, columns);
+            collect_subquery_expr_columns(low, block_depth, columns);
+            collect_subquery_expr_columns(high, block_depth, columns);
+        }
+        LogicalExpr::InList { expr, list, .. } => {
+            collect_subquery_expr_columns(expr, block_depth, columns);
+            for item in list {
+                collect_subquery_expr_columns(item, block_depth, columns);
             }
         }
         LogicalExpr::ScalarSubquery { plan, .. } | LogicalExpr::Exists { plan } => {
@@ -1357,8 +1706,39 @@ fn collect_subquery_expr_columns(
 
 fn contains_aggregate(expr: &LogicalExpr) -> bool {
     match expr {
-        LogicalExpr::Function { name, args } => {
-            is_aggregate_name(name) || args.iter().any(contains_aggregate)
+        LogicalExpr::Function {
+            name, args, filter, ..
+        } => {
+            is_aggregate_name(name)
+                || args.iter().any(contains_aggregate)
+                || filter.as_deref().is_some_and(contains_aggregate)
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(contains_aggregate)
+                || when_then
+                    .iter()
+                    .any(|(when, then)| contains_aggregate(when) || contains_aggregate(then))
+                || else_expr.as_deref().is_some_and(contains_aggregate)
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            contains_aggregate(expr)
+                || contains_aggregate(pattern)
+                || escape.as_deref().is_some_and(contains_aggregate)
+        }
+        LogicalExpr::Between {
+            expr, low, high, ..
+        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        LogicalExpr::InList { expr, list, .. } => {
+            contains_aggregate(expr) || list.iter().any(contains_aggregate)
         }
         LogicalExpr::Unary { expr, .. }
         | LogicalExpr::IsNull { expr, .. }
@@ -1378,8 +1758,43 @@ fn contains_aggregate(expr: &LogicalExpr) -> bool {
 
 fn parser_contains_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Function { name, args } => {
-            is_aggregate_name(name) || args.iter().any(parser_contains_aggregate)
+        Expr::Function {
+            name, args, filter, ..
+        } => {
+            is_aggregate_name(name)
+                || args.iter().any(parser_contains_aggregate)
+                || filter.as_deref().is_some_and(parser_contains_aggregate)
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(parser_contains_aggregate)
+                || when_then.iter().any(|(when, then)| {
+                    parser_contains_aggregate(when) || parser_contains_aggregate(then)
+                })
+                || else_expr.as_deref().is_some_and(parser_contains_aggregate)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            parser_contains_aggregate(expr)
+                || parser_contains_aggregate(pattern)
+                || escape.as_deref().is_some_and(parser_contains_aggregate)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            parser_contains_aggregate(expr)
+                || parser_contains_aggregate(low)
+                || parser_contains_aggregate(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            parser_contains_aggregate(expr) || list.iter().any(parser_contains_aggregate)
         }
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
             parser_contains_aggregate(expr)
@@ -1398,16 +1813,63 @@ fn parser_contains_aggregate(expr: &Expr) -> bool {
 
 fn collect_aggregates(expr: &LogicalExpr, aggregates: &mut Vec<AggregateCall>) -> Result<()> {
     match expr {
-        LogicalExpr::Function { name, args } if is_aggregate_name(name) => {
+        LogicalExpr::Function { name, .. } if is_aggregate_name(name) => {
             let call = AggregateCall::from_expr(expr)?;
             if !aggregates.contains(&call) {
                 aggregates.push(call);
             }
             Ok(())
         }
-        LogicalExpr::Function { args, .. } => {
+        LogicalExpr::Function { args, filter, .. } => {
             for arg in args {
                 collect_aggregates(arg, aggregates)?;
+            }
+            if let Some(filter) = filter {
+                collect_aggregates(filter, aggregates)?;
+            }
+            Ok(())
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                collect_aggregates(operand, aggregates)?;
+            }
+            for (when, then) in when_then {
+                collect_aggregates(when, aggregates)?;
+                collect_aggregates(then, aggregates)?;
+            }
+            if let Some(else_expr) = else_expr {
+                collect_aggregates(else_expr, aggregates)?;
+            }
+            Ok(())
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_aggregates(expr, aggregates)?;
+            collect_aggregates(pattern, aggregates)?;
+            if let Some(escape) = escape {
+                collect_aggregates(escape, aggregates)?;
+            }
+            Ok(())
+        }
+        LogicalExpr::Between {
+            expr, low, high, ..
+        } => {
+            collect_aggregates(expr, aggregates)?;
+            collect_aggregates(low, aggregates)?;
+            collect_aggregates(high, aggregates)
+        }
+        LogicalExpr::InList { expr, list, .. } => {
+            collect_aggregates(expr, aggregates)?;
+            for item in list {
+                collect_aggregates(item, aggregates)?;
             }
             Ok(())
         }
@@ -1435,13 +1897,60 @@ fn collect_parser_aggregates(
     aggregates: &mut Vec<AggregateCall>,
 ) -> Result<()> {
     match expr {
-        Expr::Function { name, args } if is_aggregate_name(name) => {
+        Expr::Function { name, .. } if is_aggregate_name(name) => {
             let lowered = ctx.lower_expr(expr, scope)?;
             collect_aggregates(&lowered, aggregates)
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, filter, .. } => {
             for arg in args {
                 collect_parser_aggregates(arg, ctx, scope, aggregates)?;
+            }
+            if let Some(filter) = filter {
+                collect_parser_aggregates(filter, ctx, scope, aggregates)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(operand) = operand {
+                collect_parser_aggregates(operand, ctx, scope, aggregates)?;
+            }
+            for (when, then) in when_then {
+                collect_parser_aggregates(when, ctx, scope, aggregates)?;
+                collect_parser_aggregates(then, ctx, scope, aggregates)?;
+            }
+            if let Some(else_expr) = else_expr {
+                collect_parser_aggregates(else_expr, ctx, scope, aggregates)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_parser_aggregates(expr, ctx, scope, aggregates)?;
+            collect_parser_aggregates(pattern, ctx, scope, aggregates)?;
+            if let Some(escape) = escape {
+                collect_parser_aggregates(escape, ctx, scope, aggregates)?;
+            }
+            Ok(())
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_parser_aggregates(expr, ctx, scope, aggregates)?;
+            collect_parser_aggregates(low, ctx, scope, aggregates)?;
+            collect_parser_aggregates(high, ctx, scope, aggregates)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_parser_aggregates(expr, ctx, scope, aggregates)?;
+            for item in list {
+                collect_parser_aggregates(item, ctx, scope, aggregates)?;
             }
             Ok(())
         }
@@ -1531,12 +2040,97 @@ fn rewrite_aggregate_expr(
             expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
             negated: *negated,
         }),
-        LogicalExpr::Function { name, args } => Ok(LogicalExpr::Function {
+        LogicalExpr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        } => Ok(LogicalExpr::Function {
             name: name.clone(),
+            distinct: *distinct,
             args: args
                 .iter()
                 .map(|arg| rewrite_aggregate_expr(arg, group_by, aggregates, scope))
                 .collect::<Result<Vec<_>>>()?,
+            filter: match filter {
+                Some(filter) => Some(Box::new(rewrite_aggregate_expr(
+                    filter, group_by, aggregates, scope,
+                )?)),
+                None => None,
+            },
+        }),
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let operand = match operand {
+                Some(operand) => Some(Box::new(rewrite_aggregate_expr(
+                    operand, group_by, aggregates, scope,
+                )?)),
+                None => None,
+            };
+            let mut branches = Vec::with_capacity(when_then.len());
+            for (when, then) in when_then {
+                branches.push((
+                    rewrite_aggregate_expr(when, group_by, aggregates, scope)?,
+                    rewrite_aggregate_expr(then, group_by, aggregates, scope)?,
+                ));
+            }
+            let else_expr = match else_expr {
+                Some(else_expr) => Some(Box::new(rewrite_aggregate_expr(
+                    else_expr, group_by, aggregates, scope,
+                )?)),
+                None => None,
+            };
+            Ok(LogicalExpr::Case {
+                operand,
+                when_then: branches,
+                else_expr,
+            })
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            case_insensitive,
+        } => Ok(LogicalExpr::Like {
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
+            pattern: Box::new(rewrite_aggregate_expr(
+                pattern, group_by, aggregates, scope,
+            )?),
+            escape: match escape {
+                Some(escape) => Some(Box::new(rewrite_aggregate_expr(
+                    escape, group_by, aggregates, scope,
+                )?)),
+                None => None,
+            },
+            negated: *negated,
+            case_insensitive: *case_insensitive,
+        }),
+        LogicalExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(LogicalExpr::Between {
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
+            low: Box::new(rewrite_aggregate_expr(low, group_by, aggregates, scope)?),
+            high: Box::new(rewrite_aggregate_expr(high, group_by, aggregates, scope)?),
+            negated: *negated,
+        }),
+        LogicalExpr::InList {
+            expr,
+            list,
+            negated,
+        } => Ok(LogicalExpr::InList {
+            expr: Box::new(rewrite_aggregate_expr(expr, group_by, aggregates, scope)?),
+            list: list
+                .iter()
+                .map(|item| rewrite_aggregate_expr(item, group_by, aggregates, scope))
+                .collect::<Result<Vec<_>>>()?,
+            negated: *negated,
         }),
         LogicalExpr::ScalarSubquery { plan, data_type } => {
             let plan = rewrite_outer_plan((**plan).clone(), group_by, aggregates, scope, 0)?;
@@ -1577,6 +2171,22 @@ fn rewrite_outer_plan(
     depth: usize,
 ) -> Result<LogicalPlan> {
     match plan {
+        LogicalPlan::EmptyRelation => Ok(LogicalPlan::EmptyRelation),
+        LogicalPlan::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => Ok(LogicalPlan::SetOp {
+            op,
+            all,
+            left: Box::new(rewrite_outer_plan(
+                *left, group_by, aggregates, scope, depth,
+            )?),
+            right: Box::new(rewrite_outer_plan(
+                *right, group_by, aggregates, scope, depth,
+            )?),
+        }),
         LogicalPlan::Scan {
             table,
             alias,
@@ -1639,9 +2249,16 @@ fn rewrite_outer_plan(
             for call in inner_aggregates {
                 rewritten_aggregates.push(AggregateCall {
                     function: call.function,
+                    distinct: call.distinct,
                     argument: match call.argument {
                         Some(argument) => Some(rewrite_outer_expr(
                             argument, group_by, aggregates, scope, depth,
+                        )?),
+                        None => None,
+                    },
+                    filter: match call.filter {
+                        Some(filter) => Some(rewrite_outer_expr(
+                            filter, group_by, aggregates, scope, depth,
                         )?),
                         None => None,
                     },
@@ -1723,11 +2340,16 @@ fn rewrite_outer_plan(
                 *input, group_by, aggregates, scope, depth,
             )?),
         }),
-        LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => Ok(LogicalPlan::Limit {
             input: Box::new(rewrite_outer_plan(
                 *input, group_by, aggregates, scope, depth,
             )?),
             limit,
+            offset,
         }),
     }
 }
@@ -1833,14 +2455,115 @@ fn rewrite_outer_expr(
             )?),
             target,
         }),
-        LogicalExpr::Function { name, args } => {
+        LogicalExpr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        } => {
             let mut rewritten = Vec::with_capacity(args.len());
             for arg in args {
                 rewritten.push(rewrite_outer_expr(arg, group_by, aggregates, scope, depth)?);
             }
+            let filter = match filter {
+                Some(filter) => Some(Box::new(rewrite_outer_expr(
+                    *filter, group_by, aggregates, scope, depth,
+                )?)),
+                None => None,
+            };
             Ok(LogicalExpr::Function {
                 name,
+                distinct,
                 args: rewritten,
+                filter,
+            })
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let operand = match operand {
+                Some(operand) => Some(Box::new(rewrite_outer_expr(
+                    *operand, group_by, aggregates, scope, depth,
+                )?)),
+                None => None,
+            };
+            let mut branches = Vec::with_capacity(when_then.len());
+            for (when, then) in when_then {
+                branches.push((
+                    rewrite_outer_expr(when, group_by, aggregates, scope, depth)?,
+                    rewrite_outer_expr(then, group_by, aggregates, scope, depth)?,
+                ));
+            }
+            let else_expr = match else_expr {
+                Some(else_expr) => Some(Box::new(rewrite_outer_expr(
+                    *else_expr, group_by, aggregates, scope, depth,
+                )?)),
+                None => None,
+            };
+            Ok(LogicalExpr::Case {
+                operand,
+                when_then: branches,
+                else_expr,
+            })
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            case_insensitive,
+        } => Ok(LogicalExpr::Like {
+            expr: Box::new(rewrite_outer_expr(
+                *expr, group_by, aggregates, scope, depth,
+            )?),
+            pattern: Box::new(rewrite_outer_expr(
+                *pattern, group_by, aggregates, scope, depth,
+            )?),
+            escape: match escape {
+                Some(escape) => Some(Box::new(rewrite_outer_expr(
+                    *escape, group_by, aggregates, scope, depth,
+                )?)),
+                None => None,
+            },
+            negated,
+            case_insensitive,
+        }),
+        LogicalExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(LogicalExpr::Between {
+            expr: Box::new(rewrite_outer_expr(
+                *expr, group_by, aggregates, scope, depth,
+            )?),
+            low: Box::new(rewrite_outer_expr(
+                *low, group_by, aggregates, scope, depth,
+            )?),
+            high: Box::new(rewrite_outer_expr(
+                *high, group_by, aggregates, scope, depth,
+            )?),
+            negated,
+        }),
+        LogicalExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let mut rewritten = Vec::with_capacity(list.len());
+            for item in list {
+                rewritten.push(rewrite_outer_expr(
+                    item, group_by, aggregates, scope, depth,
+                )?);
+            }
+            Ok(LogicalExpr::InList {
+                expr: Box::new(rewrite_outer_expr(
+                    *expr, group_by, aggregates, scope, depth,
+                )?),
+                list: rewritten,
+                negated,
             })
         }
         other => Ok(other),

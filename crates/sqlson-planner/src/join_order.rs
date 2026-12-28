@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use sqlson_parser::{BinaryOp, JoinType, Literal, UnaryOp};
+use sqlson_parser::{BinaryOp, JoinType, Literal, SetOperator, UnaryOp};
 use sqlson_types::{Catalog, Error, Result, Schema};
 
 use crate::logical::{LogicalExpr, LogicalPlan, Side, collect_columns, side_use, split_conjuncts};
@@ -106,9 +106,25 @@ pub(crate) fn optimize(plan: LogicalPlan, catalog: &dyn Catalog) -> Result<Logic
         LogicalPlan::Distinct { input } => Ok(LogicalPlan::Distinct {
             input: Box::new(optimize(*input, catalog)?),
         }),
-        LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => Ok(LogicalPlan::Limit {
             input: Box::new(optimize(*input, catalog)?),
             limit,
+            offset,
+        }),
+        LogicalPlan::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => Ok(LogicalPlan::SetOp {
+            op,
+            all,
+            left: Box::new(optimize(*left, catalog)?),
+            right: Box::new(optimize(*right, catalog)?),
         }),
         LogicalPlan::SubqueryAlias {
             input,
@@ -489,7 +505,29 @@ fn estimate_plan(node: &LogicalPlan, catalog: &dyn Catalog) -> f64 {
         LogicalPlan::Sort { input, .. } | LogicalPlan::Distinct { input } => {
             estimate_plan(input, catalog)
         }
-        LogicalPlan::Limit { input, limit } => estimate_plan(input, catalog).min(*limit as f64),
+        LogicalPlan::EmptyRelation => 1.0,
+        LogicalPlan::SetOp {
+            op, left, right, ..
+        } => {
+            let left_rows = estimate_plan(left, catalog);
+            let right_rows = estimate_plan(right, catalog);
+            match op {
+                SetOperator::Union => clamp_estimate(left_rows + right_rows),
+                SetOperator::Intersect => clamp_estimate(left_rows.min(right_rows)),
+                SetOperator::Except => left_rows,
+            }
+        }
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            let rows = (estimate_plan(input, catalog) - *offset as f64).max(0.0);
+            match limit {
+                Some(limit) => rows.min(*limit as f64),
+                None => rows,
+            }
+        }
     }
 }
 

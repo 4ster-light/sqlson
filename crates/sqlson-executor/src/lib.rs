@@ -268,7 +268,8 @@ mod tests {
         let schema = Arc::clone(plan.schema());
         PhysicalPlan::Limit {
             input: Box::new(plan),
-            limit,
+            limit: Some(limit),
+            offset: 0,
             schema,
         }
     }

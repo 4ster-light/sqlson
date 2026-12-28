@@ -10,6 +10,23 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Everyday SQL expressions and clauses: searched and simple `CASE ... WHEN ... THEN ... [ELSE ...] END`
+  with short-circuit branch evaluation, `[NOT] LIKE` / `[NOT] ILIKE` with
+  optional contextual `ESCAPE`, `[NOT] BETWEEN ... AND ...`, `[NOT] IN (value, ...)`
+  value lists with SQL three-valued null semantics, `OFFSET` (in either
+  `LIMIT ... OFFSET ...` or `OFFSET ... LIMIT ...` order), and `FROM`-less
+  `SELECT` queries backed by `EmptyRelation` and zero-column `Batch` row counts.
+- Scalar string and null helper functions: `substr`/`substring`, `trim`,
+  `ltrim`, `rtrim`, `concat`, `replace`, and `nullif`.
+- Set operations: `UNION [ALL]`, `INTERSECT [ALL]`, and `EXCEPT [ALL]` with
+  standard precedence (`INTERSECT` tighter than `UNION`/`EXCEPT`), parenthesized
+  branches, pairwise numeric type promotion, and outer `ORDER BY`, `LIMIT`, and
+  `OFFSET`.
+- Aggregate modifiers: `DISTINCT` (including `COUNT(DISTINCT expr)`) and
+  contextual `FILTER (WHERE predicate)` with projection-pruning preservation.
+- End-to-end integration tests in `tests/expressions_and_sets.rs` covering all
+  Milestone 0.8 features and parallel-vs-serial parity.
+
 - Parallel morsel-driven execution, enabled by default (one worker per
   available CPU) and configurable with `Engine::with_workers`,
   `Snapshot::execution_config` and `ExecutionConfig`: a shared worker pool

@@ -6,12 +6,13 @@
 //! a task through [`BatchTaskStream`]. The two paths therefore cannot drift
 //! apart, and differ only in which thread evaluates a batch.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sqlson_planner::ScalarExpr;
+use sqlson_planner::{ScalarExpr, SetOperator};
 use sqlson_types::{
-    Array, Batch, BatchStream, Error, Key, Result, Schema, SelectionVector, StringDictionary, Value,
+    Array, ArrayBuilder, Batch, BatchStream, DataType, Error, Key, Result, Schema, SelectionVector,
+    StringDictionary, Value,
 };
 
 use crate::EvalContext;
@@ -259,7 +260,7 @@ fn exhausted_stream() -> Box<dyn BatchStream> {
     Box::new(std::iter::empty())
 }
 
-/// Truncates the input after a number of rows.
+/// Skips `offset` leading rows and truncates the input after `limit` rows.
 ///
 /// Once the limit is satisfied, or the input fails, the upstream stream is
 /// dropped. A parallel upstream cancels its outstanding work at that moment,
@@ -267,13 +268,15 @@ fn exhausted_stream() -> Box<dyn BatchStream> {
 /// that only a skipped row would have raised never surfaces.
 pub(crate) struct LimitStream {
     input: Box<dyn BatchStream>,
-    remaining: usize,
+    skip: usize,
+    remaining: Option<usize>,
 }
 
 impl LimitStream {
-    pub(crate) fn new(input: Box<dyn BatchStream>, limit: usize) -> Self {
+    pub(crate) fn new(input: Box<dyn BatchStream>, limit: Option<usize>, offset: usize) -> Self {
         Self {
             input,
+            skip: offset,
             remaining: limit,
         }
     }
@@ -287,31 +290,460 @@ impl Iterator for LimitStream {
     type Item = Result<Batch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
+        if self.remaining == Some(0) {
             self.release();
             return None;
         }
-        let batch = match self.input.next() {
-            None => {
-                self.release();
-                return None;
+        loop {
+            let batch = match self.input.next() {
+                None => {
+                    self.release();
+                    return None;
+                }
+                Some(Err(error)) => {
+                    self.release();
+                    return Some(Err(error));
+                }
+                Some(Ok(batch)) => batch,
+            };
+            let rows = batch.num_rows();
+            if rows == 0 {
+                continue;
             }
-            Some(Err(error)) => {
-                self.release();
-                return Some(Err(error));
+            if self.skip >= rows {
+                self.skip -= rows;
+                continue;
             }
-            Some(Ok(batch)) => batch,
-        };
-        if batch.num_rows() < self.remaining {
-            self.remaining -= batch.num_rows();
-            return Some(Ok(batch));
+            let start = self.skip;
+            self.skip = 0;
+            let available = rows - start;
+            if let Some(remaining) = self.remaining {
+                if available >= remaining {
+                    // This batch satisfies the limit: nothing upstream can be
+                    // observed any more, so release the producer first.
+                    let selection = SelectionVector::from_range(start, start + remaining);
+                    self.remaining = Some(0);
+                    self.release();
+                    return Some(batch.take_selection(&selection));
+                }
+                self.remaining = Some(remaining - available);
+            }
+            if start == 0 {
+                return Some(Ok(batch));
+            }
+            let selection = SelectionVector::from_range(start, rows);
+            return Some(batch.take_selection(&selection));
         }
-        // This batch satisfies the limit: nothing upstream can be observed
-        // any more, so release the producer before handing the rows over.
-        let selection = SelectionVector::from_range(0, self.remaining);
-        self.remaining = 0;
-        self.release();
-        Some(batch.take_selection(&selection))
+    }
+}
+
+/// Emits one zero-column batch representing a single logical row.
+pub(crate) struct EmptyRelationStream {
+    emitted: bool,
+}
+
+impl EmptyRelationStream {
+    pub(crate) fn new() -> Self {
+        Self { emitted: false }
+    }
+}
+
+impl Iterator for EmptyRelationStream {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.emitted {
+            return None;
+        }
+        self.emitted = true;
+        Some(Ok(Batch::empty_columns(1)))
+    }
+}
+
+enum SetOpState {
+    UnionAll {
+        left: Box<dyn BatchStream>,
+        right: Box<dyn BatchStream>,
+        left_done: bool,
+    },
+    UnionDistinct {
+        left: Box<dyn BatchStream>,
+        right: Box<dyn BatchStream>,
+        left_done: bool,
+        seen: HashSet<Vec<Key>>,
+    },
+    IntersectDistinct {
+        left: Box<dyn BatchStream>,
+        right_keys: HashSet<Vec<Key>>,
+    },
+    IntersectAll {
+        left: Box<dyn BatchStream>,
+        right_counts: HashMap<Vec<Key>, usize>,
+    },
+    ExceptDistinct {
+        left: Box<dyn BatchStream>,
+        right_keys: HashSet<Vec<Key>>,
+    },
+    ExceptAll {
+        left: Box<dyn BatchStream>,
+        right_counts: HashMap<Vec<Key>, usize>,
+    },
+    Done,
+}
+
+/// Combines two streams according to SQL `UNION`, `INTERSECT`, or `EXCEPT`
+/// semantics, widening branch columns to the unified output schema.
+pub(crate) struct SetOpStream {
+    state: SetOpState,
+    schema: Arc<Schema>,
+}
+
+impl SetOpStream {
+    pub(crate) fn new(
+        op: SetOperator,
+        all: bool,
+        left: Box<dyn BatchStream>,
+        right: Box<dyn BatchStream>,
+        schema: Arc<Schema>,
+    ) -> Result<Self> {
+        let state = match (op, all) {
+            (SetOperator::Union, true) => SetOpState::UnionAll {
+                left,
+                right,
+                left_done: false,
+            },
+            (SetOperator::Union, false) => SetOpState::UnionDistinct {
+                left,
+                right,
+                left_done: false,
+                seen: HashSet::new(),
+            },
+            (SetOperator::Intersect, false) => SetOpState::IntersectDistinct {
+                left,
+                right_keys: collect_key_set(right, &schema)?,
+            },
+            (SetOperator::Intersect, true) => SetOpState::IntersectAll {
+                left,
+                right_counts: collect_key_counts(right, &schema)?,
+            },
+            (SetOperator::Except, false) => SetOpState::ExceptDistinct {
+                left,
+                right_keys: collect_key_set(right, &schema)?,
+            },
+            (SetOperator::Except, true) => SetOpState::ExceptAll {
+                left,
+                right_counts: collect_key_counts(right, &schema)?,
+            },
+        };
+        Ok(Self { state, schema })
+    }
+}
+
+fn coerce_batch_to_schema(batch: Batch, schema: &Arc<Schema>) -> Result<Batch> {
+    if batch.num_columns() != schema.len() {
+        return Err(Error::Internal(format!(
+            "set operation branch produced {} columns, expected {}",
+            batch.num_columns(),
+            schema.len()
+        )));
+    }
+    let rows = batch.num_rows();
+    let mut columns = Vec::with_capacity(schema.len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        let source = batch.column(index)?;
+        if source.data_type() == field.data_type || source.data_type() == DataType::Null {
+            columns.push(source.clone());
+        } else {
+            let mut builder = ArrayBuilder::with_capacity(field.data_type, rows);
+            builder.append_array(source)?;
+            columns.push(builder.finish());
+        }
+    }
+    Batch::try_new(Arc::clone(schema), columns)
+}
+
+fn batch_row_key(batch: &Batch, row: usize) -> Result<Vec<Key>> {
+    let mut key = Vec::with_capacity(batch.num_columns());
+    for col in 0..batch.num_columns() {
+        key.push(batch.column(col)?.value_ref(row).to_key());
+    }
+    Ok(key)
+}
+
+fn collect_key_set(
+    stream: Box<dyn BatchStream>,
+    schema: &Arc<Schema>,
+) -> Result<HashSet<Vec<Key>>> {
+    let mut keys = HashSet::new();
+    for batch in stream {
+        let batch = coerce_batch_to_schema(batch?, schema)?;
+        for row in 0..batch.num_rows() {
+            keys.insert(batch_row_key(&batch, row)?);
+        }
+    }
+    Ok(keys)
+}
+
+fn collect_key_counts(
+    stream: Box<dyn BatchStream>,
+    schema: &Arc<Schema>,
+) -> Result<HashMap<Vec<Key>, usize>> {
+    let mut counts = HashMap::new();
+    for batch in stream {
+        let batch = coerce_batch_to_schema(batch?, schema)?;
+        for row in 0..batch.num_rows() {
+            let key = batch_row_key(&batch, row)?;
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
+}
+
+fn next_union_batch(
+    left: &mut Box<dyn BatchStream>,
+    right: &mut Box<dyn BatchStream>,
+    left_done: &mut bool,
+) -> Option<Result<Batch>> {
+    loop {
+        let next = if *left_done {
+            right.next()
+        } else {
+            left.next()
+        };
+        match next {
+            Some(item) => return Some(item),
+            None if !*left_done => *left_done = true,
+            None => return None,
+        }
+    }
+}
+
+impl Iterator for SetOpStream {
+    type Item = Result<Batch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match &mut self.state {
+                SetOpState::Done => return None,
+                SetOpState::UnionAll {
+                    left,
+                    right,
+                    left_done,
+                } => match next_union_batch(left, right, left_done) {
+                    None => {
+                        self.state = SetOpState::Done;
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        self.state = SetOpState::Done;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        return Some(coerce_batch_to_schema(batch, &self.schema));
+                    }
+                },
+                SetOpState::UnionDistinct {
+                    left,
+                    right,
+                    left_done,
+                    seen,
+                } => match next_union_batch(left, right, left_done) {
+                    None => {
+                        self.state = SetOpState::Done;
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        self.state = SetOpState::Done;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        let batch = match coerce_batch_to_schema(batch, &self.schema) {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                self.state = SetOpState::Done;
+                                return Some(Err(error));
+                            }
+                        };
+                        let mut selection = SelectionVector::with_capacity(batch.num_rows());
+                        for row in 0..batch.num_rows() {
+                            match batch_row_key(&batch, row) {
+                                Ok(key) => {
+                                    if seen.insert(key) {
+                                        selection.push(row);
+                                    }
+                                }
+                                Err(error) => {
+                                    self.state = SetOpState::Done;
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        return Some(batch.take_selection(&selection));
+                    }
+                },
+                SetOpState::IntersectDistinct { left, right_keys } => match left.next() {
+                    None => {
+                        self.state = SetOpState::Done;
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        self.state = SetOpState::Done;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        let batch = match coerce_batch_to_schema(batch, &self.schema) {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                self.state = SetOpState::Done;
+                                return Some(Err(error));
+                            }
+                        };
+                        let mut selection = SelectionVector::with_capacity(batch.num_rows());
+                        for row in 0..batch.num_rows() {
+                            match batch_row_key(&batch, row) {
+                                Ok(key) => {
+                                    if right_keys.remove(&key) {
+                                        selection.push(row);
+                                    }
+                                }
+                                Err(error) => {
+                                    self.state = SetOpState::Done;
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        return Some(batch.take_selection(&selection));
+                    }
+                },
+                SetOpState::IntersectAll { left, right_counts } => match left.next() {
+                    None => {
+                        self.state = SetOpState::Done;
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        self.state = SetOpState::Done;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        let batch = match coerce_batch_to_schema(batch, &self.schema) {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                self.state = SetOpState::Done;
+                                return Some(Err(error));
+                            }
+                        };
+                        let mut selection = SelectionVector::with_capacity(batch.num_rows());
+                        for row in 0..batch.num_rows() {
+                            match batch_row_key(&batch, row) {
+                                Ok(key) => {
+                                    if let Some(count) = right_counts.get_mut(&key) {
+                                        if *count > 0 {
+                                            *count -= 1;
+                                            selection.push(row);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    self.state = SetOpState::Done;
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        return Some(batch.take_selection(&selection));
+                    }
+                },
+                SetOpState::ExceptDistinct { left, right_keys } => match left.next() {
+                    None => {
+                        self.state = SetOpState::Done;
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        self.state = SetOpState::Done;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        let batch = match coerce_batch_to_schema(batch, &self.schema) {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                self.state = SetOpState::Done;
+                                return Some(Err(error));
+                            }
+                        };
+                        let mut selection = SelectionVector::with_capacity(batch.num_rows());
+                        for row in 0..batch.num_rows() {
+                            match batch_row_key(&batch, row) {
+                                Ok(key) => {
+                                    if right_keys.insert(key) {
+                                        selection.push(row);
+                                    }
+                                }
+                                Err(error) => {
+                                    self.state = SetOpState::Done;
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        return Some(batch.take_selection(&selection));
+                    }
+                },
+                SetOpState::ExceptAll { left, right_counts } => match left.next() {
+                    None => {
+                        self.state = SetOpState::Done;
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        self.state = SetOpState::Done;
+                        return Some(Err(error));
+                    }
+                    Some(Ok(batch)) => {
+                        let batch = match coerce_batch_to_schema(batch, &self.schema) {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                self.state = SetOpState::Done;
+                                return Some(Err(error));
+                            }
+                        };
+                        let mut selection = SelectionVector::with_capacity(batch.num_rows());
+                        for row in 0..batch.num_rows() {
+                            match batch_row_key(&batch, row) {
+                                Ok(key) => {
+                                    if let Some(count) = right_counts.get_mut(&key) {
+                                        if *count > 0 {
+                                            *count -= 1;
+                                            continue;
+                                        }
+                                    }
+                                    selection.push(row);
+                                }
+                                Err(error) => {
+                                    self.state = SetOpState::Done;
+                                    return Some(Err(error));
+                                }
+                            }
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        return Some(batch.take_selection(&selection));
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -618,18 +1050,18 @@ mod tests {
     #[test]
     fn limit_releases_its_upstream_once_satisfied_or_failed() {
         let input = stream(id_batches(3, 4));
-        let mut limit = LimitStream::new(input, 5);
+        let mut limit = LimitStream::new(input, Some(5), 0);
         assert_eq!(limit.next().unwrap().unwrap().num_rows(), 4);
         assert_eq!(limit.next().unwrap().unwrap().num_rows(), 1);
         assert!(limit.next().is_none());
-        assert_eq!(limit.remaining, 0);
+        assert_eq!(limit.remaining, Some(0));
 
-        let mut exact = LimitStream::new(stream(id_batches(3, 4)), 8);
+        let mut exact = LimitStream::new(stream(id_batches(3, 4)), Some(8), 0);
         assert_eq!(exact.next().unwrap().unwrap().num_rows(), 4);
         assert_eq!(exact.next().unwrap().unwrap().num_rows(), 4);
         // The limit was met by whole batches; the producer must already be
         // released even though the consumer has not asked for another batch.
-        assert_eq!(exact.remaining, 0);
+        assert_eq!(exact.remaining, Some(0));
         assert!(exact.next().is_none());
     }
 

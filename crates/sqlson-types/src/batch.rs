@@ -424,6 +424,7 @@ impl ArrayBuilder {
 pub struct Batch {
     schema: Arc<Schema>,
     columns: Vec<Array>,
+    num_rows: usize,
 }
 
 impl Batch {
@@ -459,7 +460,11 @@ impl Batch {
                 }
             }
         }
-        Ok(Self { schema, columns })
+        Ok(Self {
+            schema,
+            columns,
+            num_rows: row_count.unwrap_or(0),
+        })
     }
 
     /// An empty batch with the given schema.
@@ -469,7 +474,24 @@ impl Batch {
             .iter()
             .map(|field| ArrayBuilder::new(field.data_type).finish())
             .collect();
-        Self { schema, columns }
+        Self {
+            schema,
+            columns,
+            num_rows: 0,
+        }
+    }
+
+    /// A zero-column batch carrying `num_rows` logical rows.
+    ///
+    /// Used for `FROM`-less queries such as `SELECT 1 + 1`, where expressions
+    /// evaluate over an empty input schema while still producing rows.
+    #[must_use]
+    pub fn empty_columns(num_rows: usize) -> Self {
+        Self {
+            schema: Arc::new(Schema::empty()),
+            columns: Vec::new(),
+            num_rows,
+        }
     }
 
     /// Schema of the batch.
@@ -481,7 +503,7 @@ impl Batch {
     /// Number of rows.
     #[must_use]
     pub fn num_rows(&self) -> usize {
-        self.columns.first().map_or(0, Array::len)
+        self.num_rows
     }
 
     /// Number of columns.
@@ -519,6 +541,9 @@ impl Batch {
 
     /// Gathers selected rows into a new compact batch.
     pub fn gather(&self, indices: &[usize]) -> Result<Self> {
+        if self.columns.is_empty() {
+            return Ok(Self::empty_columns(indices.len()));
+        }
         let mut columns = Vec::with_capacity(self.columns.len());
         for column in &self.columns {
             columns.push(column.take(indices));
@@ -744,5 +769,17 @@ mod tests {
                 Some(Decimal::parse("2.5").unwrap()),
             ])
         );
+    }
+
+    #[test]
+    fn empty_columns_preserves_row_count() {
+        let batch = Batch::empty_columns(1);
+        assert_eq!(batch.num_columns(), 0);
+        assert_eq!(batch.num_rows(), 1);
+        assert!(!batch.is_empty());
+
+        let gathered = Batch::empty_columns(3).gather(&[0, 2]).unwrap();
+        assert_eq!(gathered.num_columns(), 0);
+        assert_eq!(gathered.num_rows(), 2);
     }
 }

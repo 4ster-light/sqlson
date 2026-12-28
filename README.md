@@ -201,23 +201,30 @@ println!("{:?}", rows.rows().next());
 
 Supported:
 
-- `SELECT [DISTINCT]` expressions, aliases and `*`
+- `SELECT [DISTINCT]` expressions, aliases, `*` and `FROM`-less `SELECT`
 - `WITH` common table expressions, single or multiple in definition order,
   with optional explicit column lists; later CTEs can reference earlier ones
 - `FROM` tables and derived tables `(SELECT ...) [AS] alias [(columns)]` with
   `INNER`, `LEFT`, `RIGHT` or `FULL JOIN`
+- Set operations: `UNION [ALL]`, `INTERSECT [ALL]` and `EXCEPT [ALL]`
+  (`INTERSECT` binds tighter than `UNION`/`EXCEPT`, parenthesized branches
+  supported)
 - Expression subqueries: scalar `(SELECT ...)`, `[NOT] IN (SELECT ...)` and
   `[NOT] EXISTS (SELECT ...)`, including correlated references to enclosing
   query scopes and nested correlation
 - `ON` conditions mixing equality keys with any other predicates
-- `WHERE` and `HAVING` with `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`
+- `WHERE` and `HAVING` with `AND`, `OR`, `NOT`, comparisons, `IS [NOT] NULL`,
+  `[NOT] BETWEEN`, `[NOT] IN (value, ...)`, `[NOT] LIKE`/`ILIKE` (with
+  optional `ESCAPE`), searched/simple `CASE ... WHEN ... THEN ... [ELSE ...] END`
   and arithmetic
-- `GROUP BY` with `count`, `sum`, `avg`, `min`, `max`
+- `GROUP BY` with `count`, `sum`, `avg`, `min`, `max`, aggregate `DISTINCT`
+  (e.g. `count(DISTINCT expr)`) and `FILTER (WHERE ...)`
 - `ORDER BY` output columns, output aliases, one-based ordinals or any
   expression over the query inputs, `ASC`/`DESC`
-- `LIMIT`
+- `LIMIT` and `OFFSET`
 - `CAST` and the scalar functions `lower`, `upper`, `length`, `abs`, `round`,
-  `floor`, `ceil`, `coalesce`
+  `floor`, `ceil`, `coalesce`, `substr`/`substring`, `trim`, `ltrim`, `rtrim`,
+  `concat`, `replace`, `nullif`
 - Exact `decimal` values with decimal literals, `CAST(... AS decimal)`,
   arithmetic, comparisons, aggregate functions and `ORDER BY`
 - `CREATE TABLE [IF NOT EXISTS] name AS SELECT ...` and
@@ -232,13 +239,12 @@ Supported:
 `COPY` supports `WITH (FORMAT CSV, DELIMITER 'x', HEADER true|false)`; CSV is
 the only supported format and the delimiter must be a single ASCII character.
 
-Not implemented: `WITH RECURSIVE`, `UNION`, `UPDATE`, `DELETE`, `ALTER TABLE`,
-multi-statement transactions, `IN` value lists (`IN` takes a subquery), and
-correlated derived tables/`LATERAL` (derived table and CTE bodies can use
-visible CTEs but cannot reference outer query columns). These are rejected with
-a clear message. Scalar and `IN` subqueries must return one column, and a
-scalar subquery returns `NULL` for zero rows and raises an error for more than
-one row.
+Not implemented: `WITH RECURSIVE`, `UPDATE`, `DELETE`, `ALTER TABLE`,
+multi-statement transactions, and correlated derived tables/`LATERAL` (derived
+table and CTE bodies can use visible CTEs but cannot reference outer query
+columns). These are rejected with a clear message. Scalar and `IN` subqueries
+must return one column, and a scalar subquery returns `NULL` for zero rows and
+raises an error for more than one row.
 
 ## Write mode and snapshots
 
@@ -576,14 +582,10 @@ and writing results to files).
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
-1. Everyday SQL expressions, set operations and richer aggregates: `CASE WHEN`,
-   `LIKE`/`ILIKE`, `BETWEEN`, `IN` value lists, `OFFSET`, `FROM`-less `SELECT`,
-   string/null helpers (`substr`, `trim`, `concat`, `replace`, `nullif`),
-   `UNION`/`INTERSECT`/`EXCEPT`, `COUNT(DISTINCT ...)` and aggregate `FILTER`.
-2. Temporal types: zero-dependency `DATE` and naive/UTC `TIMESTAMP` with
+1. Temporal types: zero-dependency `DATE` and naive/UTC `TIMESTAMP` with
    ISO-8601 CSV inference, literals, casts, comparisons, `date_trunc`/`extract`
    and write-mode persistence.
-3. Parquet parity, unified directory catalog and CLI file ergonomics: Parquet
+2. Parquet parity, unified directory catalog and CLI file ergonomics: Parquet
    `DECIMAL`/`DATE`/`TIMESTAMP` mapping, row-group statistics and predicate/limit
    pruning, multi-file Parquet directories, `COPY` Parquet import/export, a
    composite `DirectoryCatalog` in `Engine::open` for mixed CSV+Parquet

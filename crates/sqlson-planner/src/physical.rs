@@ -3,22 +3,29 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sqlson_parser::{BinaryOp, CastTarget, ColumnRef, JoinType, SortDirection};
+use sqlson_parser::{BinaryOp, CastTarget, ColumnRef, JoinType, SetOperator, SortDirection};
 use sqlson_types::{Catalog, DataType, Error, Field, Result, Schema};
 
 use crate::expr::{
     AggregateFunction, ScalarExpr, comparable, literal_to_value, require_boolean_type,
-    require_numeric_type, validate_binary_types, validate_cast,
+    require_numeric_type, require_text, validate_between_types, validate_binary_types,
+    validate_case_types, validate_cast, validate_in_list_types,
 };
-use crate::logical::{LogicalExpr, LogicalPlan, OrderKey, aliased_schema, scan_schema};
+use crate::logical::{
+    LogicalExpr, LogicalPlan, OrderKey, aliased_schema, scan_schema, set_op_schema,
+};
 
 /// One aggregate computed by a [`PhysicalPlan::HashAggregate`] node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggregateSpec {
     /// Aggregate function.
     pub function: AggregateFunction,
+    /// True when `DISTINCT` modifies this aggregate call.
+    pub distinct: bool,
     /// Bound argument expression, absent for `count(*)`.
     pub argument: Option<ScalarExpr>,
+    /// Optional bound `FILTER (WHERE predicate)` expression.
+    pub filter: Option<ScalarExpr>,
     /// Type of the produced value.
     pub data_type: DataType,
 }
@@ -27,9 +34,14 @@ impl AggregateSpec {
     /// Rendered form such as `sum(amount)`.
     #[must_use]
     pub fn label(&self) -> String {
-        match &self.argument {
-            Some(argument) => format!("{}({argument})", self.function.as_str()),
+        let distinct = if self.distinct { "DISTINCT " } else { "" };
+        let base = match &self.argument {
+            Some(argument) => format!("{}({distinct}{argument})", self.function.as_str()),
             None => format!("{}(*)", self.function.as_str()),
+        };
+        match &self.filter {
+            Some(filter) => format!("{base} FILTER (WHERE {filter})"),
+            None => base,
         }
     }
 }
@@ -46,6 +58,24 @@ pub struct PhysicalSortKey {
 /// A node of the executable plan.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalPlan {
+    /// Single-row, zero-column relation for `FROM`-less queries.
+    EmptyRelation {
+        /// Always [`Schema::empty`].
+        schema: Arc<Schema>,
+    },
+    /// Set operation (`UNION`, `INTERSECT`, `EXCEPT`).
+    SetOp {
+        /// Operator kind.
+        op: SetOperator,
+        /// True when duplicate multiplicity is preserved (`ALL`).
+        all: bool,
+        /// Left input.
+        left: Box<PhysicalPlan>,
+        /// Right input.
+        right: Box<PhysicalPlan>,
+        /// Unified output schema.
+        schema: Arc<Schema>,
+    },
     /// Read a table through the catalog, decoding only `projection`.
     Scan {
         /// Table name.
@@ -136,12 +166,14 @@ pub enum PhysicalPlan {
         /// Output schema, identical to the input.
         schema: Arc<Schema>,
     },
-    /// Truncate the input after `limit` rows.
+    /// Skip `offset` rows and truncate the input after `limit` rows.
     Limit {
         /// Input plan.
         input: Box<PhysicalPlan>,
-        /// Maximum row count.
-        limit: usize,
+        /// Maximum row count, or `None` when only `OFFSET` was specified.
+        limit: Option<usize>,
+        /// Number of leading rows to skip.
+        offset: usize,
         /// Output schema, identical to the input.
         schema: Arc<Schema>,
     },
@@ -152,7 +184,9 @@ impl PhysicalPlan {
     #[must_use]
     pub fn schema(&self) -> &Arc<Schema> {
         match self {
-            Self::Scan { schema, .. }
+            Self::EmptyRelation { schema }
+            | Self::SetOp { schema, .. }
+            | Self::Scan { schema, .. }
             | Self::SubqueryAlias { schema, .. }
             | Self::Filter { schema, .. }
             | Self::Project { schema, .. }
@@ -168,6 +202,8 @@ impl PhysicalPlan {
     #[must_use]
     pub fn node_name(&self) -> &'static str {
         match self {
+            Self::EmptyRelation { .. } => "EmptyRelation",
+            Self::SetOp { op, .. } => op.as_str(),
             Self::Scan { .. } => "Scan",
             Self::SubqueryAlias { .. } => "SubqueryAlias",
             Self::Filter { .. } => "Filter",
@@ -184,7 +220,7 @@ impl PhysicalPlan {
     #[must_use]
     pub fn children(&self) -> Vec<&PhysicalPlan> {
         match self {
-            Self::Scan { .. } => Vec::new(),
+            Self::EmptyRelation { .. } | Self::Scan { .. } => Vec::new(),
             Self::SubqueryAlias { input, .. }
             | Self::Filter { input, .. }
             | Self::Project { input, .. }
@@ -192,7 +228,9 @@ impl PhysicalPlan {
             | Self::Sort { input, .. }
             | Self::Distinct { input, .. }
             | Self::Limit { input, .. } => vec![input],
-            Self::HashJoin { left, right, .. } => vec![left, right],
+            Self::HashJoin { left, right, .. } | Self::SetOp { left, right, .. } => {
+                vec![left, right]
+            }
         }
     }
 }
@@ -207,6 +245,13 @@ impl PhysicalPlan {
     fn fmt_node(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         let indent = "  ".repeat(depth);
         match self {
+            Self::EmptyRelation { .. } => writeln!(f, "{indent}EmptyRelation")?,
+            Self::SetOp { op, all, .. } => writeln!(
+                f,
+                "{indent}{}{}",
+                op.as_str(),
+                if *all { " ALL" } else { "" }
+            )?,
             Self::Scan {
                 table,
                 projection,
@@ -286,7 +331,14 @@ impl PhysicalPlan {
                 writeln!(f, "{indent}Sort [{keys}]")?;
             }
             Self::Distinct { .. } => writeln!(f, "{indent}Distinct")?,
-            Self::Limit { limit, .. } => writeln!(f, "{indent}Limit {limit}")?,
+            Self::Limit { limit, offset, .. } => {
+                let limit_text = limit.map_or_else(|| "ALL".to_string(), |value| value.to_string());
+                if *offset > 0 {
+                    writeln!(f, "{indent}Limit {limit_text} OFFSET {offset}")?;
+                } else {
+                    writeln!(f, "{indent}Limit {limit_text}")?;
+                }
+            }
         }
         for child in self.children() {
             child.fmt_node(f, depth + 1)?;
@@ -449,10 +501,27 @@ fn bind_expr(
                 target: *target,
             })
         }
-        LogicalExpr::Function { name, args } => {
+        LogicalExpr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        } => {
             if crate::expr::is_aggregate_name(name) {
                 return Err(Error::semantic(format!(
                     "aggregate function '{}' is not allowed in this position",
+                    name.to_ascii_lowercase()
+                )));
+            }
+            if *distinct {
+                return Err(Error::semantic(format!(
+                    "DISTINCT is only supported for aggregate functions, not '{}'",
+                    name.to_ascii_lowercase()
+                )));
+            }
+            if filter.is_some() {
+                return Err(Error::semantic(format!(
+                    "FILTER is only supported for aggregate functions, not '{}'",
                     name.to_ascii_lowercase()
                 )));
             }
@@ -472,6 +541,101 @@ fn bind_expr(
             Ok(ScalarExpr::Function {
                 function,
                 args: bound,
+            })
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let bound_operand = match operand {
+                Some(operand) => Some(Box::new(bind_expr(operand, schema, binder)?)),
+                None => None,
+            };
+            let operand_type = bound_operand.as_deref().map(ScalarExpr::data_type);
+            let mut bound_branches = Vec::with_capacity(when_then.len());
+            let mut branch_types = Vec::with_capacity(when_then.len());
+            for (when, then) in when_then {
+                let bound_when = bind_expr(when, schema, binder)?;
+                let bound_then = bind_expr(then, schema, binder)?;
+                branch_types.push((bound_when.data_type(), bound_then.data_type()));
+                bound_branches.push((bound_when, bound_then));
+            }
+            let bound_else = match else_expr {
+                Some(else_expr) => Some(Box::new(bind_expr(else_expr, schema, binder)?)),
+                None => None,
+            };
+            let else_type = bound_else.as_deref().map(ScalarExpr::data_type);
+            let data_type = validate_case_types(operand_type, &branch_types, else_type)?;
+            Ok(ScalarExpr::Case {
+                operand: bound_operand,
+                when_then: bound_branches,
+                else_expr: bound_else,
+                data_type,
+            })
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            case_insensitive,
+        } => {
+            let expr = bind_expr(expr, schema, binder)?;
+            let pattern = bind_expr(pattern, schema, binder)?;
+            require_text(expr.data_type(), "LIKE")?;
+            require_text(pattern.data_type(), "LIKE pattern")?;
+            let escape = match escape {
+                Some(escape) => {
+                    let bound = bind_expr(escape, schema, binder)?;
+                    require_text(bound.data_type(), "LIKE ESCAPE")?;
+                    Some(Box::new(bound))
+                }
+                None => None,
+            };
+            Ok(ScalarExpr::Like {
+                expr: Box::new(expr),
+                pattern: Box::new(pattern),
+                escape,
+                negated: *negated,
+                case_insensitive: *case_insensitive,
+            })
+        }
+        LogicalExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let expr = bind_expr(expr, schema, binder)?;
+            let low = bind_expr(low, schema, binder)?;
+            let high = bind_expr(high, schema, binder)?;
+            validate_between_types(expr.data_type(), low.data_type(), high.data_type())?;
+            Ok(ScalarExpr::Between {
+                expr: Box::new(expr),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated: *negated,
+            })
+        }
+        LogicalExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let expr = bind_expr(expr, schema, binder)?;
+            let mut bound_list = Vec::with_capacity(list.len());
+            let mut item_types = Vec::with_capacity(list.len());
+            for item in list {
+                let bound = bind_expr(item, schema, binder)?;
+                item_types.push(bound.data_type());
+                bound_list.push(bound);
+            }
+            validate_in_list_types(expr.data_type(), &item_types)?;
+            Ok(ScalarExpr::InList {
+                expr: Box::new(expr),
+                list: bound_list,
+                negated: *negated,
             })
         }
         LogicalExpr::ScalarSubquery { plan, data_type } => {
@@ -549,6 +713,26 @@ fn plan_query(
 fn plan_node(node: &LogicalPlan, binder: &mut QueryBinder<'_>) -> Result<PhysicalPlan> {
     let catalog = binder.catalog;
     match node {
+        LogicalPlan::EmptyRelation => Ok(PhysicalPlan::EmptyRelation {
+            schema: Arc::new(Schema::empty()),
+        }),
+        LogicalPlan::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => {
+            let left = plan_node(left, binder)?;
+            let right = plan_node(right, binder)?;
+            let schema = set_op_schema(*op, left.schema(), right.schema())?;
+            Ok(PhysicalPlan::SetOp {
+                op: *op,
+                all: *all,
+                left: Box::new(left),
+                right: Box::new(right),
+                schema,
+            })
+        }
         LogicalPlan::Scan {
             table,
             alias,
@@ -644,11 +828,21 @@ fn plan_node(node: &LogicalPlan, binder: &mut QueryBinder<'_>) -> Result<Physica
                     }
                     None => (None, DataType::Null),
                 };
+                let filter = match &aggregate.filter {
+                    Some(filter) => {
+                        let bound = bind_expr(filter, &input_schema, binder)?;
+                        require_boolean_type(bound.data_type(), "FILTER")?;
+                        Some(bound)
+                    }
+                    None => None,
+                };
                 let data_type = aggregate.function.result_type(argument_type)?;
                 fields.push(Field::new(format!("__agg_{index}"), data_type, true));
                 specs.push(AggregateSpec {
                     function: aggregate.function,
+                    distinct: aggregate.distinct,
                     argument,
+                    filter,
                     data_type,
                 });
             }
@@ -759,12 +953,17 @@ fn plan_node(node: &LogicalPlan, binder: &mut QueryBinder<'_>) -> Result<Physica
                 schema,
             })
         }
-        LogicalPlan::Limit { input, limit } => {
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
             let input = plan_node(input, binder)?;
             let schema = Arc::clone(input.schema());
             Ok(PhysicalPlan::Limit {
                 input: Box::new(input),
                 limit: *limit,
+                offset: *offset,
                 schema,
             })
         }

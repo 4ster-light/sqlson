@@ -78,10 +78,27 @@ fn push_filters(node: LogicalPlan, catalog: &dyn Catalog) -> Result<LogicalPlan>
         LogicalPlan::Distinct { input } => Ok(LogicalPlan::Distinct {
             input: Box::new(push_filters(*input, catalog)?),
         }),
-        LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => Ok(LogicalPlan::Limit {
             input: Box::new(push_filters(*input, catalog)?),
             limit,
+            offset,
         }),
+        LogicalPlan::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => Ok(LogicalPlan::SetOp {
+            op,
+            all,
+            left: Box::new(push_filters(*left, catalog)?),
+            right: Box::new(push_filters(*right, catalog)?),
+        }),
+        empty @ LogicalPlan::EmptyRelation => Ok(empty),
         // The relation subplan is optimized independently during pruning.
         subquery @ LogicalPlan::SubqueryAlias { .. } => Ok(subquery),
         scan @ LogicalPlan::Scan { .. } => Ok(scan),
@@ -233,14 +250,93 @@ fn optimize_expr_subplans(expr: LogicalExpr, catalog: &dyn Catalog) -> Result<Lo
             expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
             target,
         }),
-        LogicalExpr::Function { name, args } => {
+        LogicalExpr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        } => {
             let mut rewritten = Vec::with_capacity(args.len());
             for arg in args {
                 rewritten.push(optimize_expr_subplans(arg, catalog)?);
             }
+            let filter = match filter {
+                Some(filter) => Some(Box::new(optimize_expr_subplans(*filter, catalog)?)),
+                None => None,
+            };
             Ok(LogicalExpr::Function {
                 name,
+                distinct,
                 args: rewritten,
+                filter,
+            })
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let operand = match operand {
+                Some(operand) => Some(Box::new(optimize_expr_subplans(*operand, catalog)?)),
+                None => None,
+            };
+            let mut branches = Vec::with_capacity(when_then.len());
+            for (when, then) in when_then {
+                branches.push((
+                    optimize_expr_subplans(when, catalog)?,
+                    optimize_expr_subplans(then, catalog)?,
+                ));
+            }
+            let else_expr = match else_expr {
+                Some(else_expr) => Some(Box::new(optimize_expr_subplans(*else_expr, catalog)?)),
+                None => None,
+            };
+            Ok(LogicalExpr::Case {
+                operand,
+                when_then: branches,
+                else_expr,
+            })
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            case_insensitive,
+        } => Ok(LogicalExpr::Like {
+            expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+            pattern: Box::new(optimize_expr_subplans(*pattern, catalog)?),
+            escape: match escape {
+                Some(escape) => Some(Box::new(optimize_expr_subplans(*escape, catalog)?)),
+                None => None,
+            },
+            negated,
+            case_insensitive,
+        }),
+        LogicalExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Ok(LogicalExpr::Between {
+            expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+            low: Box::new(optimize_expr_subplans(*low, catalog)?),
+            high: Box::new(optimize_expr_subplans(*high, catalog)?),
+            negated,
+        }),
+        LogicalExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let mut rewritten = Vec::with_capacity(list.len());
+            for item in list {
+                rewritten.push(optimize_expr_subplans(item, catalog)?);
+            }
+            Ok(LogicalExpr::InList {
+                expr: Box::new(optimize_expr_subplans(*expr, catalog)?),
+                list: rewritten,
+                negated,
             })
         }
         other => Ok(other),
@@ -355,9 +451,15 @@ fn prune(
                 if let Some(argument) = &argument {
                     child_required.extend(collect_column_ids(argument, &input_schema)?);
                 }
+                let filter = optimize_opt_expr(aggregate.filter, catalog)?;
+                if let Some(filter) = &filter {
+                    child_required.extend(collect_column_ids(filter, &input_schema)?);
+                }
                 optimized_aggregates.push(crate::logical::AggregateCall {
                     function: aggregate.function,
+                    distinct: aggregate.distinct,
                     argument,
+                    filter,
                 });
             }
             Ok(LogicalPlan::Aggregate {
@@ -459,9 +561,26 @@ fn prune(
         LogicalPlan::Distinct { input } => Ok(LogicalPlan::Distinct {
             input: Box::new(prune(*input, required, catalog)?),
         }),
-        LogicalPlan::Limit { input, limit } => Ok(LogicalPlan::Limit {
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => Ok(LogicalPlan::Limit {
             input: Box::new(prune(*input, required, catalog)?),
             limit,
+            offset,
         }),
+        LogicalPlan::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => Ok(LogicalPlan::SetOp {
+            op,
+            all,
+            left: Box::new(prune(*left, &BTreeSet::new(), catalog)?),
+            right: Box::new(prune(*right, &BTreeSet::new(), catalog)?),
+        }),
+        empty @ LogicalPlan::EmptyRelation => Ok(empty),
     }
 }

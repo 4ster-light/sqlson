@@ -428,15 +428,17 @@ fn copy_table_select(name: &str, columns: Option<&[String]>) -> Result<Select> {
         ctes: Vec::new(),
         distinct: false,
         projection,
-        from: TableRef::Table {
+        from: Some(TableRef::Table {
             name: name.to_string(),
             alias: None,
-        },
+        }),
         joins: Vec::new(),
         selection: None,
         group_by: Vec::new(),
         order_by: Vec::new(),
         having: None,
         limit: None,
+        offset: None,
+        set_op: None,
     })
 }

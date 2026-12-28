@@ -42,6 +42,32 @@ pub enum Keyword {
     Order,
     /// `LIMIT`
     Limit,
+    /// `OFFSET`
+    Offset,
+    /// `ALL`
+    All,
+    /// `BETWEEN`
+    Between,
+    /// `CASE`
+    Case,
+    /// `WHEN`
+    When,
+    /// `THEN`
+    Then,
+    /// `ELSE`
+    Else,
+    /// `END`
+    End,
+    /// `LIKE`
+    Like,
+    /// `ILIKE`
+    Ilike,
+    /// `UNION`
+    Union,
+    /// `INTERSECT`
+    Intersect,
+    /// `EXCEPT`
+    Except,
     /// `AS`
     As,
     /// `AND`
@@ -117,6 +143,19 @@ impl Keyword {
             "BY" => Self::By,
             "ORDER" => Self::Order,
             "LIMIT" => Self::Limit,
+            "OFFSET" => Self::Offset,
+            "ALL" => Self::All,
+            "BETWEEN" => Self::Between,
+            "CASE" => Self::Case,
+            "WHEN" => Self::When,
+            "THEN" => Self::Then,
+            "ELSE" => Self::Else,
+            "END" => Self::End,
+            "LIKE" => Self::Like,
+            "ILIKE" => Self::Ilike,
+            "UNION" => Self::Union,
+            "INTERSECT" => Self::Intersect,
+            "EXCEPT" => Self::Except,
             "AS" => Self::As,
             "AND" => Self::And,
             "OR" => Self::Or,
@@ -166,6 +205,19 @@ impl Keyword {
             Self::By => "BY",
             Self::Order => "ORDER",
             Self::Limit => "LIMIT",
+            Self::Offset => "OFFSET",
+            Self::All => "ALL",
+            Self::Between => "BETWEEN",
+            Self::Case => "CASE",
+            Self::When => "WHEN",
+            Self::Then => "THEN",
+            Self::Else => "ELSE",
+            Self::End => "END",
+            Self::Like => "LIKE",
+            Self::Ilike => "ILIKE",
+            Self::Union => "UNION",
+            Self::Intersect => "INTERSECT",
+            Self::Except => "EXCEPT",
             Self::As => "AS",
             Self::And => "AND",
             Self::Or => "OR",
@@ -620,5 +672,38 @@ mod tests {
     fn skips_comments() {
         let tokens = tokenize("SELECT /* a */ 1 -- b\n").unwrap();
         assert_eq!(tokens.len(), 3);
+    }
+
+    #[test]
+    fn tokenizes_expression_and_set_op_keywords() {
+        let tokens = tokenize(
+            "ALL BETWEEN CASE WHEN THEN ELSE END LIKE ILIKE OFFSET UNION INTERSECT EXCEPT filter escape",
+        )
+        .unwrap();
+        let expected = [
+            Keyword::All,
+            Keyword::Between,
+            Keyword::Case,
+            Keyword::When,
+            Keyword::Then,
+            Keyword::Else,
+            Keyword::End,
+            Keyword::Like,
+            Keyword::Ilike,
+            Keyword::Offset,
+            Keyword::Union,
+            Keyword::Intersect,
+            Keyword::Except,
+        ];
+        for (index, keyword) in expected.iter().enumerate() {
+            assert_eq!(tokens[index].kind, TokenKind::Keyword(*keyword));
+            assert_eq!(
+                keyword.as_str(),
+                Keyword::parse(keyword.as_str()).unwrap().as_str()
+            );
+        }
+        // FILTER and ESCAPE stay contextual identifiers.
+        assert!(matches!(&tokens[13].kind, TokenKind::Ident(name) if name == "filter"));
+        assert!(matches!(&tokens[14].kind, TokenKind::Ident(name) if name == "escape"));
     }
 }

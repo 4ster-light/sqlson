@@ -1,12 +1,12 @@
 //! Hash aggregation over batches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sqlson_planner::{AggregateFunction, AggregateSpec, ScalarExpr};
 use sqlson_types::{
     Array, BATCH_SIZE, Batch, BatchBuilder, BatchStream, DataType, Decimal, Error, Key, Result,
-    Schema, StringDictionary, Value, hash_keys, int64_to_float64,
+    Schema, StringDictionary, Value, ValueRef, hash_keys, int64_to_float64,
 };
 
 use crate::EvalContext;
@@ -28,17 +28,18 @@ pub(crate) struct HashAggregateStream {
 #[derive(Debug)]
 struct GroupEntry {
     key_values: Vec<Value>,
-    accumulators: Vec<Accumulator>,
+    accumulators: Vec<GroupAccumulator>,
     /// Global input position of the row that first created this group.
     first_seen: usize,
 }
 
-/// Group and argument arrays evaluated for one input batch.
+/// Group, argument, and filter arrays evaluated for one input batch.
 #[derive(Debug)]
 struct EvaluatedBatch {
     groups: Vec<Array>,
     encoded_utf8: Vec<Option<Vec<Option<u32>>>>,
     args: Vec<Option<Array>>,
+    filters: Vec<Option<Array>>,
     rows: usize,
     /// Number of input rows before this batch.
     row_offset: usize,
@@ -74,9 +75,25 @@ impl HashAggregateStream {
                 group_arrays.push(evaluate(expr, &batch, &ctx)?);
             }
             let mut argument_arrays = Vec::with_capacity(specs.len());
+            let mut filter_arrays = Vec::with_capacity(specs.len());
             for spec in specs {
                 argument_arrays.push(match &spec.argument {
                     Some(argument) => Some(evaluate(argument, &batch, &ctx)?),
+                    None => None,
+                });
+                filter_arrays.push(match &spec.filter {
+                    Some(filter) => {
+                        let mask = evaluate(filter, &batch, &ctx)?;
+                        match &mask {
+                            Array::Boolean(_) | Array::Null(_) => Some(mask),
+                            other => {
+                                return Err(Error::type_error(format!(
+                                    "FILTER predicate produced {}, expected boolean",
+                                    other.data_type()
+                                )));
+                            }
+                        }
+                    }
                     None => None,
                 });
             }
@@ -85,6 +102,7 @@ impl HashAggregateStream {
                 groups: group_arrays,
                 encoded_utf8,
                 args: argument_arrays,
+                filters: filter_arrays,
                 rows,
                 row_offset,
             });
@@ -116,7 +134,7 @@ impl HashAggregateStream {
                     key_values: Vec::new(),
                     accumulators: specs
                         .iter()
-                        .map(Accumulator::new)
+                        .map(GroupAccumulator::new)
                         .collect::<Result<Vec<_>>>()?,
                     first_seen: 0,
                 }],
@@ -235,7 +253,7 @@ fn accumulate(
                     key_values,
                     accumulators: specs
                         .iter()
-                        .map(Accumulator::new)
+                        .map(GroupAccumulator::new)
                         .collect::<Result<Vec<_>>>()?,
                     first_seen: batch.row_offset + row,
                 });
@@ -245,7 +263,21 @@ fn accumulate(
         let entry = groups.get_mut(slot).ok_or_else(|| {
             Error::Internal("group slot is missing from the aggregate state".to_string())
         })?;
-        for (accumulator, array) in entry.accumulators.iter_mut().zip(&batch.args) {
+        for (accumulator, (array, filter)) in entry
+            .accumulators
+            .iter_mut()
+            .zip(batch.args.iter().zip(&batch.filters))
+        {
+            if let Some(mask) = filter {
+                let keep = match mask {
+                    Array::Boolean(values) => values.get(row).copied().flatten() == Some(true),
+                    Array::Null(_) => false,
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             let value = array
                 .as_ref()
                 .map(|array| array.value(row).unwrap_or(Value::Null));
@@ -298,6 +330,40 @@ impl Iterator for HashAggregateStream {
         }
         self.emitted = end;
         Some(builder.finish())
+    }
+}
+
+#[derive(Debug)]
+struct GroupAccumulator {
+    inner: Accumulator,
+    seen: Option<HashSet<Key>>,
+}
+
+impl GroupAccumulator {
+    fn new(spec: &AggregateSpec) -> Result<Self> {
+        Ok(Self {
+            inner: Accumulator::new(spec)?,
+            seen: spec.distinct.then(HashSet::new),
+        })
+    }
+
+    fn update(&mut self, value: Option<&Value>) -> Result<()> {
+        if let Some(seen) = &mut self.seen {
+            let Some(val) = value else {
+                return Ok(());
+            };
+            if val.is_null() {
+                return Ok(());
+            }
+            if !seen.insert(ValueRef::from(val).to_key()) {
+                return Ok(());
+            }
+        }
+        self.inner.update(value)
+    }
+
+    fn finish(&self) -> Value {
+        self.inner.finish()
     }
 }
 
@@ -520,17 +586,23 @@ mod tests {
         let specs = vec![
             AggregateSpec {
                 function: AggregateFunction::Count,
+                distinct: false,
                 argument: None,
+                filter: None,
                 data_type: DataType::Int64,
             },
             AggregateSpec {
                 function: AggregateFunction::Sum,
+                distinct: false,
                 argument: Some(argument.clone()),
+                filter: None,
                 data_type: DataType::Int64,
             },
             AggregateSpec {
                 function: AggregateFunction::Avg,
+                distinct: false,
                 argument: Some(argument),
+                filter: None,
                 data_type: DataType::Float64,
             },
         ];
@@ -582,7 +654,9 @@ mod tests {
         };
         let specs = vec![AggregateSpec {
             function: AggregateFunction::Count,
+            distinct: false,
             argument: None,
+            filter: None,
             data_type: DataType::Int64,
         }];
         let mut aggregated = HashAggregateStream::new(
@@ -618,7 +692,9 @@ mod tests {
         )]));
         let specs = vec![AggregateSpec {
             function: AggregateFunction::Count,
+            distinct: false,
             argument: None,
+            filter: None,
             data_type: DataType::Int64,
         }];
         let mut aggregate = HashAggregateStream::new(
@@ -656,12 +732,16 @@ mod tests {
         let specs = vec![
             AggregateSpec {
                 function: AggregateFunction::Sum,
+                distinct: false,
                 argument: Some(argument.clone()),
+                filter: None,
                 data_type: DataType::Decimal,
             },
             AggregateSpec {
                 function: AggregateFunction::Avg,
+                distinct: false,
                 argument: Some(argument),
+                filter: None,
                 data_type: DataType::Decimal,
             },
         ];
@@ -695,11 +775,13 @@ mod tests {
         )]));
         let specs = vec![AggregateSpec {
             function: AggregateFunction::Sum,
+            distinct: false,
             argument: Some(ScalarExpr::Column {
                 index: 0,
                 data_type: DataType::Decimal,
                 name: "v".to_string(),
             }),
+            filter: None,
             data_type: DataType::Decimal,
         }];
         let error = HashAggregateStream::new(

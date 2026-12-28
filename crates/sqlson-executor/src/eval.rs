@@ -86,6 +86,47 @@ fn evaluate_rows(
             }
             call_function(*function, &columns)
         }
+        ScalarExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+            data_type,
+        } => evaluate_case(
+            operand.as_deref(),
+            when_then,
+            else_expr.as_deref(),
+            *data_type,
+            batch,
+            ctx,
+            selection,
+        ),
+        ScalarExpr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            case_insensitive,
+        } => evaluate_like(
+            expr,
+            pattern,
+            escape.as_deref(),
+            *negated,
+            *case_insensitive,
+            batch,
+            ctx,
+            selection,
+        ),
+        ScalarExpr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => evaluate_between(expr, low, high, *negated, batch, ctx, selection),
+        ScalarExpr::InList {
+            expr,
+            list,
+            negated,
+        } => evaluate_in_list(expr, list, *negated, batch, ctx, selection),
         ScalarExpr::ScalarSubquery {
             plan,
             outer_args,
@@ -315,6 +356,294 @@ fn cast_array(array: &Array, target: CastTarget) -> Result<Array> {
     Array::from_values(values)
 }
 
+fn evaluate_case(
+    operand: Option<&ScalarExpr>,
+    when_then: &[(ScalarExpr, ScalarExpr)],
+    else_expr: Option<&ScalarExpr>,
+    data_type: DataType,
+    batch: &Batch,
+    ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
+) -> Result<Array> {
+    let rows = selection.map_or(batch.num_rows(), SelectionVector::len);
+    let mut results = vec![Value::Null; rows];
+    if rows == 0 {
+        return Ok(ArrayBuilder::with_capacity(data_type, 0).finish());
+    }
+    let operand_array = match operand {
+        Some(operand) => Some(evaluate_rows(operand, batch, ctx, selection)?),
+        None => None,
+    };
+    // Track (output_slot, source_batch_row) so each THEN/ELSE branch runs only
+    // for rows that actually select it (preserving SQL short-circuit semantics,
+    // e.g. CASE WHEN x = 0 THEN 0 ELSE 10 / x END).
+    let mut active: Vec<(usize, usize)> = match selection {
+        Some(selection) => selection.iter().enumerate().collect(),
+        None => (0..rows).map(|row| (row, row)).collect(),
+    };
+    for (when_expr, then_expr) in when_then {
+        if active.is_empty() {
+            break;
+        }
+        let mut active_sel = SelectionVector::with_capacity(active.len());
+        active_sel.extend(active.iter().map(|&(_, batch_row)| batch_row));
+        let when_array = evaluate_rows(when_expr, batch, ctx, Some(&active_sel))?;
+        let mut matched = Vec::new();
+        let mut remaining = Vec::new();
+        for (pos, &(slot, batch_row)) in active.iter().enumerate() {
+            let is_match = match &operand_array {
+                Some(operand_array) => {
+                    compare_values(operand_array.value_ref(slot), when_array.value_ref(pos))?
+                        == Some(Ordering::Equal)
+                }
+                None => match &when_array {
+                    Array::Boolean(values) => values.get(pos).copied().flatten() == Some(true),
+                    Array::Null(_) => false,
+                    other => {
+                        return Err(Error::type_error(format!(
+                            "CASE WHEN expects a boolean, found {}",
+                            other.data_type()
+                        )));
+                    }
+                },
+            };
+            if is_match {
+                matched.push((slot, batch_row));
+            } else {
+                remaining.push((slot, batch_row));
+            }
+        }
+        if !matched.is_empty() {
+            let mut matched_sel = SelectionVector::with_capacity(matched.len());
+            matched_sel.extend(matched.iter().map(|&(_, batch_row)| batch_row));
+            let then_array = evaluate_rows(then_expr, batch, ctx, Some(&matched_sel))?;
+            for (pos, &(slot, _)) in matched.iter().enumerate() {
+                results[slot] = then_array.value(pos).unwrap_or(Value::Null);
+            }
+        }
+        active = remaining;
+    }
+    if !active.is_empty() {
+        if let Some(else_expr) = else_expr {
+            let mut else_sel = SelectionVector::with_capacity(active.len());
+            else_sel.extend(active.iter().map(|&(_, batch_row)| batch_row));
+            let else_array = evaluate_rows(else_expr, batch, ctx, Some(&else_sel))?;
+            for (pos, &(slot, _)) in active.iter().enumerate() {
+                results[slot] = else_array.value(pos).unwrap_or(Value::Null);
+            }
+        }
+    }
+    let mut builder = ArrayBuilder::with_capacity(data_type, rows);
+    for value in &results {
+        builder.push(value)?;
+    }
+    Ok(builder.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_like(
+    expr: &ScalarExpr,
+    pattern: &ScalarExpr,
+    escape: Option<&ScalarExpr>,
+    negated: bool,
+    case_insensitive: bool,
+    batch: &Batch,
+    ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
+) -> Result<Array> {
+    let text_array = evaluate_rows(expr, batch, ctx, selection)?;
+    let pattern_array = evaluate_rows(pattern, batch, ctx, selection)?;
+    let escape_array = match escape {
+        Some(escape) => Some(evaluate_rows(escape, batch, ctx, selection)?),
+        None => None,
+    };
+    let rows = text_array.len();
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let escape_char = match &escape_array {
+            None => None,
+            Some(escape_array) => match escape_array.value_ref(row) {
+                ValueRef::Null => {
+                    output.push(None);
+                    continue;
+                }
+                ValueRef::Utf8(text) => {
+                    let mut chars = text.chars();
+                    let Some(ch) = chars.next() else {
+                        return Err(Error::type_error("LIKE ESCAPE must be a single character"));
+                    };
+                    if chars.next().is_some() {
+                        return Err(Error::type_error("LIKE ESCAPE must be a single character"));
+                    }
+                    Some(ch)
+                }
+                other => {
+                    return Err(Error::type_error(format!(
+                        "LIKE ESCAPE expects text, found {}",
+                        other.data_type()
+                    )));
+                }
+            },
+        };
+        let (ValueRef::Utf8(text), ValueRef::Utf8(pat)) =
+            (text_array.value_ref(row), pattern_array.value_ref(row))
+        else {
+            output.push(None);
+            continue;
+        };
+        let matched = like_match(text, pat, escape_char, case_insensitive)?;
+        output.push(Some(matched != negated));
+    }
+    Ok(Array::Boolean(output))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LikeToken {
+    AnySeq,
+    AnyOne,
+    Literal(char),
+}
+
+/// Iterative two-pointer SQL `LIKE`/`ILIKE` matcher.
+fn like_match(
+    text: &str,
+    pattern: &str,
+    escape: Option<char>,
+    case_insensitive: bool,
+) -> Result<bool> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if escape == Some(ch) {
+            let escaped = chars.next().ok_or_else(|| {
+                Error::type_error("LIKE pattern must not end with an escape character")
+            })?;
+            push_like_literal(&mut tokens, escaped, case_insensitive);
+        } else if ch == '%' {
+            if !matches!(tokens.last(), Some(LikeToken::AnySeq)) {
+                tokens.push(LikeToken::AnySeq);
+            }
+        } else if ch == '_' {
+            tokens.push(LikeToken::AnyOne);
+        } else {
+            push_like_literal(&mut tokens, ch, case_insensitive);
+        }
+    }
+
+    let text_chars: Vec<char> = if case_insensitive {
+        text.chars().flat_map(char::to_lowercase).collect()
+    } else {
+        text.chars().collect()
+    };
+
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text_chars.len() {
+        match tokens.get(pi) {
+            Some(LikeToken::AnySeq) => {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+            }
+            Some(LikeToken::AnyOne) => {
+                ti += 1;
+                pi += 1;
+            }
+            Some(LikeToken::Literal(expected)) if *expected == text_chars[ti] => {
+                ti += 1;
+                pi += 1;
+            }
+            _ => {
+                if let Some(sp) = star_pi {
+                    star_ti += 1;
+                    ti = star_ti;
+                    pi = sp + 1;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    while matches!(tokens.get(pi), Some(LikeToken::AnySeq)) {
+        pi += 1;
+    }
+    Ok(pi == tokens.len())
+}
+
+fn push_like_literal(tokens: &mut Vec<LikeToken>, ch: char, case_insensitive: bool) {
+    if case_insensitive {
+        for lower in ch.to_lowercase() {
+            tokens.push(LikeToken::Literal(lower));
+        }
+    } else {
+        tokens.push(LikeToken::Literal(ch));
+    }
+}
+
+fn evaluate_between(
+    expr: &ScalarExpr,
+    low: &ScalarExpr,
+    high: &ScalarExpr,
+    negated: bool,
+    batch: &Batch,
+    ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
+) -> Result<Array> {
+    let value_array = evaluate_rows(expr, batch, ctx, selection)?;
+    let low_array = evaluate_rows(low, batch, ctx, selection)?;
+    let high_array = evaluate_rows(high, batch, ctx, selection)?;
+    let rows = value_array.len();
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let val = value_array.value_ref(row);
+        let ge = compare_values(val, low_array.value_ref(row))?
+            .map(|ordering| ordering != Ordering::Less);
+        let le = compare_values(val, high_array.value_ref(row))?
+            .map(|ordering| ordering != Ordering::Greater);
+        let inside = match (ge, le) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        output.push(if negated {
+            inside.map(|value| !value)
+        } else {
+            inside
+        });
+    }
+    Ok(Array::Boolean(output))
+}
+
+fn evaluate_in_list(
+    expr: &ScalarExpr,
+    list: &[ScalarExpr],
+    negated: bool,
+    batch: &Batch,
+    ctx: &EvalContext,
+    selection: Option<&SelectionVector>,
+) -> Result<Array> {
+    let left_array = evaluate_rows(expr, batch, ctx, selection)?;
+    let mut item_arrays = Vec::with_capacity(list.len());
+    for item in list {
+        item_arrays.push(evaluate_rows(item, batch, ctx, selection)?);
+    }
+    let rows = left_array.len();
+    let mut output = Vec::with_capacity(rows);
+    let mut candidates = Vec::with_capacity(item_arrays.len());
+    for row in 0..rows {
+        candidates.clear();
+        for item in &item_arrays {
+            candidates.push(item.value(row).unwrap_or(Value::Null));
+        }
+        let left = left_array.value(row).unwrap_or(Value::Null);
+        output.push(in_subquery_result(&left, &candidates, negated)?);
+    }
+    Ok(Array::Boolean(output))
+}
+
 /// Applies a scalar function to whole columns.
 fn call_function(function: ScalarFunction, columns: &[Array]) -> Result<Array> {
     let rows = columns.first().map_or(0, Array::len);
@@ -347,7 +676,180 @@ fn call_function(function: ScalarFunction, columns: &[Array]) -> Result<Array> {
             }
             Ok(builder.finish())
         }
+        ScalarFunction::Substr => text_substr(columns, rows),
+        ScalarFunction::Trim => text_trim(columns, rows, TrimMode::Both),
+        ScalarFunction::Ltrim => text_trim(columns, rows, TrimMode::Start),
+        ScalarFunction::Rtrim => text_trim(columns, rows, TrimMode::End),
+        ScalarFunction::Concat => text_concat(columns, rows),
+        ScalarFunction::Replace => text_replace(columns, rows),
+        ScalarFunction::NullIf => eval_nullif(columns, rows),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TrimMode {
+    Both,
+    Start,
+    End,
+}
+
+fn text_substr(columns: &[Array], rows: usize) -> Result<Array> {
+    let source = columns
+        .first()
+        .ok_or_else(|| Error::Internal("substr is missing its text argument".to_string()))?;
+    let start_col = columns
+        .get(1)
+        .ok_or_else(|| Error::Internal("substr is missing its start argument".to_string()))?;
+    let len_col = columns.get(2);
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (ValueRef::Utf8(text), ValueRef::Int64(start)) =
+            (source.value_ref(row), start_col.value_ref(row))
+        else {
+            output.push(None);
+            continue;
+        };
+        let len = match len_col {
+            None => None,
+            Some(col) => match col.value_ref(row) {
+                ValueRef::Int64(len) => {
+                    if len < 0 {
+                        return Err(Error::type_error("substr length must be non-negative"));
+                    }
+                    Some(len)
+                }
+                ValueRef::Null => {
+                    output.push(None);
+                    continue;
+                }
+                other => {
+                    return Err(Error::type_error(format!(
+                        "substr length expects an integer, found {}",
+                        other.data_type()
+                    )));
+                }
+            },
+        };
+        let start_1 = i128::from(start);
+        let skip = usize::try_from((start_1 - 1).max(0)).unwrap_or(usize::MAX);
+        let slice = match len {
+            None => text.chars().skip(skip).collect::<String>(),
+            Some(len) => {
+                let end_1 = start_1 + i128::from(len);
+                let eff_start = start_1.max(1);
+                let take = usize::try_from((end_1 - eff_start).max(0)).unwrap_or(usize::MAX);
+                text.chars().skip(skip).take(take).collect::<String>()
+            }
+        };
+        output.push(Some(slice));
+    }
+    Ok(Array::Utf8(output))
+}
+
+fn text_trim(columns: &[Array], rows: usize, mode: TrimMode) -> Result<Array> {
+    let source = columns
+        .first()
+        .ok_or_else(|| Error::Internal("trim is missing its argument".to_string()))?;
+    let chars_col = columns.get(1);
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let ValueRef::Utf8(text) = source.value_ref(row) else {
+            output.push(None);
+            continue;
+        };
+        let trimmed = match chars_col {
+            None => match mode {
+                TrimMode::Both => text.trim(),
+                TrimMode::Start => text.trim_start(),
+                TrimMode::End => text.trim_end(),
+            },
+            Some(col) => match col.value_ref(row) {
+                ValueRef::Utf8(pattern) => {
+                    let predicate = |ch: char| pattern.contains(ch);
+                    match mode {
+                        TrimMode::Both => text.trim_matches(predicate),
+                        TrimMode::Start => text.trim_start_matches(predicate),
+                        TrimMode::End => text.trim_end_matches(predicate),
+                    }
+                }
+                ValueRef::Null => {
+                    output.push(None);
+                    continue;
+                }
+                other => {
+                    return Err(Error::type_error(format!(
+                        "trim expects text, found {}",
+                        other.data_type()
+                    )));
+                }
+            },
+        };
+        output.push(Some(trimmed.to_string()));
+    }
+    Ok(Array::Utf8(output))
+}
+
+fn text_concat(columns: &[Array], rows: usize) -> Result<Array> {
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let mut text = String::new();
+        for column in columns {
+            let value = column.value(row).unwrap_or(Value::Null);
+            if value.is_null() {
+                continue;
+            }
+            if let Value::Utf8(part) = value.cast_to(DataType::Utf8)? {
+                text.push_str(&part);
+            }
+        }
+        output.push(Some(text));
+    }
+    Ok(Array::Utf8(output))
+}
+
+fn text_replace(columns: &[Array], rows: usize) -> Result<Array> {
+    let (Some(source), Some(from_col), Some(to_col)) =
+        (columns.first(), columns.get(1), columns.get(2))
+    else {
+        return Err(Error::Internal(
+            "replace expects exactly 3 arguments".to_string(),
+        ));
+    };
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (ValueRef::Utf8(text), ValueRef::Utf8(from), ValueRef::Utf8(to)) = (
+            source.value_ref(row),
+            from_col.value_ref(row),
+            to_col.value_ref(row),
+        ) else {
+            output.push(None);
+            continue;
+        };
+        output.push(Some(text.replace(from, to)));
+    }
+    Ok(Array::Utf8(output))
+}
+
+fn eval_nullif(columns: &[Array], rows: usize) -> Result<Array> {
+    let (Some(left_col), Some(right_col)) = (columns.first(), columns.get(1)) else {
+        return Err(Error::Internal(
+            "nullif expects exactly 2 arguments".to_string(),
+        ));
+    };
+    let mut builder = ArrayBuilder::with_capacity(left_col.data_type(), rows);
+    for row in 0..rows {
+        let left_ref = left_col.value_ref(row);
+        if matches!(left_ref, ValueRef::Null) {
+            builder.push_null();
+            continue;
+        }
+        if compare_values(left_ref, right_col.value_ref(row))? == Some(Ordering::Equal) {
+            builder.push_null();
+        } else {
+            builder.push(&left_col.value(row).unwrap_or(Value::Null))?;
+        }
+    }
+    Ok(builder.finish())
 }
 
 fn text_map(columns: &[Array], transform: fn(&str) -> String) -> Result<Array> {

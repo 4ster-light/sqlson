@@ -10,7 +10,8 @@ use crate::ExecutionConfig;
 use crate::aggregate::HashAggregateStream;
 use crate::join::HashJoinStream;
 use crate::operators::{
-    DistinctStream, FilterProjectStream, FilterStream, LimitStream, ProjectStream,
+    DistinctStream, EmptyRelationStream, FilterProjectStream, FilterStream, LimitStream,
+    ProjectStream, SetOpStream,
 };
 use crate::parallel::WorkerPool;
 use crate::pushdown;
@@ -120,6 +121,28 @@ impl Runtime {
         limit: Option<usize>,
     ) -> Result<Box<dyn BatchStream>> {
         match plan {
+            PhysicalPlan::EmptyRelation { .. } => {
+                let stream: Box<dyn BatchStream> = Box::new(EmptyRelationStream::new());
+                Ok(self.apply_limit(stream, limit))
+            }
+            PhysicalPlan::SetOp {
+                op,
+                all,
+                left,
+                right,
+                schema,
+            } => {
+                let left_stream = self.build_with_limit(left, ctx.clone(), None)?;
+                let right_stream = self.build_with_limit(right, ctx, None)?;
+                let set_op: Box<dyn BatchStream> = Box::new(SetOpStream::new(
+                    *op,
+                    *all,
+                    left_stream,
+                    right_stream,
+                    Arc::clone(schema),
+                )?);
+                Ok(self.apply_limit(set_op, limit))
+            }
             PhysicalPlan::Scan {
                 table,
                 projection,
@@ -280,13 +303,22 @@ impl Runtime {
             PhysicalPlan::Limit {
                 input,
                 limit: inner_limit,
+                offset,
                 ..
             } => {
-                let combined = match limit {
-                    Some(outer) => outer.min(*inner_limit),
-                    None => *inner_limit,
-                };
-                self.build_with_limit(input, ctx, Some(combined))
+                if *offset == 0 {
+                    let combined = match (limit, *inner_limit) {
+                        (Some(outer), Some(inner)) => Some(outer.min(inner)),
+                        (Some(outer), None) => Some(outer),
+                        (None, Some(inner)) => Some(inner),
+                        (None, None) => None,
+                    };
+                    return self.build_with_limit(input, ctx, combined);
+                }
+                let stream = self.build_with_limit(input, ctx, None)?;
+                let sliced: Box<dyn BatchStream> =
+                    Box::new(LimitStream::new(stream, *inner_limit, *offset));
+                Ok(self.apply_limit(sliced, limit))
             }
         }
     }
@@ -389,9 +421,19 @@ impl Runtime {
                 .ok()
                 .flatten()
                 .map(|statistics| statistics.row_count),
-            PhysicalPlan::Limit { input, limit, .. } => {
-                self.estimate_rows(input).map(|rows| rows.min(*limit))
-            }
+            PhysicalPlan::EmptyRelation { .. } => Some(1),
+            PhysicalPlan::Limit {
+                input,
+                limit,
+                offset,
+                ..
+            } => self.estimate_rows(input).map(|rows| {
+                let after_offset = rows.saturating_sub(*offset);
+                match limit {
+                    Some(limit) => after_offset.min(*limit),
+                    None => after_offset,
+                }
+            }),
             PhysicalPlan::Project { input, .. }
             | PhysicalPlan::Filter { input, .. }
             | PhysicalPlan::SubqueryAlias { input, .. } => self.estimate_rows(input),
@@ -405,7 +447,7 @@ impl Runtime {
         limit: Option<usize>,
     ) -> Box<dyn BatchStream> {
         match limit {
-            Some(limit) => Box::new(LimitStream::new(stream, limit)),
+            Some(limit) => Box::new(LimitStream::new(stream, Some(limit), 0)),
             None => stream,
         }
     }

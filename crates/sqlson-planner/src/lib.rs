@@ -26,7 +26,7 @@ mod test_catalog;
 pub use expr::{AggregateFunction, ScalarExpr, ScalarFunction};
 pub use logical::{AggregateCall, LogicalExpr, LogicalPlan, OrderKey, ProjectionItem, SortKey};
 pub use physical::{AggregateSpec, PhysicalPlan, PhysicalSortKey};
-pub use sqlson_parser::{BinaryOp, CastTarget, JoinType, SortDirection, UnaryOp};
+pub use sqlson_parser::{BinaryOp, CastTarget, JoinType, SetOperator, SortDirection, UnaryOp};
 pub use statement::PlannedStatement;
 
 use sqlson_parser::{Select, Statement};

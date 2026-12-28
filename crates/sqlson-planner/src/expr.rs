@@ -101,6 +101,20 @@ pub enum ScalarFunction {
     Ceil,
     /// First non-null argument.
     Coalesce,
+    /// 1-based substring extraction.
+    Substr,
+    /// Trims whitespace or specified characters from both ends.
+    Trim,
+    /// Trims whitespace or specified characters from the start.
+    Ltrim,
+    /// Trims whitespace or specified characters from the end.
+    Rtrim,
+    /// Concatenates arguments as text, skipping nulls.
+    Concat,
+    /// Replaces all occurrences of a substring.
+    Replace,
+    /// Returns `NULL` when the two arguments compare equal, otherwise the first.
+    NullIf,
 }
 
 impl ScalarFunction {
@@ -116,6 +130,13 @@ impl ScalarFunction {
             "floor" => Some(Self::Floor),
             "ceil" | "ceiling" => Some(Self::Ceil),
             "coalesce" => Some(Self::Coalesce),
+            "substr" | "substring" => Some(Self::Substr),
+            "trim" => Some(Self::Trim),
+            "ltrim" => Some(Self::Ltrim),
+            "rtrim" => Some(Self::Rtrim),
+            "concat" => Some(Self::Concat),
+            "replace" => Some(Self::Replace),
+            "nullif" => Some(Self::NullIf),
             _ => None,
         }
     }
@@ -132,6 +153,13 @@ impl ScalarFunction {
             Self::Floor => "floor",
             Self::Ceil => "ceil",
             Self::Coalesce => "coalesce",
+            Self::Substr => "substr",
+            Self::Trim => "trim",
+            Self::Ltrim => "ltrim",
+            Self::Rtrim => "rtrim",
+            Self::Concat => "concat",
+            Self::Replace => "replace",
+            Self::NullIf => "nullif",
         }
     }
 
@@ -139,41 +167,35 @@ impl ScalarFunction {
     /// validating the argument count and kinds.
     pub fn result_type(self, arguments: &[DataType]) -> Result<DataType> {
         let name = self.as_str();
-        if !matches!(self, Self::Coalesce) && arguments.len() != 1 {
-            return Err(Error::type_error(format!(
-                "{name} expects exactly one argument, found {}",
-                arguments.len()
-            )));
-        }
-        if matches!(self, Self::Coalesce) && arguments.is_empty() {
-            return Err(Error::type_error(
-                "coalesce expects at least one argument".to_string(),
-            ));
-        }
-        let argument = arguments.first().copied().unwrap_or(DataType::Null);
         match self {
-            Self::Lower | Self::Upper => match argument {
-                DataType::Utf8 | DataType::Null => Ok(DataType::Utf8),
-                other => Err(Error::type_error(format!(
-                    "{name} expects text, found {other}"
-                ))),
-            },
-            Self::Length => match argument {
-                DataType::Utf8 | DataType::Null => Ok(DataType::Int64),
-                other => Err(Error::type_error(format!(
-                    "{name} expects text, found {other}"
-                ))),
-            },
-            Self::Abs | Self::Round | Self::Floor | Self::Ceil => match argument {
-                DataType::Int64 => Ok(DataType::Int64),
-                DataType::Float64 => Ok(DataType::Float64),
-                DataType::Decimal => Ok(DataType::Decimal),
-                DataType::Null => Ok(DataType::Null),
-                other => Err(Error::type_error(format!(
-                    "{name} expects a numeric argument, found {other}"
-                ))),
-            },
+            Self::Lower | Self::Upper => {
+                require_arity(name, arguments, 1)?;
+                require_text_type(arguments[0], name)?;
+                Ok(DataType::Utf8)
+            }
+            Self::Length => {
+                require_arity(name, arguments, 1)?;
+                require_text_type(arguments[0], name)?;
+                Ok(DataType::Int64)
+            }
+            Self::Abs | Self::Round | Self::Floor | Self::Ceil => {
+                require_arity(name, arguments, 1)?;
+                match arguments[0] {
+                    DataType::Int64 => Ok(DataType::Int64),
+                    DataType::Float64 => Ok(DataType::Float64),
+                    DataType::Decimal => Ok(DataType::Decimal),
+                    DataType::Null => Ok(DataType::Null),
+                    other => Err(Error::type_error(format!(
+                        "{name} expects a numeric argument, found {other}"
+                    ))),
+                }
+            }
             Self::Coalesce => {
+                if arguments.is_empty() {
+                    return Err(Error::type_error(
+                        "coalesce expects at least one argument".to_string(),
+                    ));
+                }
                 let mut resolved = DataType::Null;
                 for argument in arguments {
                     resolved = DataType::common(resolved, *argument).ok_or_else(|| {
@@ -184,14 +206,93 @@ impl ScalarFunction {
                 }
                 Ok(resolved)
             }
+            Self::Substr => {
+                if !matches!(arguments.len(), 2 | 3) {
+                    return Err(Error::type_error(format!(
+                        "{name} expects 2 or 3 arguments, found {}",
+                        arguments.len()
+                    )));
+                }
+                require_text_type(arguments[0], name)?;
+                require_int_type(arguments[1], name)?;
+                if let Some(len_type) = arguments.get(2) {
+                    require_int_type(*len_type, name)?;
+                }
+                Ok(DataType::Utf8)
+            }
+            Self::Trim | Self::Ltrim | Self::Rtrim => {
+                if !matches!(arguments.len(), 1 | 2) {
+                    return Err(Error::type_error(format!(
+                        "{name} expects 1 or 2 arguments, found {}",
+                        arguments.len()
+                    )));
+                }
+                for argument in arguments {
+                    require_text_type(*argument, name)?;
+                }
+                Ok(DataType::Utf8)
+            }
+            Self::Concat => {
+                if arguments.is_empty() {
+                    return Err(Error::type_error(
+                        "concat expects at least one argument".to_string(),
+                    ));
+                }
+                Ok(DataType::Utf8)
+            }
+            Self::Replace => {
+                require_arity(name, arguments, 3)?;
+                for argument in arguments {
+                    require_text_type(*argument, name)?;
+                }
+                Ok(DataType::Utf8)
+            }
+            Self::NullIf => {
+                require_arity(name, arguments, 2)?;
+                if !comparable(arguments[0], arguments[1]) {
+                    return Err(Error::type_error(format!(
+                        "nullif arguments have incomparable types {} and {}",
+                        arguments[0], arguments[1]
+                    )));
+                }
+                Ok(arguments[0])
+            }
         }
+    }
+}
+
+fn require_arity(name: &str, arguments: &[DataType], expected: usize) -> Result<()> {
+    if arguments.len() != expected {
+        return Err(Error::type_error(format!(
+            "{name} expects exactly {expected} argument(s), found {}",
+            arguments.len()
+        )));
+    }
+    Ok(())
+}
+
+fn require_text_type(data_type: DataType, context: &str) -> Result<()> {
+    match data_type {
+        DataType::Utf8 | DataType::Null => Ok(()),
+        other => Err(Error::type_error(format!(
+            "{context} expects text, found {other}"
+        ))),
+    }
+}
+
+fn require_int_type(data_type: DataType, context: &str) -> Result<()> {
+    match data_type {
+        DataType::Int64 | DataType::Null => Ok(()),
+        other => Err(Error::type_error(format!(
+            "{context} expects an integer argument, found {other}"
+        ))),
     }
 }
 
 /// The set of scalar functions available in queries.
 #[must_use]
 pub fn scalar_function_names() -> &'static str {
-    "lower, upper, length, abs, round, floor, ceil, coalesce"
+    "lower, upper, length, abs, round, floor, ceil, coalesce, substr, trim, ltrim, rtrim, concat, replace, nullif"
 }
 
 /// An expression in a logical plan.
@@ -251,8 +352,54 @@ pub enum LogicalExpr {
     Function {
         /// Function name as written.
         name: String,
+        /// True when `DISTINCT` precedes the arguments (aggregates only).
+        distinct: bool,
         /// Arguments, with [`LogicalExpr::Wildcard`] representing `*`.
         args: Vec<LogicalExpr>,
+        /// Optional `FILTER (WHERE predicate)` clause (aggregates only).
+        filter: Option<Box<LogicalExpr>>,
+    },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`.
+    Case {
+        /// Optional operand for simple `CASE`.
+        operand: Option<Box<LogicalExpr>>,
+        /// Ordered `(when, then)` branches.
+        when_then: Vec<(LogicalExpr, LogicalExpr)>,
+        /// Optional `ELSE` expression.
+        else_expr: Option<Box<LogicalExpr>>,
+    },
+    /// `expr [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
+    Like {
+        /// Tested expression.
+        expr: Box<LogicalExpr>,
+        /// Pattern expression.
+        pattern: Box<LogicalExpr>,
+        /// Optional single-character escape expression.
+        escape: Option<Box<LogicalExpr>>,
+        /// True for `NOT LIKE` / `NOT ILIKE`.
+        negated: bool,
+        /// True for `ILIKE` / `NOT ILIKE`.
+        case_insensitive: bool,
+    },
+    /// `expr [NOT] BETWEEN low AND high`.
+    Between {
+        /// Tested expression.
+        expr: Box<LogicalExpr>,
+        /// Lower bound.
+        low: Box<LogicalExpr>,
+        /// Upper bound.
+        high: Box<LogicalExpr>,
+        /// True for `NOT BETWEEN`.
+        negated: bool,
+    },
+    /// `expr [NOT] IN (expr, ...)`.
+    InList {
+        /// Left hand expression.
+        expr: Box<LogicalExpr>,
+        /// Candidate expressions.
+        list: Vec<LogicalExpr>,
+        /// True for `NOT IN`.
+        negated: bool,
     },
     /// Scalar subquery that must produce exactly one column and at most one row.
     ScalarSubquery {
@@ -306,15 +453,87 @@ impl fmt::Display for LogicalExpr {
             Self::IsNull { expr, negated } => {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })
             }
-            Self::Function { name, args } => {
+            Self::Function {
+                name,
+                distinct,
+                args,
+                filter,
+            } => {
                 write!(f, "{name}(")?;
+                if *distinct {
+                    f.write_str("DISTINCT ")?;
+                }
                 for (index, arg) in args.iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
                     write!(f, "{arg}")?;
                 }
+                f.write_str(")")?;
+                if let Some(filter) = filter {
+                    write!(f, " FILTER (WHERE {filter})")?;
+                }
+                Ok(())
+            }
+            Self::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                f.write_str("CASE")?;
+                if let Some(operand) = operand {
+                    write!(f, " {operand}")?;
+                }
+                for (when, then) in when_then {
+                    write!(f, " WHEN {when} THEN {then}")?;
+                }
+                if let Some(else_expr) = else_expr {
+                    write!(f, " ELSE {else_expr}")?;
+                }
+                f.write_str(" END")
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                negated,
+                case_insensitive,
+            } => {
+                let keyword = match (*negated, *case_insensitive) {
+                    (false, false) => "LIKE",
+                    (true, false) => "NOT LIKE",
+                    (false, true) => "ILIKE",
+                    (true, true) => "NOT ILIKE",
+                };
+                write!(f, "({expr} {keyword} {pattern}")?;
+                if let Some(escape) = escape {
+                    write!(f, " ESCAPE {escape}")?;
+                }
                 f.write_str(")")
+            }
+            Self::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => write!(
+                f,
+                "({expr} {}BETWEEN {low} AND {high})",
+                if *negated { "NOT " } else { "" }
+            ),
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                write!(f, "({expr} {}IN (", if *negated { "NOT " } else { "" })?;
+                for (index, item) in list.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("))")
             }
             Self::ScalarSubquery { .. } => f.write_str("(subquery)"),
             Self::InSubquery { expr, negated, .. } => {
@@ -394,10 +613,27 @@ pub(crate) fn logical_type(expr: &LogicalExpr, schema: &Schema) -> Result<DataTy
             validate_cast(inner, *target)?;
             Ok(target.data_type())
         }
-        LogicalExpr::Function { name, args } => {
+        LogicalExpr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        } => {
             if is_aggregate_name(name) {
                 return Err(Error::semantic(format!(
                     "aggregate function '{}' is not allowed in this position",
+                    name.to_ascii_lowercase()
+                )));
+            }
+            if *distinct {
+                return Err(Error::semantic(format!(
+                    "DISTINCT is only supported for aggregate functions, not '{}'",
+                    name.to_ascii_lowercase()
+                )));
+            }
+            if filter.is_some() {
+                return Err(Error::semantic(format!(
+                    "FILTER is only supported for aggregate functions, not '{}'",
                     name.to_ascii_lowercase()
                 )));
             }
@@ -413,6 +649,56 @@ pub(crate) fn logical_type(expr: &LogicalExpr, schema: &Schema) -> Result<DataTy
                 types.push(logical_type(arg, schema)?);
             }
             function.result_type(&types)
+        }
+        LogicalExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let operand_type = match operand {
+                Some(operand) => Some(logical_type(operand, schema)?),
+                None => None,
+            };
+            let mut branch_types = Vec::with_capacity(when_then.len());
+            for (when, then) in when_then {
+                branch_types.push((logical_type(when, schema)?, logical_type(then, schema)?));
+            }
+            let else_type = match else_expr {
+                Some(else_expr) => Some(logical_type(else_expr, schema)?),
+                None => None,
+            };
+            validate_case_types(operand_type, &branch_types, else_type)
+        }
+        LogicalExpr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            require_text_type(logical_type(expr, schema)?, "LIKE")?;
+            require_text_type(logical_type(pattern, schema)?, "LIKE pattern")?;
+            if let Some(escape) = escape {
+                require_text_type(logical_type(escape, schema)?, "LIKE ESCAPE")?;
+            }
+            Ok(DataType::Boolean)
+        }
+        LogicalExpr::Between {
+            expr, low, high, ..
+        } => {
+            let value_type = logical_type(expr, schema)?;
+            let low_type = logical_type(low, schema)?;
+            let high_type = logical_type(high, schema)?;
+            validate_between_types(value_type, low_type, high_type)?;
+            Ok(DataType::Boolean)
+        }
+        LogicalExpr::InList { expr, list, .. } => {
+            let left_type = logical_type(expr, schema)?;
+            let mut item_types = Vec::with_capacity(list.len());
+            for item in list {
+                item_types.push(logical_type(item, schema)?);
+            }
+            validate_in_list_types(left_type, &item_types)?;
+            Ok(DataType::Boolean)
         }
         LogicalExpr::ScalarSubquery { data_type, .. } => Ok(*data_type),
         LogicalExpr::InSubquery {
@@ -481,6 +767,50 @@ pub enum ScalarExpr {
         /// Bound arguments.
         args: Vec<ScalarExpr>,
     },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`.
+    Case {
+        /// Optional operand for simple `CASE`.
+        operand: Option<Box<ScalarExpr>>,
+        /// Ordered `(when, then)` branches.
+        when_then: Vec<(ScalarExpr, ScalarExpr)>,
+        /// Optional `ELSE` expression.
+        else_expr: Option<Box<ScalarExpr>>,
+        /// Unified result type across all branches.
+        data_type: DataType,
+    },
+    /// `expr [NOT] LIKE|ILIKE pattern [ESCAPE escape]`.
+    Like {
+        /// Tested expression.
+        expr: Box<ScalarExpr>,
+        /// Pattern expression.
+        pattern: Box<ScalarExpr>,
+        /// Optional single-character escape expression.
+        escape: Option<Box<ScalarExpr>>,
+        /// True for `NOT LIKE` / `NOT ILIKE`.
+        negated: bool,
+        /// True for `ILIKE` / `NOT ILIKE`.
+        case_insensitive: bool,
+    },
+    /// `expr [NOT] BETWEEN low AND high`.
+    Between {
+        /// Tested expression.
+        expr: Box<ScalarExpr>,
+        /// Lower bound.
+        low: Box<ScalarExpr>,
+        /// Upper bound.
+        high: Box<ScalarExpr>,
+        /// True for `NOT BETWEEN`.
+        negated: bool,
+    },
+    /// `expr [NOT] IN (expr, ...)`.
+    InList {
+        /// Left hand expression.
+        expr: Box<ScalarExpr>,
+        /// Candidate expressions.
+        list: Vec<ScalarExpr>,
+        /// True for `NOT IN`.
+        negated: bool,
+    },
     /// Correlation parameter supplied by the enclosing query.
     Parameter {
         /// Position in the current query's correlation parameter vector.
@@ -543,10 +873,14 @@ impl ScalarExpr {
             Self::Function { function, args } => function
                 .result_type(&args.iter().map(ScalarExpr::data_type).collect::<Vec<_>>())
                 .unwrap_or(DataType::Null),
-            Self::Parameter { data_type, .. } | Self::ScalarSubquery { data_type, .. } => {
-                *data_type
-            }
-            Self::InSubquery { .. } | Self::Exists { .. } => DataType::Boolean,
+            Self::Parameter { data_type, .. }
+            | Self::ScalarSubquery { data_type, .. }
+            | Self::Case { data_type, .. } => *data_type,
+            Self::InSubquery { .. }
+            | Self::Exists { .. }
+            | Self::Like { .. }
+            | Self::Between { .. }
+            | Self::InList { .. } => DataType::Boolean,
         }
     }
 
@@ -579,6 +913,67 @@ impl fmt::Display for ScalarExpr {
                     write!(f, "{arg}")?;
                 }
                 f.write_str(")")
+            }
+            Self::Case {
+                operand,
+                when_then,
+                else_expr,
+                ..
+            } => {
+                f.write_str("CASE")?;
+                if let Some(operand) = operand {
+                    write!(f, " {operand}")?;
+                }
+                for (when, then) in when_then {
+                    write!(f, " WHEN {when} THEN {then}")?;
+                }
+                if let Some(else_expr) = else_expr {
+                    write!(f, " ELSE {else_expr}")?;
+                }
+                f.write_str(" END")
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                negated,
+                case_insensitive,
+            } => {
+                let keyword = match (*negated, *case_insensitive) {
+                    (false, false) => "LIKE",
+                    (true, false) => "NOT LIKE",
+                    (false, true) => "ILIKE",
+                    (true, true) => "NOT ILIKE",
+                };
+                write!(f, "({expr} {keyword} {pattern}")?;
+                if let Some(escape) = escape {
+                    write!(f, " ESCAPE {escape}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => write!(
+                f,
+                "({expr} {}BETWEEN {low} AND {high})",
+                if *negated { "NOT " } else { "" }
+            ),
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                write!(f, "({expr} {}IN (", if *negated { "NOT " } else { "" })?;
+                for (index, item) in list.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("))")
             }
             Self::Parameter { name, index, .. } => write!(f, "param({name}#{index})"),
             Self::ScalarSubquery { .. } => f.write_str("(subquery)"),
@@ -631,6 +1026,100 @@ pub fn comparable(left: DataType, right: DataType) -> bool {
         || right == DataType::Null
         || left == right
         || (left.is_numeric() && right.is_numeric())
+}
+
+/// Strict common type for SQL expressions (`CASE` branches, set operations).
+///
+/// Unlike [`DataType::common`] (which promotes arbitrary CSV columns to `Utf8`
+/// during schema inference), this only widens compatible type families so
+/// mixing text with numbers or booleans is rejected at plan time.
+pub(crate) fn common_expr_type(left: DataType, right: DataType) -> Option<DataType> {
+    match (left, right) {
+        (DataType::Null, other) | (other, DataType::Null) => Some(other),
+        (a, b) if a == b => Some(a),
+        (DataType::Int64, DataType::Decimal) | (DataType::Decimal, DataType::Int64) => {
+            Some(DataType::Decimal)
+        }
+        (DataType::Int64, DataType::Float64)
+        | (DataType::Float64, DataType::Int64)
+        | (DataType::Decimal, DataType::Float64)
+        | (DataType::Float64, DataType::Decimal) => Some(DataType::Float64),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_case_types(
+    operand: Option<DataType>,
+    when_then: &[(DataType, DataType)],
+    else_type: Option<DataType>,
+) -> Result<DataType> {
+    if when_then.is_empty() {
+        return Err(Error::semantic(
+            "CASE expression requires at least one WHEN branch".to_string(),
+        ));
+    }
+    let mut resolved = DataType::Null;
+    for (when_type, then_type) in when_then {
+        match operand {
+            Some(operand_type) => {
+                if !comparable(operand_type, *when_type) {
+                    return Err(Error::type_error(format!(
+                        "cannot compare {operand_type} with {when_type} in CASE WHEN"
+                    )));
+                }
+            }
+            None => require_boolean_type(*when_type, "CASE WHEN")?,
+        }
+        resolved = common_expr_type(resolved, *then_type).ok_or_else(|| {
+            Error::type_error(format!(
+                "CASE branches have incompatible types {resolved} and {then_type}"
+            ))
+        })?;
+    }
+    if let Some(else_type) = else_type {
+        resolved = common_expr_type(resolved, else_type).ok_or_else(|| {
+            Error::type_error(format!(
+                "CASE branches have incompatible types {resolved} and {else_type}"
+            ))
+        })?;
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn validate_between_types(
+    value_type: DataType,
+    low_type: DataType,
+    high_type: DataType,
+) -> Result<()> {
+    if !comparable(value_type, low_type) {
+        return Err(Error::type_error(format!(
+            "cannot compare {value_type} with {low_type} in BETWEEN"
+        )));
+    }
+    if !comparable(value_type, high_type) {
+        return Err(Error::type_error(format!(
+            "cannot compare {value_type} with {high_type} in BETWEEN"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_in_list_types(left_type: DataType, item_types: &[DataType]) -> Result<()> {
+    if item_types.is_empty() {
+        return Err(Error::semantic("IN value list cannot be empty".to_string()));
+    }
+    for item_type in item_types {
+        if !comparable(left_type, *item_type) {
+            return Err(Error::type_error(format!(
+                "cannot compare {left_type} with {item_type} in IN list"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn require_text(data_type: DataType, context: &str) -> Result<()> {
+    require_text_type(data_type, context)
 }
 
 pub(crate) fn validate_binary_types(op: BinaryOp, left: DataType, right: DataType) -> Result<()> {
@@ -696,9 +1185,16 @@ mod tests {
                 expr: Box::new(lower(expr)),
                 target: *target,
             },
-            Expr::Function { name, args } => LogicalExpr::Function {
+            Expr::Function {
+                name,
+                distinct,
+                args,
+                filter,
+            } => LogicalExpr::Function {
                 name: name.clone(),
+                distinct: *distinct,
                 args: args.iter().map(lower).collect(),
+                filter: filter.as_ref().map(|expr| Box::new(lower(expr))),
             },
             other => panic!("unexpected expression in scalar test: {other}"),
         }

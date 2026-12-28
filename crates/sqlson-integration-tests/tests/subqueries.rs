@@ -202,8 +202,8 @@ fn cte_shadowing_base_table_and_nested_with() {
             "WITH c AS (SELECT 1 AS x FROM regions LIMIT 1)
              SELECT x FROM c UNION ALL SELECT 2 FROM c",
         )
-        .unwrap_err();
-    assert!(result.to_string().contains("end of statement"), "{result}");
+        .unwrap();
+    assert_eq!(rows(&result), vec![vec![int(1)], vec![int(2)]]);
 }
 
 #[test]
@@ -664,13 +664,20 @@ fn in_subquery_errors() {
         .unwrap_err();
     assert!(error.to_string().contains("exactly one column"), "{error}");
 
+    let result = engine
+        .query("SELECT sale_id FROM sales WHERE region IN ('north', 'south') ORDER BY sale_id")
+        .unwrap();
+    let expected = engine
+        .query(
+            "SELECT sale_id FROM sales WHERE region = 'north' OR region = 'south' ORDER BY sale_id",
+        )
+        .unwrap();
+    assert_eq!(rows(&result), rows(&expected));
+
     let error = engine
-        .query("SELECT * FROM sales WHERE region IN ('north', 'south')")
+        .query("SELECT * FROM sales WHERE region IN ()")
         .unwrap_err();
-    assert!(
-        error.to_string().contains("value lists are not supported"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("cannot be empty"), "{error}");
 }
 
 #[test]
