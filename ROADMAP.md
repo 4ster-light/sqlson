@@ -45,7 +45,7 @@ Acceptance criteria: `cargo test --workspace`, `cargo clippy --workspace
 Acceptance criteria: every fix has a focused unit or CLI/integration test, and
 the full workspace checks above still pass.
 
-## Milestone 0.3 - Catalog scan seam and coercion hardening
+## Milestone 0.3 - Catalog scan seam and coercion hardening (completed)
 
 - [x] Introduce a backward-compatible `ScanRequest` (projection plus optional
       predicate, limit and statistics hints) with a default implementation that
@@ -65,7 +65,7 @@ Acceptance criteria: existing `Catalog` implementors compile unchanged, CSV
 filters can be applied during scanning with no semantic change, and all
 numeric boundary tests pass (including exact join keys).
 
-## Milestone 0.4 - Formats and richer tables
+## Milestone 0.4 - Formats and richer tables (completed)
 
 - [x] Parquet backend behind `Catalog`: directory catalog, schema/nullability
       mapping, projection pushdown, generated fixture tests and a shared SQL
@@ -92,7 +92,7 @@ join-order tests cover build-side choice, reordering and outer-join/`ON`
 preservation; decimal arithmetic and casts have boundary tests (precision,
 scale, overflow, null propagation, exact mixed-type comparisons and casts).
 
-## Milestone 0.5 - Write mode
+## Milestone 0.5 - Write mode (completed)
 
 - [x] `CREATE TABLE AS`, `CREATE TABLE`, `INSERT` (values and query),
       `COPY` (CSV from/to) and `DROP TABLE` with a mutable catalog.
@@ -110,7 +110,7 @@ snapshot. Implemented with one writer per directory, an append-only WAL (no
 compaction yet) and full-table internal checkpoints; residual limits are noted
 under deferred notes.
 
-## Milestone 0.6 - Query language and performance
+## Milestone 0.6 - Query language and performance (completed)
 
 - [x] Non-recursive CTEs (single/multiple, optional column lists), derived
       tables in `FROM` with aliases and optional column lists.
@@ -147,8 +147,8 @@ Acceptance criteria: subquery results match equivalent flattened queries on the
 integration fixtures; vectorized execution is covered by
 `crates/sqlson-integration-tests/tests/vectorized.rs` and the benchmark
 `cargo bench -p sqlson-integration-tests --bench vectorized`; benchmarks show
-measured improvements without changing query results. Parallel execution and
-planner cost decisions remain open for this milestone.
+measured improvements without changing query results. Finer planner cost
+decisions and remaining serial paths are recorded under deferred notes.
 
 ## Milestone 0.7 - CLI quality of life (completed)
 
@@ -168,6 +168,75 @@ planner cost decisions remain open for this milestone.
 
 Acceptance criteria: CLI tests cover non-interactive invocation and each new
 command; interactive behavior remains optional when input is not a terminal.
+
+## Milestone 0.8 - Everyday SQL expressions, set operations and richer aggregates
+
+- [ ] Everyday expressions and clauses: `CASE ... WHEN ... THEN ... ELSE ... END`
+      (searched and simple forms), `LIKE`/`ILIKE` (with optional `ESCAPE`),
+      `BETWEEN ... AND ...`, `IN (value, ...)` value lists with SQL null
+      semantics, `OFFSET`, and `FROM`-less `SELECT` queries.
+- [ ] Scalar string and null helpers: `substr`/`substring`, `trim`/`ltrim`/`rtrim`,
+      `concat`, `replace`, and `nullif`.
+- [ ] Set operations: `UNION [ALL]`, `INTERSECT [ALL]`, and `EXCEPT [ALL]`
+      with schema compatibility/type promotion, `ORDER BY`, `LIMIT`, and
+      `OFFSET` on combined queries.
+- [ ] Richer aggregates: `COUNT(DISTINCT expr)` (and `DISTINCT` modifiers on
+      other applicable aggregates) and `agg(...) FILTER (WHERE predicate)`.
+
+Acceptance criteria: unit and integration tests cover SQL null semantics,
+type coercion, precedence, and edge cases for every new expression, set
+operation, and aggregate form; parallel execution matches serial results.
+
+## Milestone 0.9 - Temporal types (`DATE` and `TIMESTAMP`)
+
+- [ ] Pure-Rust, zero-dependency `Date` (`i32` days since Unix epoch) and
+      naive/UTC `Timestamp` (`i64` microseconds since Unix epoch) types in
+      `sqlson-types`, with parsing, ISO-8601 formatting, exact ordering,
+      comparison, hashing, and casting.
+- [ ] CSV schema inference for unambiguous ISO-8601 dates (`YYYY-MM-DD`) and
+      timestamps (`YYYY-MM-DD[T ]HH:MM:SS[.ffffff][Z]`), with `--type`
+      overrides (for example `--type table.col=utf8`) to opt out per column.
+- [ ] SQL temporal literals (`DATE '...'`, `TIMESTAMP '...'`),
+      `CAST(... AS date|timestamp)`, temporal comparisons, date/timestamp
+      arithmetic, and `date_trunc` / `extract` functions.
+- [ ] Durable write-mode support for `DATE` and `TIMESTAMP` columns in WAL
+      records and table checkpoints, plus CLI table/CSV/JSON formatting.
+
+Acceptance criteria: boundary tests cover leap years, pre-1970 epochs,
+sub-second precision, overflow/parse errors, CSV inference/override behavior,
+sorting/grouping/joining on temporal keys, and write-mode reopen durability.
+
+## Milestone 0.10 - Parquet parity, unified directory catalog and CLI file ergonomics
+
+- [ ] Parquet read parity: map Parquet `DECIMAL`, `DATE32`/`DATE64`, and
+      `TIMESTAMP` columns into sqlson's `decimal`/`date`/`timestamp` types;
+      expose row-group `Catalog::table_statistics`; implement `Catalog::scan_with`
+      for row-group predicate pruning and limit pushdown; and support
+      multi-file Parquet table directories alongside single `.parquet` files.
+- [ ] Parquet import and export via `COPY`: `COPY ... TO 'file.parquet' WITH
+      (FORMAT PARQUET)` and `COPY ... FROM 'file.parquet' WITH (FORMAT PARQUET)`
+      (including inferring format from `.parquet` extension where unambiguous),
+      using atomic temporary-file writes.
+- [ ] Unified mixed-format directory catalog: keep `sqlson-storage` and
+      `sqlson-parquet` decoupled and introduce a composite `DirectoryCatalog`
+      in the `sqlson` facade so `Engine::open` auto-discovers CSV, `.csv.gz`,
+      and Parquet tables in the same directory alongside `.sqlson` write mode
+      (rejecting duplicate table stems across formats). Keep `--parquet` and
+      `Engine::open_parquet` as a Parquet-only mode.
+- [ ] Single-file and optional-path CLI/Engine ergonomics: accept a single
+      `.csv`, `.csv.gz`, or `.parquet` file directly (table named after the
+      file stem) in addition to directories, and allow omitting the path for
+      `FROM`-less queries.
+
+Acceptance criteria: CSV and Parquet share the same SQL smoke suite including
+decimals, dates, and timestamps; row-group pruning and statistics tests verify
+skipped row groups; `COPY` round-trips CSV <-> Parquet losslessly; mixed
+directories support cross-format joins and write overlays; and single-file /
+pathless CLI invocations are covered by CLI tests.
+
+> **Release target:** Cut the first bulk `v0.1.0` release after Milestones
+> 0.8–0.10 are complete, following the release checklist in
+> [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Deferred notes
 

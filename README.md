@@ -567,16 +567,27 @@ subqueries, gzip, multi-file directory, configurable-null-marker and headerless
 CSV storage, CSV-side predicate, limit and statistics pushdown through the
 `ScanRequest` seam, a read-only Parquet backend behind `Catalog`, durable
 write mode (`CREATE TABLE AS`, `CREATE TABLE`, `INSERT`, `COPY`, `DROP TABLE`)
-with WAL recovery, table checkpoints, a buffer pool and read snapshots, and CLI
-quality of life (file-backed REPL history, tab completion, `.mode`, and writing
-results to files).
+with WAL recovery, table checkpoints, a buffer pool and read snapshots,
+vectorized execution (selection vectors, late materialization, string
+dictionaries, radix joins, statistics) with parallel morsel-driven execution,
+and CLI quality of life (file-backed REPL history, tab completion, `.mode`,
+and writing results to files).
 
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
-1. Execution performance: parallel morsel-driven execution (selection vectors,
-   late materialization, string dictionaries, radix joins and statistics are
-   implemented).
+1. Everyday SQL expressions, set operations and richer aggregates: `CASE WHEN`,
+   `LIKE`/`ILIKE`, `BETWEEN`, `IN` value lists, `OFFSET`, `FROM`-less `SELECT`,
+   string/null helpers (`substr`, `trim`, `concat`, `replace`, `nullif`),
+   `UNION`/`INTERSECT`/`EXCEPT`, `COUNT(DISTINCT ...)` and aggregate `FILTER`.
+2. Temporal types: zero-dependency `DATE` and naive/UTC `TIMESTAMP` with
+   ISO-8601 CSV inference, literals, casts, comparisons, `date_trunc`/`extract`
+   and write-mode persistence.
+3. Parquet parity, unified directory catalog and CLI file ergonomics: Parquet
+   `DECIMAL`/`DATE`/`TIMESTAMP` mapping, row-group statistics and predicate/limit
+   pruning, multi-file Parquet directories, `COPY` Parquet import/export, a
+   composite `DirectoryCatalog` in `Engine::open` for mixed CSV+Parquet
+   directories, and single-file / optional-path CLI invocation.
 
 ## Contributing
 
