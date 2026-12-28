@@ -8,7 +8,20 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
 ### Added
+
+- Initial workspace with lexer, parser, logical/physical planner, vectorized
+  executor, mmap/buffered CSV storage, Parquet backend, embedding facade, CLI
+  and integration tests (Milestones 0.1–0.10).
+- Core SQL surface: `SELECT` projections, `WHERE`, `GROUP BY`, aggregates,
+  `DISTINCT`, `HAVING`, `ORDER BY` expressions/ordinals/aliases, `LIMIT`,
+  `INNER`/`LEFT`/`RIGHT`/`FULL` joins, `CAST` and scalar functions (`lower`,
+  `upper`, `length`, `abs`, `round`, `floor`, `ceil`, `coalesce`).
+- CSV schema inference with type overrides, delimiter and sample-row options,
+  CLI with table/CSV/JSON output plus a REPL, and a Nix flake with fmt, clippy,
+  test and package checks.
 
 - Parquet read parity in `sqlson-parquet`: `DECIMAL128` (precision <= 38, scale
   0..=18), `DATE32`/`DATE64`, and naive/UTC `TIMESTAMP` (s/ms/us/ns) decoding;
@@ -184,8 +197,6 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   checklist and tag convention.
 - `ScanRequest` and `Catalog::scan_with` as a backward-compatible scan
   pushdown seam; the default implementation delegates to `Catalog::scan`, and
-- `ScanRequest` and `Catalog::scan_with` as a backward-compatible scan
-  pushdown seam; the default implementation delegates to `Catalog::scan`, and
   the executor routes scans through it with structured predicate, limit and
   statistics hints.
 - Dependency-safe `ScanExpr`, `ScanOperand`, `ScanComparison`, `TableStatistics`
@@ -321,20 +332,6 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
   `NaN` and `i64::MAX` boundary comparisons.
 - Fixed REPL prompts and banner leaking into non-interactive/captured input
   runs when process stdin happened to be a terminal.
-
-## [0.1.0]
-
-### Added
-
-- Initial 9-crate workspace with lexer, parser, logical/physical planner,
-  vectorized executor, mmap CSV storage, embedding facade, CLI and integration
-  tests.
-- `SELECT` projections, `WHERE`, `GROUP BY`, aggregates, `DISTINCT`, `HAVING`,
-  `ORDER BY` expressions/ordinals/aliases, `LIMIT`, `INNER`/`LEFT`/`RIGHT`/`FULL`
-  joins, `CAST` and scalar functions.
-- CSV schema inference with type overrides, delimiter and sample-row options.
-- CLI with table, CSV and JSON output plus a basic REPL, and a Nix flake with
-  fmt, clippy, test and package checks.
 
 [Unreleased]: https://github.com/4ster-light/sqlson/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/4ster-light/sqlson/releases/tag/v0.1.0
