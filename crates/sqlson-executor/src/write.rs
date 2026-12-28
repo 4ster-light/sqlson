@@ -258,6 +258,8 @@ fn csv_value(value: &Value, delimiter: u8) -> String {
         Value::Int64(value) => value.to_string(),
         Value::Float64(value) => format!("{value:?}"),
         Value::Decimal(value) => value.to_string(),
+        Value::Date(value) => value.to_string(),
+        Value::Timestamp(value) => value.to_string(),
         Value::Utf8(value) => csv_field(value, delimiter),
     }
 }

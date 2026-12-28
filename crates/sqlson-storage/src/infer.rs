@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use sqlson_types::{DataType, Decimal, Error, Field, Result, Schema};
+use sqlson_types::{DataType, Date, Decimal, Error, Field, Result, Schema, Timestamp};
 
 use crate::CsvOptions;
 use crate::csv::{RecordReader, decode_field, is_null_marker};
@@ -271,6 +271,12 @@ pub(crate) fn detect_type(text: &str) -> DataType {
     if trimmed.parse::<f64>().is_ok() {
         return DataType::Float64;
     }
+    if Date::parse(trimmed).is_ok() {
+        return DataType::Date;
+    }
+    if Timestamp::parse_strict(trimmed).is_ok() {
+        return DataType::Timestamp;
+    }
     DataType::Utf8
 }
 
@@ -286,7 +292,10 @@ mod tests {
         assert_eq!(detect_type("-1.5"), DataType::Decimal);
         assert_eq!(detect_type("1e3"), DataType::Float64);
         assert_eq!(detect_type("TRUE"), DataType::Boolean);
-        assert_eq!(detect_type("2024-01-01"), DataType::Utf8);
+        assert_eq!(detect_type("2024-01-01"), DataType::Date);
+        assert_eq!(detect_type("2024-01-01T12:34:56Z"), DataType::Timestamp);
+        assert_eq!(detect_type("2024-01-01 12:34:56.123"), DataType::Timestamp);
+        assert_eq!(detect_type("2024-02-30"), DataType::Utf8);
         assert_eq!(detect_type("1.2.3"), DataType::Utf8);
     }
 

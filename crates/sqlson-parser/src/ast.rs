@@ -314,6 +314,10 @@ pub enum CastTarget {
     Float64,
     /// `decimal`
     Decimal,
+    /// `date`
+    Date,
+    /// `timestamp`
+    Timestamp,
     /// `utf8`
     Utf8,
     /// `boolean`
@@ -330,6 +334,8 @@ impl CastTarget {
             sqlson_types::DataType::Int64 => Some(Self::Int64),
             sqlson_types::DataType::Float64 => Some(Self::Float64),
             sqlson_types::DataType::Decimal => Some(Self::Decimal),
+            sqlson_types::DataType::Date => Some(Self::Date),
+            sqlson_types::DataType::Timestamp => Some(Self::Timestamp),
             sqlson_types::DataType::Utf8 => Some(Self::Utf8),
             sqlson_types::DataType::Null => None,
         }
@@ -342,6 +348,8 @@ impl CastTarget {
             Self::Int64 => "int64",
             Self::Float64 => "float64",
             Self::Decimal => "decimal",
+            Self::Date => "date",
+            Self::Timestamp => "timestamp",
             Self::Utf8 => "utf8",
             Self::Boolean => "boolean",
         }
@@ -354,6 +362,8 @@ impl CastTarget {
             Self::Int64 => sqlson_types::DataType::Int64,
             Self::Float64 => sqlson_types::DataType::Float64,
             Self::Decimal => sqlson_types::DataType::Decimal,
+            Self::Date => sqlson_types::DataType::Date,
+            Self::Timestamp => sqlson_types::DataType::Timestamp,
             Self::Utf8 => sqlson_types::DataType::Utf8,
             Self::Boolean => sqlson_types::DataType::Boolean,
         }
@@ -415,6 +425,10 @@ pub enum Literal {
     Float64(f64),
     /// Exact decimal literal.
     Decimal(sqlson_types::Decimal),
+    /// Calendar date literal (`DATE 'YYYY-MM-DD'`).
+    Date(sqlson_types::Date),
+    /// Timestamp literal (`TIMESTAMP '...'`).
+    Timestamp(sqlson_types::Timestamp),
     /// String literal.
     Utf8(String),
 }
@@ -427,6 +441,8 @@ impl fmt::Display for Literal {
             Self::Int64(value) => write!(f, "{value}"),
             Self::Float64(value) => write!(f, "{value}"),
             Self::Decimal(value) => write!(f, "{value}"),
+            Self::Date(value) => write!(f, "DATE '{value}'"),
+            Self::Timestamp(value) => write!(f, "TIMESTAMP '{value}'"),
             Self::Utf8(value) => write!(f, "'{}'", value.replace('\'', "''")),
         }
     }

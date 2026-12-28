@@ -269,6 +269,8 @@ fn json_value(value: &Value) -> JsonValue {
                 Err(_) => JsonValue::String(text),
             }
         }
+        Value::Date(value) => JsonValue::String(value.to_string()),
+        Value::Timestamp(value) => JsonValue::String(value.to_string()),
         Value::Utf8(value) => JsonValue::String(value.clone()),
     }
 }

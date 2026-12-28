@@ -115,6 +115,10 @@ pub enum ScalarFunction {
     Replace,
     /// Returns `NULL` when the two arguments compare equal, otherwise the first.
     NullIf,
+    /// Truncates a date or timestamp to a calendar/clock unit.
+    DateTrunc,
+    /// Extracts a numeric field from a date or timestamp.
+    Extract,
 }
 
 impl ScalarFunction {
@@ -137,6 +141,8 @@ impl ScalarFunction {
             "concat" => Some(Self::Concat),
             "replace" => Some(Self::Replace),
             "nullif" => Some(Self::NullIf),
+            "date_trunc" => Some(Self::DateTrunc),
+            "extract" | "date_part" => Some(Self::Extract),
             _ => None,
         }
     }
@@ -160,6 +166,8 @@ impl ScalarFunction {
             Self::Concat => "concat",
             Self::Replace => "replace",
             Self::NullIf => "nullif",
+            Self::DateTrunc => "date_trunc",
+            Self::Extract => "extract",
         }
     }
 
@@ -257,7 +265,28 @@ impl ScalarFunction {
                 }
                 Ok(arguments[0])
             }
+            Self::DateTrunc => {
+                require_arity(name, arguments, 2)?;
+                require_text_type(arguments[0], name)?;
+                require_temporal_type(arguments[1], name)?;
+                Ok(arguments[1])
+            }
+            Self::Extract => {
+                require_arity(name, arguments, 2)?;
+                require_text_type(arguments[0], name)?;
+                require_temporal_type(arguments[1], name)?;
+                Ok(DataType::Int64)
+            }
         }
+    }
+}
+
+fn require_temporal_type(data_type: DataType, context: &str) -> Result<()> {
+    match data_type {
+        DataType::Date | DataType::Timestamp | DataType::Null => Ok(()),
+        other => Err(Error::type_error(format!(
+            "{context} expects a date or timestamp argument, found {other}"
+        ))),
     }
 }
 
@@ -292,7 +321,7 @@ fn require_int_type(data_type: DataType, context: &str) -> Result<()> {
 /// The set of scalar functions available in queries.
 #[must_use]
 pub fn scalar_function_names() -> &'static str {
-    "lower, upper, length, abs, round, floor, ceil, coalesce, substr, trim, ltrim, rtrim, concat, replace, nullif"
+    "lower, upper, length, abs, round, floor, ceil, coalesce, substr, trim, ltrim, rtrim, concat, replace, nullif, date_trunc, extract"
 }
 
 /// An expression in a logical plan.
@@ -551,14 +580,31 @@ impl fmt::Display for LogicalExpr {
 /// Validates a `CAST` from `data_type` to `target`.
 pub(crate) fn validate_cast(data_type: DataType, target: CastTarget) -> Result<()> {
     match (data_type, target) {
-        (DataType::Boolean, CastTarget::Int64 | CastTarget::Float64 | CastTarget::Decimal) => {
-            Err(Error::type_error(
-                "cannot cast a boolean to a number; use CAST(... AS utf8) first if the value is text",
-            ))
-        }
+        (
+            DataType::Boolean,
+            CastTarget::Int64
+            | CastTarget::Float64
+            | CastTarget::Decimal
+            | CastTarget::Date
+            | CastTarget::Timestamp,
+        ) => Err(Error::type_error(
+            "cannot cast a boolean to a number or temporal value; use CAST(... AS utf8) first if the value is text",
+        )),
         (DataType::Int64 | DataType::Float64 | DataType::Decimal, CastTarget::Boolean) => Err(
             Error::type_error("cannot cast a number to a boolean; compare with 0 instead"),
         ),
+        (
+            DataType::Int64 | DataType::Float64 | DataType::Decimal,
+            CastTarget::Date | CastTarget::Timestamp,
+        ) => Err(Error::type_error(format!(
+            "cannot cast {data_type} to {target}"
+        ))),
+        (
+            DataType::Date | DataType::Timestamp,
+            CastTarget::Boolean | CastTarget::Int64 | CastTarget::Float64 | CastTarget::Decimal,
+        ) => Err(Error::type_error(format!(
+            "cannot cast {data_type} to {target}"
+        ))),
         _ => Ok(()),
     }
 }
@@ -596,13 +642,7 @@ pub(crate) fn logical_type(expr: &LogicalExpr, schema: &Schema) -> Result<DataTy
             let left_type = logical_type(left, schema)?;
             let right_type = logical_type(right, schema)?;
             validate_binary_types(*op, left_type, right_type)?;
-            Ok(
-                if op.is_comparison() || matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    DataType::Boolean
-                } else {
-                    DataType::common(left_type, right_type).unwrap_or(DataType::Null)
-                },
-            )
+            Ok(binary_result_type(*op, left_type, right_type))
         }
         LogicalExpr::IsNull { expr, .. } => {
             logical_type(expr, schema)?;
@@ -862,11 +902,7 @@ impl ScalarExpr {
                 UnaryOp::Negate | UnaryOp::Plus => expr.data_type(),
             },
             Self::Binary { op, left, right } => {
-                if op.is_comparison() || matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    DataType::Boolean
-                } else {
-                    DataType::common(left.data_type(), right.data_type()).unwrap_or(DataType::Null)
-                }
+                binary_result_type(*op, left.data_type(), right.data_type())
             }
             Self::IsNull { .. } => DataType::Boolean,
             Self::Cast { target, .. } => target.data_type(),
@@ -996,6 +1032,8 @@ pub(crate) fn literal_to_value(literal: &Literal) -> Value {
         Literal::Int64(value) => Value::Int64(*value),
         Literal::Float64(value) => Value::Float64(*value),
         Literal::Decimal(value) => Value::Decimal(*value),
+        Literal::Date(value) => Value::Date(*value),
+        Literal::Timestamp(value) => Value::Timestamp(*value),
         Literal::Utf8(value) => Value::Utf8(value.clone()),
     }
 }
@@ -1026,6 +1064,7 @@ pub fn comparable(left: DataType, right: DataType) -> bool {
         || right == DataType::Null
         || left == right
         || (left.is_numeric() && right.is_numeric())
+        || (left.is_temporal() && right.is_temporal())
 }
 
 /// Strict common type for SQL expressions (`CASE` branches, set operations).
@@ -1044,6 +1083,9 @@ pub(crate) fn common_expr_type(left: DataType, right: DataType) -> Option<DataTy
         | (DataType::Float64, DataType::Int64)
         | (DataType::Decimal, DataType::Float64)
         | (DataType::Float64, DataType::Decimal) => Some(DataType::Float64),
+        (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date) => {
+            Some(DataType::Timestamp)
+        }
         _ => None,
     }
 }
@@ -1122,6 +1164,19 @@ pub(crate) fn require_text(data_type: DataType, context: &str) -> Result<()> {
     require_text_type(data_type, context)
 }
 
+fn binary_result_type(op: BinaryOp, left: DataType, right: DataType) -> DataType {
+    if op.is_comparison() || matches!(op, BinaryOp::And | BinaryOp::Or) {
+        return DataType::Boolean;
+    }
+    match (op, left, right) {
+        (BinaryOp::Add, DataType::Date, DataType::Int64 | DataType::Null)
+        | (BinaryOp::Add, DataType::Int64 | DataType::Null, DataType::Date)
+        | (BinaryOp::Subtract, DataType::Date, DataType::Int64 | DataType::Null) => DataType::Date,
+        (BinaryOp::Subtract, DataType::Date, DataType::Date) => DataType::Int64,
+        _ => DataType::common(left, right).unwrap_or(DataType::Null),
+    }
+}
+
 pub(crate) fn validate_binary_types(op: BinaryOp, left: DataType, right: DataType) -> Result<()> {
     if matches!(op, BinaryOp::And | BinaryOp::Or) {
         require_boolean_type(left, op.as_str())?;
@@ -1134,6 +1189,30 @@ pub(crate) fn validate_binary_types(op: BinaryOp, left: DataType, right: DataTyp
         }
         return Err(Error::type_error(format!(
             "cannot compare {left} with {right}"
+        )));
+    }
+    if matches!(
+        (op, left, right),
+        (
+            BinaryOp::Add,
+            DataType::Date,
+            DataType::Int64 | DataType::Null
+        ) | (
+            BinaryOp::Add,
+            DataType::Int64 | DataType::Null,
+            DataType::Date
+        ) | (
+            BinaryOp::Subtract,
+            DataType::Date,
+            DataType::Int64 | DataType::Date | DataType::Null
+        )
+    ) {
+        return Ok(());
+    }
+    if left.is_temporal() || right.is_temporal() {
+        return Err(Error::type_error(format!(
+            "arithmetic {} on {left} and {right} is not supported",
+            op.as_str()
         )));
     }
     require_numeric_type(left, op.as_str())?;

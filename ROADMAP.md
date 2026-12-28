@@ -187,19 +187,19 @@ Acceptance criteria: unit and integration tests cover SQL null semantics,
 type coercion, precedence, and edge cases for every new expression, set
 operation, and aggregate form; parallel execution matches serial results.
 
-## Milestone 0.9 - Temporal types (`DATE` and `TIMESTAMP`)
+## Milestone 0.9 - Temporal types (`DATE` and `TIMESTAMP`) (completed)
 
-- [ ] Pure-Rust, zero-dependency `Date` (`i32` days since Unix epoch) and
+- [x] Pure-Rust, zero-dependency `Date` (`i32` days since Unix epoch) and
       naive/UTC `Timestamp` (`i64` microseconds since Unix epoch) types in
       `sqlson-types`, with parsing, ISO-8601 formatting, exact ordering,
       comparison, hashing, and casting.
-- [ ] CSV schema inference for unambiguous ISO-8601 dates (`YYYY-MM-DD`) and
+- [x] CSV schema inference for unambiguous ISO-8601 dates (`YYYY-MM-DD`) and
       timestamps (`YYYY-MM-DD[T ]HH:MM:SS[.ffffff][Z]`), with `--type`
       overrides (for example `--type table.col=utf8`) to opt out per column.
-- [ ] SQL temporal literals (`DATE '...'`, `TIMESTAMP '...'`),
+- [x] SQL temporal literals (`DATE '...'`, `TIMESTAMP '...'`),
       `CAST(... AS date|timestamp)`, temporal comparisons, date/timestamp
       arithmetic, and `date_trunc` / `extract` functions.
-- [ ] Durable write-mode support for `DATE` and `TIMESTAMP` columns in WAL
+- [x] Durable write-mode support for `DATE` and `TIMESTAMP` columns in WAL
       records and table checkpoints, plus CLI table/CSV/JSON formatting.
 
 Acceptance criteria: boundary tests cover leap years, pre-1970 epochs,

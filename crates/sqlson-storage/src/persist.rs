@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlson_types::{DataType, Decimal, Error, Field, Result, Schema, Value};
+use sqlson_types::{DataType, Date, Decimal, Error, Field, Result, Schema, Timestamp, Value};
 
 const TABLE_MAGIC: &[u8] = b"SQLSON_TABLE_V1";
 const WAL_MAGIC: &str = "SQLSON_WAL_V1";
@@ -480,6 +480,14 @@ fn push_value(bytes: &mut Vec<u8>, value: &Value) -> Result<()> {
             bytes.extend_from_slice(&value.mantissa().to_le_bytes());
             bytes.push(value.scale());
         }
+        Value::Date(value) => {
+            bytes.push(6);
+            bytes.extend_from_slice(&value.days().to_le_bytes());
+        }
+        Value::Timestamp(value) => {
+            bytes.push(7);
+            bytes.extend_from_slice(&value.micros().to_le_bytes());
+        }
     }
     Ok(())
 }
@@ -492,6 +500,8 @@ fn type_tag(data_type: DataType) -> u8 {
         DataType::Float64 => 3,
         DataType::Utf8 => 4,
         DataType::Decimal => 5,
+        DataType::Date => 6,
+        DataType::Timestamp => 7,
     }
 }
 
@@ -503,6 +513,8 @@ fn type_from_tag(tag: u8) -> Option<DataType> {
         3 => Some(DataType::Float64),
         4 => Some(DataType::Utf8),
         5 => Some(DataType::Decimal),
+        6 => Some(DataType::Date),
+        7 => Some(DataType::Timestamp),
         _ => None,
     }
 }
@@ -628,6 +640,20 @@ impl<'a> Cursor<'a> {
                 Decimal::new(mantissa, scale)
                     .map(Value::Decimal)
                     .map_err(|error| Error::Internal(format!("invalid persisted decimal: {error}")))
+            }
+            6 => {
+                let days = i32::from_le_bytes(self.read_u32()?.to_le_bytes());
+                Date::from_days(days)
+                    .map(Value::Date)
+                    .map_err(|error| Error::Internal(format!("invalid persisted date: {error}")))
+            }
+            7 => {
+                let micros = i64::from_le_bytes(self.read_u64()?.to_le_bytes());
+                Timestamp::from_micros(micros)
+                    .map(Value::Timestamp)
+                    .map_err(|error| {
+                        Error::Internal(format!("invalid persisted timestamp: {error}"))
+                    })
             }
             _ => Err(Error::Internal("unknown persisted value tag".to_string())),
         }

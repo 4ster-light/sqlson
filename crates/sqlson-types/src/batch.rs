@@ -6,6 +6,7 @@ use crate::decimal::Decimal;
 use crate::error::{Error, Result};
 use crate::schema::Schema;
 use crate::selection::SelectionVector;
+use crate::temporal::{Date, Timestamp};
 use crate::value::{DataType, Value, ValueRef, int64_to_float64};
 
 /// Target number of rows in a batch.
@@ -25,6 +26,10 @@ pub enum Array {
     Float64(Vec<Option<f64>>),
     /// Decimal column.
     Decimal(Vec<Option<Decimal>>),
+    /// Calendar date column.
+    Date(Vec<Option<Date>>),
+    /// Naive/UTC timestamp column.
+    Timestamp(Vec<Option<Timestamp>>),
     /// Text column.
     Utf8(Vec<Option<String>>),
     /// A column that is null in every row.
@@ -40,6 +45,8 @@ impl Array {
             Self::Int64(values) => values.len(),
             Self::Float64(values) => values.len(),
             Self::Decimal(values) => values.len(),
+            Self::Date(values) => values.len(),
+            Self::Timestamp(values) => values.len(),
             Self::Utf8(values) => values.len(),
             Self::Null(len) => *len,
         }
@@ -59,6 +66,8 @@ impl Array {
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
             Self::Decimal(_) => DataType::Decimal,
+            Self::Date(_) => DataType::Date,
+            Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
             Self::Null(_) => DataType::Null,
         }
@@ -84,6 +93,14 @@ impl Array {
                 Some(value) => Value::Decimal(*value),
                 None => Value::Null,
             }),
+            Self::Date(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Date(*value),
+                None => Value::Null,
+            }),
+            Self::Timestamp(values) => values.get(index).map(|value| match value {
+                Some(value) => Value::Timestamp(*value),
+                None => Value::Null,
+            }),
             Self::Utf8(values) => values.get(index).map(|value| match value {
                 Some(value) => Value::Utf8(value.clone()),
                 None => Value::Null,
@@ -100,6 +117,8 @@ impl Array {
             Self::Int64(values) => values.get(index).is_none_or(Option::is_none),
             Self::Float64(values) => values.get(index).is_none_or(Option::is_none),
             Self::Decimal(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Date(values) => values.get(index).is_none_or(Option::is_none),
+            Self::Timestamp(values) => values.get(index).is_none_or(Option::is_none),
             Self::Utf8(values) => values.get(index).is_none_or(Option::is_none),
             Self::Null(_) => true,
         }
@@ -129,6 +148,16 @@ impl Array {
                 .copied()
                 .flatten()
                 .map_or(ValueRef::Null, ValueRef::Decimal),
+            Self::Date(values) => values
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(ValueRef::Null, ValueRef::Date),
+            Self::Timestamp(values) => values
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or(ValueRef::Null, ValueRef::Timestamp),
             Self::Utf8(values) => values
                 .get(index)
                 .and_then(|value| value.as_deref())
@@ -162,6 +191,18 @@ impl Array {
                     .collect(),
             ),
             Self::Decimal(values) => Self::Decimal(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).copied().flatten())
+                    .collect(),
+            ),
+            Self::Date(values) => Self::Date(
+                indices
+                    .iter()
+                    .map(|index| values.get(*index).copied().flatten())
+                    .collect(),
+            ),
+            Self::Timestamp(values) => Self::Timestamp(
                 indices
                     .iter()
                     .map(|index| values.get(*index).copied().flatten())
@@ -204,6 +245,18 @@ impl Array {
                     .collect(),
             ),
             Self::Decimal(values) => Self::Decimal(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
+                    .collect(),
+            ),
+            Self::Date(values) => Self::Date(
+                indices
+                    .iter()
+                    .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
+                    .collect(),
+            ),
+            Self::Timestamp(values) => Self::Timestamp(
                 indices
                     .iter()
                     .map(|index| index.and_then(|index| values.get(index).copied().flatten()))
@@ -254,6 +307,10 @@ pub enum ArrayBuilder {
     Float64(Vec<Option<f64>>),
     /// Builds a decimal column.
     Decimal(Vec<Option<Decimal>>),
+    /// Builds a calendar date column.
+    Date(Vec<Option<Date>>),
+    /// Builds a naive/UTC timestamp column.
+    Timestamp(Vec<Option<Timestamp>>),
     /// Builds a text column.
     Utf8(Vec<Option<String>>),
     /// Builds an all-null column.
@@ -275,6 +332,8 @@ impl ArrayBuilder {
             DataType::Int64 => Self::Int64(Vec::with_capacity(capacity)),
             DataType::Float64 => Self::Float64(Vec::with_capacity(capacity)),
             DataType::Decimal => Self::Decimal(Vec::with_capacity(capacity)),
+            DataType::Date => Self::Date(Vec::with_capacity(capacity)),
+            DataType::Timestamp => Self::Timestamp(Vec::with_capacity(capacity)),
             DataType::Utf8 => Self::Utf8(Vec::with_capacity(capacity)),
             DataType::Null => Self::Null(0),
         }
@@ -288,6 +347,8 @@ impl ArrayBuilder {
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
             Self::Decimal(_) => DataType::Decimal,
+            Self::Date(_) => DataType::Date,
+            Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
             Self::Null(_) => DataType::Null,
         }
@@ -314,6 +375,13 @@ impl ArrayBuilder {
                 values.push(Some(Decimal::from_i64(*value)));
             }
             (Self::Decimal(values), Value::Null) => values.push(None),
+            (Self::Date(values), Value::Date(value)) => values.push(Some(*value)),
+            (Self::Date(values), Value::Null) => values.push(None),
+            (Self::Timestamp(values), Value::Timestamp(value)) => values.push(Some(*value)),
+            (Self::Timestamp(values), Value::Date(value)) => {
+                values.push(Some(value.to_timestamp()));
+            }
+            (Self::Timestamp(values), Value::Null) => values.push(None),
             (Self::Utf8(values), Value::Utf8(value)) => values.push(Some(value.clone())),
             (Self::Utf8(values), Value::Null) => values.push(None),
             (Self::Null(len), Value::Null) => *len += 1,
@@ -335,6 +403,8 @@ impl ArrayBuilder {
             Self::Int64(values) => values.push(None),
             Self::Float64(values) => values.push(None),
             Self::Decimal(values) => values.push(None),
+            Self::Date(values) => values.push(None),
+            Self::Timestamp(values) => values.push(None),
             Self::Utf8(values) => values.push(None),
             Self::Null(len) => *len += 1,
         }
@@ -348,6 +418,8 @@ impl ArrayBuilder {
             Self::Int64(values) => values.len(),
             Self::Float64(values) => values.len(),
             Self::Decimal(values) => values.len(),
+            Self::Date(values) => values.len(),
+            Self::Timestamp(values) => values.len(),
             Self::Utf8(values) => values.len(),
             Self::Null(len) => *len,
         }
@@ -385,6 +457,15 @@ impl ArrayBuilder {
             (Self::Decimal(values), Array::Int64(source)) => {
                 values.extend(source.iter().map(|value| value.map(Decimal::from_i64)));
             }
+            (Self::Date(values), Array::Date(source)) => {
+                values.extend(source.iter().copied());
+            }
+            (Self::Timestamp(values), Array::Timestamp(source)) => {
+                values.extend(source.iter().copied());
+            }
+            (Self::Timestamp(values), Array::Date(source)) => {
+                values.extend(source.iter().map(|value| value.map(Date::to_timestamp)));
+            }
             (Self::Utf8(values), Array::Utf8(source)) => {
                 values.extend(source.iter().cloned());
             }
@@ -413,6 +494,8 @@ impl ArrayBuilder {
             Self::Int64(values) => Array::Int64(values),
             Self::Float64(values) => Array::Float64(values),
             Self::Decimal(values) => Array::Decimal(values),
+            Self::Date(values) => Array::Date(values),
+            Self::Timestamp(values) => Array::Timestamp(values),
             Self::Utf8(values) => Array::Utf8(values),
             Self::Null(len) => Array::Null(len),
         }

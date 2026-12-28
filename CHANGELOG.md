@@ -10,6 +10,24 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Zero-dependency proleptic Gregorian `Date` (`i32` days since `1970-01-01`) and
+  naive/UTC `Timestamp` (`i64` microseconds since `1970-01-01 00:00:00`) types
+  in `sqlson-types` (re-exported from `sqlson`), covering `0001-01-01` through
+  `9999-12-31` with Euclidean pre-1970 handling, exact cross-type comparisons,
+  consistent `Key` equality/hashing across midnight `Date`/`Timestamp` pairs,
+  and `Array::Date`/`Array::Timestamp` columns.
+- ISO-8601 CSV inference for `date` (`YYYY-MM-DD`) and `timestamp`
+  (`YYYY-MM-DD[T ]HH:MM:SS[.f{1..9}][Z]`), promoting `date`+`timestamp` to
+  `timestamp` and supporting `--type table.col=utf8` overrides.
+- Contextual SQL `DATE '...'` and `TIMESTAMP '...'` literals (keeping `date`
+  and `timestamp` unreserved as column names), `CAST(... AS date|timestamp)`,
+  date arithmetic (`date + int`, `int + date`, `date - int`, `date - date`),
+  `date_trunc`, `extract(field FROM expr)` / `extract('field', expr)` /
+  `date_part`, and `Date`/`Timestamp` join-key coercion.
+- WAL/checkpoint persistence tags (6 and 7), `COPY TO` CSV formatting, CLI
+  table/CSV/JSON formatting, REPL keyword completions, and integration tests in
+  `tests/temporal.rs`.
+
 - Everyday SQL expressions and clauses: searched and simple `CASE ... WHEN ... THEN ... [ELSE ...] END`
   with short-circuit branch evaluation, `[NOT] LIKE` / `[NOT] ILIKE` with
   optional contextual `ESCAPE`, `[NOT] BETWEEN ... AND ...`, `[NOT] IN (value, ...)`

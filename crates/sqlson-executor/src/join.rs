@@ -737,6 +737,8 @@ fn null_array(data_type: DataType, rows: usize) -> Array {
         DataType::Int64 => Array::Int64(vec![None; rows]),
         DataType::Float64 => Array::Float64(vec![None; rows]),
         DataType::Decimal => Array::Decimal(vec![None; rows]),
+        DataType::Date => Array::Date(vec![None; rows]),
+        DataType::Timestamp => Array::Timestamp(vec![None; rows]),
         DataType::Utf8 => Array::Utf8(vec![None; rows]),
         DataType::Null => Array::Null(rows),
     }

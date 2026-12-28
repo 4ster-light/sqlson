@@ -224,9 +224,14 @@ Supported:
 - `LIMIT` and `OFFSET`
 - `CAST` and the scalar functions `lower`, `upper`, `length`, `abs`, `round`,
   `floor`, `ceil`, `coalesce`, `substr`/`substring`, `trim`, `ltrim`, `rtrim`,
-  `concat`, `replace`, `nullif`
+  `concat`, `replace`, `nullif`, `date_trunc`, `extract`/`date_part`
 - Exact `decimal` values with decimal literals, `CAST(... AS decimal)`,
   arithmetic, comparisons, aggregate functions and `ORDER BY`
+- Calendar `date` and naive/UTC `timestamp` values with `DATE '...'` and
+  `TIMESTAMP '...'` literals, `CAST(... AS date|timestamp)`, ISO-8601 CSV
+  inference (override with `--type table.col=utf8`), exact cross-type
+  comparisons/joins, date arithmetic (`date ± int`, `date - date`),
+  `date_trunc`, `extract` and durable write-mode persistence
 - `CREATE TABLE [IF NOT EXISTS] name AS SELECT ...` and
   `CREATE TABLE [IF NOT EXISTS] name (column type [NOT NULL], ...)`
 - `INSERT INTO name [(columns)] VALUES (...), ...` and
@@ -582,10 +587,7 @@ and writing results to files).
 Planned next milestones (details, completed items and acceptance criteria are
 in [ROADMAP.md](ROADMAP.md)):
 
-1. Temporal types: zero-dependency `DATE` and naive/UTC `TIMESTAMP` with
-   ISO-8601 CSV inference, literals, casts, comparisons, `date_trunc`/`extract`
-   and write-mode persistence.
-2. Parquet parity, unified directory catalog and CLI file ergonomics: Parquet
+1. Parquet parity, unified directory catalog and CLI file ergonomics: Parquet
    `DECIMAL`/`DATE`/`TIMESTAMP` mapping, row-group statistics and predicate/limit
    pruning, multi-file Parquet directories, `COPY` Parquet import/export, a
    composite `DirectoryCatalog` in `Engine::open` for mixed CSV+Parquet

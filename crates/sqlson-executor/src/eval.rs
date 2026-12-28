@@ -683,7 +683,63 @@ fn call_function(function: ScalarFunction, columns: &[Array]) -> Result<Array> {
         ScalarFunction::Concat => text_concat(columns, rows),
         ScalarFunction::Replace => text_replace(columns, rows),
         ScalarFunction::NullIf => eval_nullif(columns, rows),
+        ScalarFunction::DateTrunc => eval_date_trunc(columns, rows),
+        ScalarFunction::Extract => eval_extract(columns, rows),
     }
+}
+
+fn eval_date_trunc(columns: &[Array], rows: usize) -> Result<Array> {
+    let (Some(unit_col), Some(target_col)) = (columns.first(), columns.get(1)) else {
+        return Err(Error::Internal(
+            "date_trunc expects exactly 2 arguments".to_string(),
+        ));
+    };
+    let mut builder = ArrayBuilder::with_capacity(target_col.data_type(), rows);
+    for row in 0..rows {
+        let ValueRef::Utf8(unit) = unit_col.value_ref(row) else {
+            builder.push_null();
+            continue;
+        };
+        match target_col.value_ref(row) {
+            ValueRef::Null => builder.push_null(),
+            ValueRef::Date(date) => builder.push(&Value::Date(date.trunc(unit)?))?,
+            ValueRef::Timestamp(ts) => builder.push(&Value::Timestamp(ts.trunc(unit)?))?,
+            other => {
+                return Err(Error::type_error(format!(
+                    "date_trunc expects a date or timestamp, found {}",
+                    other.data_type()
+                )));
+            }
+        }
+    }
+    Ok(builder.finish())
+}
+
+fn eval_extract(columns: &[Array], rows: usize) -> Result<Array> {
+    let (Some(field_col), Some(target_col)) = (columns.first(), columns.get(1)) else {
+        return Err(Error::Internal(
+            "extract expects exactly 2 arguments".to_string(),
+        ));
+    };
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let ValueRef::Utf8(field) = field_col.value_ref(row) else {
+            output.push(None);
+            continue;
+        };
+        match target_col.value_ref(row) {
+            ValueRef::Null => output.push(None),
+            ValueRef::Date(date) => output.push(Some(date.extract(field)?)),
+            ValueRef::Timestamp(ts) => output.push(Some(ts.extract(field)?)),
+            other => {
+                return Err(Error::type_error(format!(
+                    "extract expects a date or timestamp, found {}",
+                    other.data_type()
+                )));
+            }
+        }
+    }
+    Ok(Array::Int64(output))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -986,6 +1042,8 @@ pub(crate) fn constant_array(value: &Value, rows: usize) -> Array {
         Value::Int64(value) => Array::Int64(vec![Some(*value); rows]),
         Value::Float64(value) => Array::Float64(vec![Some(*value); rows]),
         Value::Decimal(value) => Array::Decimal(vec![Some(*value); rows]),
+        Value::Date(value) => Array::Date(vec![Some(*value); rows]),
+        Value::Timestamp(value) => Array::Timestamp(vec![Some(*value); rows]),
         Value::Utf8(value) => Array::Utf8(vec![Some(value.clone()); rows]),
     }
 }
@@ -1100,6 +1158,21 @@ fn cell_order(left: &Array, right: &Array, row: usize) -> Result<Option<Ordering
 }
 
 fn arithmetic(op: BinaryOp, left: &Array, right: &Array) -> Result<Array> {
+    match (op, left.data_type(), right.data_type()) {
+        (BinaryOp::Add, DataType::Date, DataType::Int64 | DataType::Null) => {
+            return date_add_days(left, right, false);
+        }
+        (BinaryOp::Add, DataType::Int64 | DataType::Null, DataType::Date) => {
+            return date_add_days(right, left, false);
+        }
+        (BinaryOp::Subtract, DataType::Date, DataType::Int64 | DataType::Null) => {
+            return date_add_days(left, right, true);
+        }
+        (BinaryOp::Subtract, DataType::Date, DataType::Date) => {
+            return date_diff_days(left, right);
+        }
+        _ => {}
+    }
     let result_type =
         DataType::common(left.data_type(), right.data_type()).unwrap_or(DataType::Null);
     match result_type {
@@ -1141,6 +1214,41 @@ fn arithmetic(op: BinaryOp, left: &Array, right: &Array) -> Result<Array> {
         }
         _ => Ok(Array::Null(left.len().max(right.len()))),
     }
+}
+
+fn date_add_days(dates: &Array, days: &Array, subtract: bool) -> Result<Array> {
+    let rows = dates.len().max(days.len());
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (ValueRef::Date(date), ValueRef::Int64(delta)) =
+            (dates.value_ref(row), days.value_ref(row))
+        else {
+            output.push(None);
+            continue;
+        };
+        let result = if subtract {
+            date.checked_sub_days(delta)?
+        } else {
+            date.checked_add_days(delta)?
+        };
+        output.push(Some(result));
+    }
+    Ok(Array::Date(output))
+}
+
+fn date_diff_days(left: &Array, right: &Array) -> Result<Array> {
+    let rows = left.len().max(right.len());
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let (ValueRef::Date(lhs), ValueRef::Date(rhs)) =
+            (left.value_ref(row), right.value_ref(row))
+        else {
+            output.push(None);
+            continue;
+        };
+        output.push(Some(lhs.diff_days(rhs)));
+    }
+    Ok(Array::Int64(output))
 }
 
 fn int_operation(op: BinaryOp, left: i64, right: i64) -> Result<i64> {

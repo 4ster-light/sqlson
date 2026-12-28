@@ -551,7 +551,7 @@ impl Parser {
         let data_type = DataType::parse(&type_name).ok_or_else(|| {
             Error::syntax(
                 format!(
-                    "unknown column type '{type_name}'; use boolean, int64, decimal, float64 or utf8"
+                    "unknown column type '{type_name}'; use boolean, int64, decimal, float64, date, timestamp or utf8"
                 ),
                 location,
             )
@@ -968,87 +968,99 @@ impl Parser {
             } else if self.at_keyword(Keyword::In)
                 || (self.at_keyword(Keyword::Not) && self.next_is_keyword(Keyword::In))
             {
-                let negated = self.consume_keyword(Keyword::Not);
-                self.expect_keyword(Keyword::In)?;
-                self.expect_punct(&TokenKind::LParen, "'(' after IN")?;
-                if self.starts_query() {
-                    let query = self.parse_select()?;
-                    self.expect_punct(&TokenKind::RParen, "')' after IN subquery")?;
-                    self.charge_node(location)?;
-                    expr = Expr::InSubquery {
-                        expr: Box::new(expr),
-                        query: Box::new(query),
-                        negated,
-                    };
-                } else if self.at_punct(&TokenKind::RParen) {
-                    return Err(Error::syntax(
-                        "IN value list cannot be empty",
-                        self.current().location,
-                    ));
-                } else {
-                    let mut list = Vec::new();
-                    loop {
-                        list.push(self.parse_expr()?);
-                        if !self.consume_punct(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect_punct(&TokenKind::RParen, "')' after IN value list")?;
-                    self.charge_node(location)?;
-                    expr = Expr::InList {
-                        expr: Box::new(expr),
-                        list,
-                        negated,
-                    };
-                }
+                expr = self.parse_in_expr(expr, location)?;
             } else if self.at_keyword(Keyword::Between)
                 || (self.at_keyword(Keyword::Not) && self.next_is_keyword(Keyword::Between))
             {
-                let negated = self.consume_keyword(Keyword::Not);
-                self.expect_keyword(Keyword::Between)?;
-                // Parse bounds with parse_additive so AND separates low and high.
-                let low = self.parse_additive()?;
-                self.expect_keyword(Keyword::And)?;
-                let high = self.parse_additive()?;
-                self.charge_node(location)?;
-                expr = Expr::Between {
-                    expr: Box::new(expr),
-                    low: Box::new(low),
-                    high: Box::new(high),
-                    negated,
-                };
+                expr = self.parse_between_expr(expr, location)?;
             } else if self.at_keyword(Keyword::Like)
                 || self.at_keyword(Keyword::Ilike)
                 || (self.at_keyword(Keyword::Not)
                     && (self.next_is_keyword(Keyword::Like)
                         || self.next_is_keyword(Keyword::Ilike)))
             {
-                let negated = self.consume_keyword(Keyword::Not);
-                let case_insensitive = if self.consume_keyword(Keyword::Ilike) {
-                    true
-                } else {
-                    self.expect_keyword(Keyword::Like)?;
-                    false
-                };
-                let pattern = self.parse_additive()?;
-                let escape = if self.consume_ident_ci("ESCAPE") {
-                    Some(Box::new(self.parse_additive()?))
-                } else {
-                    None
-                };
-                self.charge_node(location)?;
-                expr = Expr::Like {
-                    expr: Box::new(expr),
-                    pattern: Box::new(pattern),
-                    escape,
-                    negated,
-                    case_insensitive,
-                };
+                expr = self.parse_like_expr(expr, location)?;
             } else {
                 break;
             }
         }
         Ok(expr)
+    }
+
+    fn parse_in_expr(&mut self, expr: Expr, location: Location) -> Result<Expr> {
+        let negated = self.consume_keyword(Keyword::Not);
+        self.expect_keyword(Keyword::In)?;
+        self.expect_punct(&TokenKind::LParen, "'(' after IN")?;
+        if self.starts_query() {
+            let query = self.parse_select()?;
+            self.expect_punct(&TokenKind::RParen, "')' after IN subquery")?;
+            self.charge_node(location)?;
+            return Ok(Expr::InSubquery {
+                expr: Box::new(expr),
+                query: Box::new(query),
+                negated,
+            });
+        }
+        if self.at_punct(&TokenKind::RParen) {
+            return Err(Error::syntax(
+                "IN value list cannot be empty",
+                self.current().location,
+            ));
+        }
+        let mut list = Vec::new();
+        loop {
+            list.push(self.parse_expr()?);
+            if !self.consume_punct(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_punct(&TokenKind::RParen, "')' after IN value list")?;
+        self.charge_node(location)?;
+        Ok(Expr::InList {
+            expr: Box::new(expr),
+            list,
+            negated,
+        })
+    }
+
+    fn parse_between_expr(&mut self, expr: Expr, location: Location) -> Result<Expr> {
+        let negated = self.consume_keyword(Keyword::Not);
+        self.expect_keyword(Keyword::Between)?;
+        // Parse bounds with parse_additive so AND separates low and high.
+        let low = self.parse_additive()?;
+        self.expect_keyword(Keyword::And)?;
+        let high = self.parse_additive()?;
+        self.charge_node(location)?;
+        Ok(Expr::Between {
+            expr: Box::new(expr),
+            low: Box::new(low),
+            high: Box::new(high),
+            negated,
+        })
+    }
+
+    fn parse_like_expr(&mut self, expr: Expr, location: Location) -> Result<Expr> {
+        let negated = self.consume_keyword(Keyword::Not);
+        let case_insensitive = if self.consume_keyword(Keyword::Ilike) {
+            true
+        } else {
+            self.expect_keyword(Keyword::Like)?;
+            false
+        };
+        let pattern = self.parse_additive()?;
+        let escape = if self.consume_ident_ci("ESCAPE") {
+            Some(Box::new(self.parse_additive()?))
+        } else {
+            None
+        };
+        self.charge_node(location)?;
+        Ok(Expr::Like {
+            expr: Box::new(expr),
+            pattern: Box::new(pattern),
+            escape,
+            negated,
+            case_insensitive,
+        })
     }
 
     fn parse_additive(&mut self) -> Result<Expr> {
@@ -1194,7 +1206,7 @@ impl Parser {
                 let target = CastTarget::parse(&name).ok_or_else(|| {
                     Error::syntax(
                         format!(
-                            "unknown type '{name}' in CAST; use int64, decimal, float64, utf8 or boolean"
+                            "unknown type '{name}' in CAST; use int64, decimal, float64, date, timestamp, utf8 or boolean"
                         ),
                         location,
                     )
@@ -1205,12 +1217,43 @@ impl Parser {
                     target,
                 })
             }
+            TokenKind::Ident(_)
+                if self.at_ident_ci("DATE")
+                    && matches!(self.peek_next().kind, TokenKind::String(_)) =>
+            {
+                self.advance();
+                let text = match self.current().kind.clone() {
+                    TokenKind::String(text) => text,
+                    _ => unreachable!("checked above"),
+                };
+                self.advance();
+                let date = sqlson_types::Date::parse(&text)
+                    .map_err(|error| Error::syntax(error.to_string(), location))?;
+                Ok(Expr::Literal(Literal::Date(date)))
+            }
+            TokenKind::Ident(_)
+                if self.at_ident_ci("TIMESTAMP")
+                    && matches!(self.peek_next().kind, TokenKind::String(_)) =>
+            {
+                self.advance();
+                let text = match self.current().kind.clone() {
+                    TokenKind::String(text) => text,
+                    _ => unreachable!("checked above"),
+                };
+                self.advance();
+                let ts = sqlson_types::Timestamp::parse(&text)
+                    .map_err(|error| Error::syntax(error.to_string(), location))?;
+                Ok(Expr::Literal(Literal::Timestamp(ts)))
+            }
             TokenKind::Ident(_) | TokenKind::QuotedIdent(_) => self.parse_name_or_function(),
             _ => Err(self.unexpected("an expression")),
         }
     }
 
     fn parse_case(&mut self) -> Result<Expr> {
+        if self.at_keyword(Keyword::End) {
+            return Err(self.unexpected("at least one WHEN branch in CASE"));
+        }
         let operand = if !self.at_keyword(Keyword::When) {
             Some(Box::new(self.parse_expr()?))
         } else {
@@ -1242,41 +1285,7 @@ impl Parser {
     fn parse_name_or_function(&mut self) -> Result<Expr> {
         let name = self.parse_name("a column or function name")?;
         if self.consume_punct(&TokenKind::LParen) {
-            let mut distinct = false;
-            let mut args = Vec::new();
-            if self.consume_punct(&TokenKind::Star) {
-                args.push(Expr::Wildcard);
-                self.expect_punct(&TokenKind::RParen, "')'")?;
-            } else if self.consume_punct(&TokenKind::RParen) {
-                // no arguments
-            } else {
-                distinct = self.consume_keyword(Keyword::Distinct);
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.consume_punct(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect_punct(&TokenKind::RParen, "')'")?;
-            }
-            let filter = if self.at_ident_ci("FILTER")
-                && matches!(self.peek_next().kind, TokenKind::LParen)
-            {
-                self.advance();
-                self.expect_punct(&TokenKind::LParen, "'(' after FILTER")?;
-                self.expect_keyword(Keyword::Where)?;
-                let predicate = self.parse_expr()?;
-                self.expect_punct(&TokenKind::RParen, "')' after FILTER predicate")?;
-                Some(Box::new(predicate))
-            } else {
-                None
-            };
-            return Ok(Expr::Function {
-                name,
-                distinct,
-                args,
-                filter,
-            });
+            return self.parse_function_call(name);
         }
 
         if self.consume_punct(&TokenKind::Dot) {
@@ -1291,6 +1300,68 @@ impl Parser {
             relation: None,
             name,
         }))
+    }
+
+    fn parse_function_call(&mut self, name: String) -> Result<Expr> {
+        if name.eq_ignore_ascii_case("extract")
+            && matches!(
+                self.current().kind,
+                TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
+            )
+            && self.next_is_keyword(Keyword::From)
+        {
+            return self.parse_extract_from(name);
+        }
+        let mut distinct = false;
+        let mut args = Vec::new();
+        if self.consume_punct(&TokenKind::Star) {
+            args.push(Expr::Wildcard);
+            self.expect_punct(&TokenKind::RParen, "')'")?;
+        } else if self.consume_punct(&TokenKind::RParen) {
+            // no arguments
+        } else {
+            distinct = self.consume_keyword(Keyword::Distinct);
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.consume_punct(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_punct(&TokenKind::RParen, "')'")?;
+        }
+        let filter = self.parse_optional_filter()?;
+        Ok(Expr::Function {
+            name,
+            distinct,
+            args,
+            filter,
+        })
+    }
+
+    fn parse_extract_from(&mut self, name: String) -> Result<Expr> {
+        let field = self.parse_name("an extract field")?;
+        self.expect_keyword(Keyword::From)?;
+        let target = self.parse_expr()?;
+        self.expect_punct(&TokenKind::RParen, "')' after EXTRACT")?;
+        Ok(Expr::Function {
+            name,
+            distinct: false,
+            args: vec![Expr::Literal(Literal::Utf8(field)), target],
+            filter: None,
+        })
+    }
+
+    fn parse_optional_filter(&mut self) -> Result<Option<Box<Expr>>> {
+        if self.at_ident_ci("FILTER") && matches!(self.peek_next().kind, TokenKind::LParen) {
+            self.advance();
+            self.expect_punct(&TokenKind::LParen, "'(' after FILTER")?;
+            self.expect_keyword(Keyword::Where)?;
+            let predicate = self.parse_expr()?;
+            self.expect_punct(&TokenKind::RParen, "')' after FILTER predicate")?;
+            Ok(Some(Box::new(predicate)))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -1401,10 +1472,12 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_from() {
-        let error = parse_sql("SELECT 1").unwrap_err();
+    fn parses_fromless_and_reports_dangling_from() {
+        let select = parse_sql("SELECT 1").unwrap();
+        assert!(select.from.is_none());
+        let error = parse_sql("SELECT 1 FROM").unwrap_err();
         assert!(
-            error.to_string().contains("expected keyword FROM"),
+            error.to_string().contains("expected a table name"),
             "{error}"
         );
     }
@@ -1697,6 +1770,43 @@ mod tests {
 
         // Duplicate LIMIT rejected.
         assert!(parse_sql("SELECT a FROM t LIMIT 1 LIMIT 2").is_err());
+    }
+
+    #[test]
+    fn parses_temporal_literals_extract_casts_and_unquoted_columns() {
+        let select = parse_sql(
+            "SELECT DATE '2024-02-29',
+                    TIMESTAMP '2024-02-29T12:34:56.5Z',
+                    EXTRACT(year FROM ts),
+                    CAST(date AS timestamp),
+                    timestamp
+             FROM events",
+        )
+        .unwrap();
+        assert!(matches!(
+            select.projection[0].expr,
+            Expr::Literal(Literal::Date(_))
+        ));
+        assert!(matches!(
+            select.projection[1].expr,
+            Expr::Literal(Literal::Timestamp(_))
+        ));
+        assert!(matches!(
+            &select.projection[2].expr,
+            Expr::Function { name, args, .. }
+                if name.eq_ignore_ascii_case("extract") && args.len() == 2
+        ));
+        assert!(matches!(
+            select.projection[3].expr,
+            Expr::Cast {
+                target: CastTarget::Timestamp,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &select.projection[4].expr,
+            Expr::Column(column) if column.name == "timestamp"
+        ));
     }
 
     #[test]

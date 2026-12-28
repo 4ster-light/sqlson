@@ -26,6 +26,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
+use crate::temporal::{Date, MICROS_PER_DAY, Timestamp};
 
 /// The set of data types supported by sqlson.
 ///
@@ -44,6 +45,10 @@ pub enum DataType {
     /// Exact fixed-precision decimal (up to 38 significant digits and 18
     /// fractional digits).
     Decimal,
+    /// Calendar date stored as days since `1970-01-01`.
+    Date,
+    /// Naive/UTC timestamp stored as microseconds since `1970-01-01 00:00:00`.
+    Timestamp,
     /// UTF-8 text.
     Utf8,
 }
@@ -58,6 +63,8 @@ impl DataType {
             Self::Int64 => "int64",
             Self::Float64 => "float64",
             Self::Decimal => "decimal",
+            Self::Date => "date",
+            Self::Timestamp => "timestamp",
             Self::Utf8 => "utf8",
         }
     }
@@ -79,6 +86,8 @@ impl DataType {
             "int" | "int64" | "integer" | "bigint" | "long" => Some(Self::Int64),
             "float" | "float64" | "double" | "real" => Some(Self::Float64),
             "decimal" | "dec" | "numeric" => Some(Self::Decimal),
+            "date" => Some(Self::Date),
+            "timestamp" | "datetime" => Some(Self::Timestamp),
             "text" | "utf8" | "string" | "varchar" => Some(Self::Utf8),
             _ => None,
         }
@@ -88,6 +97,12 @@ impl DataType {
     #[must_use]
     pub fn is_numeric(self) -> bool {
         matches!(self, Self::Int64 | Self::Float64 | Self::Decimal)
+    }
+
+    /// Returns true for `date` and `timestamp`.
+    #[must_use]
+    pub fn is_temporal(self) -> bool {
+        matches!(self, Self::Date | Self::Timestamp)
     }
 
     /// The smallest type that can represent values of both inputs.
@@ -101,6 +116,7 @@ impl DataType {
             | (Self::Float64, Self::Int64)
             | (Self::Decimal, Self::Float64)
             | (Self::Float64, Self::Decimal) => Some(Self::Float64),
+            (Self::Date, Self::Timestamp) | (Self::Timestamp, Self::Date) => Some(Self::Timestamp),
             (a, b) if a == b => Some(a),
             _ => None,
         }
@@ -129,6 +145,10 @@ pub enum Value {
     Float64(f64),
     /// Exact fixed-precision decimal value.
     Decimal(Decimal),
+    /// Calendar date value.
+    Date(Date),
+    /// Naive/UTC timestamp value.
+    Timestamp(Timestamp),
     /// UTF-8 text.
     Utf8(String),
 }
@@ -143,6 +163,8 @@ impl Value {
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
             Self::Decimal(_) => DataType::Decimal,
+            Self::Date(_) => DataType::Date,
+            Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -229,6 +251,20 @@ impl Value {
                     .map(Self::Decimal)
                     .map_err(|_| Error::type_error(format!("'{trimmed}' is not a decimal value")))
             }
+            DataType::Date => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(Self::Null);
+                }
+                Date::parse(trimmed).map(Self::Date)
+            }
+            DataType::Timestamp => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Ok(Self::Null);
+                }
+                Timestamp::parse(trimmed).map(Self::Timestamp)
+            }
         }
     }
 
@@ -259,17 +295,24 @@ impl Value {
             (Self::Null, _) | (_, DataType::Null) => Ok(Self::Null),
             (Self::Boolean(value), DataType::Boolean) => Ok(Self::Boolean(*value)),
             (Self::Boolean(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
-            (Self::Boolean(_), DataType::Int64 | DataType::Float64 | DataType::Decimal) => Err(
-                Error::type_error(format!("cannot cast {} to {target}", self.data_type())),
-            ),
+            (
+                Self::Boolean(_),
+                DataType::Int64
+                | DataType::Float64
+                | DataType::Decimal
+                | DataType::Date
+                | DataType::Timestamp,
+            ) => Err(Error::type_error(format!(
+                "cannot cast {} to {target}",
+                self.data_type()
+            ))),
             (Self::Int64(value), DataType::Int64) => Ok(Self::Int64(*value)),
             (Self::Int64(value), DataType::Float64) => Ok(Self::Float64(int64_to_float64(*value))),
             (Self::Int64(value), DataType::Decimal) => Ok(Self::Decimal(Decimal::from_i64(*value))),
             (Self::Int64(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
-            (Self::Int64(_), DataType::Boolean) => Err(Error::type_error(format!(
-                "cannot cast {} to {target}",
-                self.data_type()
-            ))),
+            (Self::Int64(_), DataType::Boolean | DataType::Date | DataType::Timestamp) => Err(
+                Error::type_error(format!("cannot cast {} to {target}", self.data_type())),
+            ),
             (Self::Float64(value), DataType::Float64) => Ok(Self::Float64(*value)),
             (Self::Float64(value), DataType::Int64) => {
                 let truncated = value.trunc();
@@ -287,15 +330,33 @@ impl Value {
                 Ok(Self::Decimal(Decimal::from_f64(*value)?))
             }
             (Self::Float64(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
-            (Self::Float64(_), DataType::Boolean) => Err(Error::type_error(format!(
-                "cannot cast {} to {target}",
-                self.data_type()
-            ))),
+            (Self::Float64(_), DataType::Boolean | DataType::Date | DataType::Timestamp) => Err(
+                Error::type_error(format!("cannot cast {} to {target}", self.data_type())),
+            ),
             (Self::Decimal(value), DataType::Decimal) => Ok(Self::Decimal(*value)),
             (Self::Decimal(value), DataType::Int64) => Ok(Self::Int64(value.to_i64()?)),
             (Self::Decimal(value), DataType::Float64) => Ok(Self::Float64(value.to_f64())),
             (Self::Decimal(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
-            (Self::Decimal(_), DataType::Boolean) => Err(Error::type_error(format!(
+            (Self::Decimal(_), DataType::Boolean | DataType::Date | DataType::Timestamp) => Err(
+                Error::type_error(format!("cannot cast {} to {target}", self.data_type())),
+            ),
+            (Self::Date(value), DataType::Date) => Ok(Self::Date(*value)),
+            (Self::Date(value), DataType::Timestamp) => Ok(Self::Timestamp(value.to_timestamp())),
+            (Self::Date(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
+            (
+                Self::Date(_),
+                DataType::Boolean | DataType::Int64 | DataType::Float64 | DataType::Decimal,
+            ) => Err(Error::type_error(format!(
+                "cannot cast {} to {target}",
+                self.data_type()
+            ))),
+            (Self::Timestamp(value), DataType::Timestamp) => Ok(Self::Timestamp(*value)),
+            (Self::Timestamp(value), DataType::Date) => Ok(Self::Date(value.date())),
+            (Self::Timestamp(value), DataType::Utf8) => Ok(Self::Utf8(value.to_string())),
+            (
+                Self::Timestamp(_),
+                DataType::Boolean | DataType::Int64 | DataType::Float64 | DataType::Decimal,
+            ) => Err(Error::type_error(format!(
                 "cannot cast {} to {target}",
                 self.data_type()
             ))),
@@ -331,6 +392,10 @@ pub enum ValueRef<'a> {
     Float64(f64),
     /// Exact fixed-precision decimal value.
     Decimal(Decimal),
+    /// Calendar date value.
+    Date(Date),
+    /// Naive/UTC timestamp value.
+    Timestamp(Timestamp),
     /// UTF-8 text.
     Utf8(&'a str),
 }
@@ -345,6 +410,8 @@ impl ValueRef<'_> {
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
             Self::Decimal(_) => DataType::Decimal,
+            Self::Date(_) => DataType::Date,
+            Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -361,6 +428,8 @@ impl ValueRef<'_> {
                 let (mantissa, scale) = value.canonical_parts();
                 Key::Decimal { mantissa, scale }
             }
+            Self::Date(value) => Key::Date(value.days()),
+            Self::Timestamp(value) => Key::Timestamp(value.micros()),
             Self::Utf8(value) => Key::Utf8(value.into()),
         }
     }
@@ -374,6 +443,8 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
             Value::Int64(value) => Self::Int64(*value),
             Value::Float64(value) => Self::Float64(*value),
             Value::Decimal(value) => Self::Decimal(*value),
+            Value::Date(value) => Self::Date(*value),
+            Value::Timestamp(value) => Self::Timestamp(*value),
             Value::Utf8(value) => Self::Utf8(value.as_str()),
         }
     }
@@ -412,6 +483,14 @@ pub fn compare_values(left: ValueRef<'_>, right: ValueRef<'_>) -> Result<Option<
         (ValueRef::Decimal(left), ValueRef::Float64(right)) => Ok(left.compare_to_f64(right)),
         (ValueRef::Float64(left), ValueRef::Decimal(right)) => {
             Ok(right.compare_to_f64(left).map(Ordering::reverse))
+        }
+        (ValueRef::Date(left), ValueRef::Date(right)) => Ok(Some(left.cmp(&right))),
+        (ValueRef::Timestamp(left), ValueRef::Timestamp(right)) => Ok(Some(left.cmp(&right))),
+        (ValueRef::Date(left), ValueRef::Timestamp(right)) => {
+            Ok(Some(left.to_timestamp().cmp(&right)))
+        }
+        (ValueRef::Timestamp(left), ValueRef::Date(right)) => {
+            Ok(Some(left.cmp(&right.to_timestamp())))
         }
         (ValueRef::Utf8(left), ValueRef::Utf8(right)) => Ok(Some(left.cmp(right))),
         (left, right) => Err(Error::type_error(format!(
@@ -507,6 +586,8 @@ impl fmt::Display for Value {
             Self::Int64(value) => write!(f, "{value}"),
             Self::Float64(value) => write!(f, "{value}"),
             Self::Decimal(value) => write!(f, "{value}"),
+            Self::Date(value) => write!(f, "{value}"),
+            Self::Timestamp(value) => write!(f, "{value}"),
             Self::Utf8(value) => f.write_str(value),
         }
     }
@@ -536,6 +617,10 @@ pub enum Key {
         /// Canonical scale with trailing fractional zeros removed.
         scale: u8,
     },
+    /// Calendar date key stored as days since `1970-01-01`.
+    Date(i32),
+    /// Timestamp key stored as microseconds since `1970-01-01 00:00:00`.
+    Timestamp(i64),
     /// Text key.
     Utf8(Box<str>),
 }
@@ -547,6 +632,11 @@ impl PartialEq for Key {
             (Self::Boolean(left), Self::Boolean(right)) => left == right,
             (Self::Utf8(left), Self::Utf8(right)) => left == right,
             (Self::Int64(left), Self::Int64(right)) => left == right,
+            (Self::Date(left), Self::Date(right)) => left == right,
+            (Self::Timestamp(left), Self::Timestamp(right)) => left == right,
+            (Self::Date(date), Self::Timestamp(ts)) | (Self::Timestamp(ts), Self::Date(date)) => {
+                i64::from(*date) * MICROS_PER_DAY == *ts
+            }
             (Self::Float64(left), Self::Float64(right)) => {
                 canonical_float_bits(f64::from_bits(*left))
                     == canonical_float_bits(f64::from_bits(*right))
@@ -635,6 +725,16 @@ impl Hash for Key {
                     scale.hash(state);
                 }
             }
+            Self::Date(days) => {
+                // Share tag 6 and microsecond representation with Timestamp so
+                // equal midnight Date/Timestamp keys hash identically.
+                6u8.hash(state);
+                (i64::from(*days) * MICROS_PER_DAY).hash(state);
+            }
+            Self::Timestamp(micros) => {
+                6u8.hash(state);
+                micros.hash(state);
+            }
             Self::Utf8(value) => {
                 4u8.hash(state);
                 value.hash(state);
@@ -665,6 +765,8 @@ impl Key {
             Self::Int64(_) => DataType::Int64,
             Self::Float64(_) => DataType::Float64,
             Self::Decimal { .. } => DataType::Decimal,
+            Self::Date(_) => DataType::Date,
+            Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
         }
     }
@@ -1176,5 +1278,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn date_and_timestamp_midnight_keys_match_and_hash_identically() {
+        let date = Date::parse("2024-02-29").unwrap();
+        let midnight = Timestamp::parse_strict("2024-02-29 00:00:00").unwrap();
+        let later = Timestamp::parse_strict("2024-02-29 00:00:00.000001").unwrap();
+
+        let date_key = Key::new(&Value::Date(date));
+        let ts_key = Key::new(&Value::Timestamp(midnight));
+        let later_key = Key::new(&Value::Timestamp(later));
+
+        assert_eq!(date_key, ts_key);
+        assert_eq!(hash_key(&date_key), hash_key(&ts_key));
+        assert_ne!(date_key, later_key);
+        assert_eq!(
+            compare_values(ValueRef::Date(date), ValueRef::Timestamp(midnight)).unwrap(),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values(ValueRef::Date(date), ValueRef::Timestamp(later)).unwrap(),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            DataType::common(DataType::Date, DataType::Timestamp),
+            Some(DataType::Timestamp)
+        );
     }
 }

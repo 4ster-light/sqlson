@@ -989,6 +989,8 @@ fn coerce_join_keys(left: ScalarExpr, right: ScalarExpr) -> Result<(ScalarExpr, 
     match (left_type, right_type) {
         (DataType::Int64, DataType::Decimal) => Ok((cast(left, CastTarget::Decimal), right)),
         (DataType::Decimal, DataType::Int64) => Ok((left, cast(right, CastTarget::Decimal))),
+        (DataType::Date, DataType::Timestamp) => Ok((cast(left, CastTarget::Timestamp), right)),
+        (DataType::Timestamp, DataType::Date) => Ok((left, cast(right, CastTarget::Timestamp))),
         _ if left_type.is_numeric() && right_type.is_numeric() => Ok((left, right)),
         _ => Err(Error::type_error(format!(
             "join keys have incomparable types {left_type} and {right_type}"
