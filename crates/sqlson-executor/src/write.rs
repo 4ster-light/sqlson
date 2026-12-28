@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlson_planner::{PhysicalPlan, PlannedStatement, ScalarExpr};
+use sqlson_planner::{CopyFormat, PhysicalPlan, PlannedStatement, ScalarExpr};
 use sqlson_types::{Array, Batch, DataType, Error, Field, Result, Schema, Value};
 
 use crate::eval::evaluate;
@@ -94,21 +94,33 @@ impl Executor {
                 table,
                 columns,
                 path,
+                format,
                 delimiter,
                 header,
-            } => self.write_catalog.copy_from_csv(
-                table,
-                columns.as_deref(),
-                Path::new(path),
-                *delimiter,
-                *header,
-            ),
+            } => match format {
+                CopyFormat::Csv => self.write_catalog.copy_from_csv(
+                    table,
+                    columns.as_deref(),
+                    Path::new(path),
+                    *delimiter,
+                    *header,
+                ),
+                CopyFormat::Parquet => Err(Error::unsupported(
+                    "COPY with FORMAT PARQUET must be executed through sqlson::Engine",
+                )),
+            },
             PlannedStatement::CopyTo {
                 plan,
                 path,
+                format,
                 delimiter,
                 header,
-            } => self.execute_copy_to(plan, Path::new(path), *delimiter, *header),
+            } => match format {
+                CopyFormat::Csv => self.execute_copy_to(plan, Path::new(path), *delimiter, *header),
+                CopyFormat::Parquet => Err(Error::unsupported(
+                    "COPY with FORMAT PARQUET must be executed through sqlson::Engine",
+                )),
+            },
             PlannedStatement::DropTable { name, if_exists } => {
                 self.write_catalog.drop_table(name, *if_exists)?;
                 Ok(0)

@@ -10,6 +10,26 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Parquet read parity in `sqlson-parquet`: `DECIMAL128` (precision <= 38, scale
+  0..=18), `DATE32`/`DATE64`, and naive/UTC `TIMESTAMP` (s/ms/us/ns) decoding;
+  multi-file Parquet table directories and `ParquetCatalog::open_file`;
+  aggregated `Catalog::table_statistics` from Parquet row-group metadata; and
+  `Catalog::scan_with` / `Catalog::scan_morsels` pushdown with conservative
+  row-group pruning, row-level `ScanExpr` filtering and limit enforcement.
+- `COPY ... TO/FROM 'file.parquet' [WITH (FORMAT PARQUET)]` (with format
+  inferred from a `.parquet` extension when omitted and atomic temp-file
+  writes), keeping `sqlson-storage` and `sqlson-executor` free of Parquet
+  dependencies.
+- Composite `DirectoryCatalog` (re-exported from `sqlson`) so `Engine::open`
+  and the CLI auto-discover CSV, `.csv.gz`, and Parquet tables (including
+  multi-file subdirectories) together with `.sqlson` write overlays and durable
+  drop tombstones over root Parquet tables, rejecting duplicate stems across
+  formats. `--parquet` and `Engine::open_parquet` remain as Parquet-only mode.
+- Single-file opening (`Engine::open` / `Engine::open_with` for `.csv`,
+  `.csv.gz`, `.parquet`) and `Engine::open_empty()` so the CLI supports
+  single-file paths and omits `PATH` cleanly for `FROM`-less queries.
+- REPL tab completions for `COPY`, `FORMAT`, and `PARQUET`.
+
 - Zero-dependency proleptic Gregorian `Date` (`i32` days since `1970-01-01`) and
   naive/UTC `Timestamp` (`i64` microseconds since `1970-01-01 00:00:00`) types
   in `sqlson-types` (re-exported from `sqlson`), covering `0001-01-01` through

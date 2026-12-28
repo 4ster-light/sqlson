@@ -14,35 +14,36 @@ mod repl;
 mod terminal;
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use sqlson::{CsvOptions, Engine, ExecutionResult};
+use sqlson::{CsvOptions, Engine, ExecutionResult, PlannedStatement};
 
 use crate::history::History;
 pub use crate::output::OutputFormat;
 use crate::output::OutputTarget;
 
-/// Query directories of CSV or Parquet files with SQL.
+/// Query directories or files of CSV and Parquet data with SQL.
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "sqlson",
     version,
-    about = "Query and write directories of CSV or Parquet files with SQL",
-    long_about = "Runs SQL statements directly over the .csv, .csv.gz or .parquet files in a directory. \
-                  There is no server and no loading step: point it at a directory and query \
-                  the files as tables named after the file stems, or subdirectories of CSV \
-                  files as multi-file tables named after the directory. Pass --parquet to read \
-                  .parquet files instead of CSV. Write statements (CREATE TABLE AS, INSERT, \
-                  COPY, DROP TABLE) persist into the directory's .sqlson folder for CSV \
-                  directories."
+    about = "Query and write directories or files of CSV and Parquet data with SQL",
+    long_about = "Runs SQL statements directly over .csv, .csv.gz and .parquet files in a directory \
+                  (or a single .csv, .csv.gz or .parquet file). There is no server and no loading step: \
+                  point it at a directory to auto-discover CSV and Parquet tables together (including \
+                  multi-file CSV and Parquet subdirectories), or pass a single file to query it as a \
+                  read-only table named after its stem. Omit PATH for FROM-less queries (for example \
+                  `sqlson -q \"SELECT 1 + 1\"`). Pass --parquet to restrict discovery to Parquet files. \
+                  Write statements (CREATE TABLE AS, INSERT, COPY, DROP TABLE) persist into the \
+                  directory's .sqlson folder while leaving root CSV and Parquet files untouched."
 )]
 pub struct Cli {
-    /// Directory containing CSV or Parquet files and multi-file table directories.
-    #[arg(value_name = "DIRECTORY", default_value = ".")]
-    pub directory: PathBuf,
+    /// Directory or single .csv/.csv.gz/.parquet file to query (defaults to '.' when omitted for table queries).
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
 
-    /// Read .parquet files instead of CSV files from the directory.
+    /// Read .parquet files only (ignore CSV files and .sqlson write overlays).
     #[arg(long)]
     pub parquet: bool,
 
@@ -150,22 +151,51 @@ fn run_with_streams_inner(
     interactive: bool,
     history_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let has_csv_flags = cli.delimiter.is_some()
+        || cli.sample_rows.is_some()
+        || !cli.types.is_empty()
+        || cli.headerless
+        || !cli.null_markers.is_empty();
+    let csv_only_msg = "--delimiter, --sample-rows, --type, --headerless and --null-marker apply to CSV directories only";
+
     let engine = if cli.parquet {
-        if cli.delimiter.is_some()
-            || cli.sample_rows.is_some()
-            || !cli.types.is_empty()
-            || cli.headerless
-            || !cli.null_markers.is_empty()
-        {
-            anyhow::bail!(
-                "--delimiter, --sample-rows, --type, --headerless and --null-marker apply to CSV directories only"
-            );
+        if has_csv_flags {
+            anyhow::bail!("{csv_only_msg}");
         }
-        Engine::open_parquet(&cli.directory)
+        let target_path = cli.path.as_deref().unwrap_or_else(|| Path::new("."));
+        Engine::open_parquet(target_path)
+            .with_context(|| format!("failed to open {}", target_path.display()))?
+    } else if let Some(path) = &cli.path {
+        let is_parquet_file = path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"));
+        if is_parquet_file && has_csv_flags {
+            anyhow::bail!("{csv_only_msg}");
+        }
+        Engine::open_with(path, build_options(&cli)?)
+            .with_context(|| format!("failed to open {}", path.display()))?
     } else {
-        Engine::open_with(&cli.directory, build_options(&cli)?)
-    }
-    .with_context(|| format!("failed to open {}", cli.directory.display()))?;
+        let use_empty = if !has_csv_flags {
+            cli.query.as_deref().is_some_and(|sql| {
+                let empty = Engine::open_empty();
+                matches!(
+                    empty.plan_statement(sql),
+                    Ok(PlannedStatement::Query(_) | PlannedStatement::CopyTo { .. })
+                )
+            })
+        } else {
+            false
+        };
+        if use_empty {
+            Engine::open_empty()
+        } else {
+            let dot = Path::new(".");
+            Engine::open_with(dot, build_options(&cli)?)
+                .with_context(|| format!("failed to open {}", dot.display()))?
+        }
+    };
 
     let mut target = match &cli.output {
         Some(path) => OutputTarget::file(path.clone()),
@@ -879,5 +909,88 @@ SELECT region
             std::fs::read_to_string(&write_path).unwrap(),
             "1 row(s) affected\n"
         );
+    }
+
+    #[test]
+    fn queries_single_csv_gzip_and_parquet_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("orders.csv");
+        std::fs::write(&csv_path, "id,amount\n1,10.5\n2,20.0\n").unwrap();
+        let (out, err) = run_cli(&[
+            csv_path.to_str().unwrap(),
+            "-q",
+            "SELECT count(*) AS n FROM orders",
+            "-f",
+            "csv",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "n\n2\n");
+
+        let gz_path = dir.path().join("archive.csv.gz");
+        std::fs::write(&gz_path, gzip_bytes("k,v\na,5\n")).unwrap();
+        let (out, err) = run_cli(&[
+            gz_path.to_str().unwrap(),
+            "-q",
+            "SELECT k, v FROM archive",
+            "-f",
+            "csv",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "k,v\na,5\n");
+
+        let parquet_dir = parquet_fixture();
+        let pq_path = parquet_dir.path().join("sales.parquet");
+        let (out, err) = run_cli(&[
+            pq_path.to_str().unwrap(),
+            "-q",
+            "SELECT count(*) AS n FROM sales",
+            "-f",
+            "csv",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "n\n3\n");
+
+        let cli = Cli::parse_from([
+            "sqlson",
+            pq_path.to_str().unwrap(),
+            "--delimiter",
+            ";",
+            "-q",
+            "SELECT count(*) FROM sales",
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input = Cursor::new(Vec::new());
+        let error = run_with(cli, &mut out, &mut err, &mut input).unwrap_err();
+        assert!(
+            error.to_string().contains("CSV directories only"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pathless_fromless_query_runs_without_opening_cwd() {
+        let (out, err) = run_cli(&["-q", "SELECT 1 + 2 AS total", "-f", "csv"]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "total\n3\n");
+    }
+
+    #[test]
+    fn queries_mixed_csv_and_parquet_directory_without_flag() {
+        let dir = parquet_fixture();
+        std::fs::write(
+            dir.path().join("regions.csv"),
+            "code,name\nnorth,North\nsouth,South\neast,East\n",
+        )
+        .unwrap();
+        let (out, err) = run_cli(&[
+            dir.path().to_str().unwrap(),
+            "-q",
+            "SELECT r.name, s.amount FROM sales s JOIN regions r ON s.region = r.code ORDER BY r.name",
+            "-f",
+            "csv",
+        ]);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "name,amount\nEast,\nNorth,10.5\nSouth,7.0\n");
     }
 }

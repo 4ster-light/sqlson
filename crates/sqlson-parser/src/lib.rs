@@ -13,10 +13,10 @@
 pub mod ast;
 
 pub use ast::{
-    BinaryOp, CastTarget, ColumnDefinition, ColumnRef, Copy, CopyDirection, CopyOptions,
-    CopyTarget, CreateTable, CreateTableBody, Cte, Expr, Insert, InsertSource, Join, JoinType,
-    Literal, OrderBy, Select, SelectItem, SetOperation, SetOperator, SortDirection, Statement,
-    TableRef, UnaryOp,
+    BinaryOp, CastTarget, ColumnDefinition, ColumnRef, Copy, CopyDirection, CopyFormat,
+    CopyOptions, CopyTarget, CreateTable, CreateTableBody, Cte, Expr, Insert, InsertSource, Join,
+    JoinType, Literal, OrderBy, Select, SelectItem, SetOperation, SetOperator, SortDirection,
+    Statement, TableRef, UnaryOp,
 };
 
 use sqlson_lexer::{Keyword, Token, TokenKind, tokenize};
@@ -661,11 +661,25 @@ impl Parser {
                 location,
             ));
         }
-        let options = if self.consume_keyword(Keyword::With) {
-            self.parse_copy_options()?
-        } else {
-            CopyOptions::default()
-        };
+        let (mut options, format_specified, delimiter_specified, header_specified) =
+            if self.consume_keyword(Keyword::With) {
+                self.parse_copy_options()?
+            } else {
+                (CopyOptions::default(), None, false, false)
+            };
+        options.format = format_specified.unwrap_or_else(|| {
+            if path_has_parquet_extension(&path) {
+                CopyFormat::Parquet
+            } else {
+                CopyFormat::Csv
+            }
+        });
+        if options.format == CopyFormat::Parquet && (delimiter_specified || header_specified) {
+            return Err(Error::syntax(
+                "COPY options DELIMITER and HEADER are only valid with FORMAT CSV",
+                location,
+            ));
+        }
         Ok(Copy {
             target,
             direction,
@@ -674,18 +688,25 @@ impl Parser {
         })
     }
 
-    fn parse_copy_options(&mut self) -> Result<CopyOptions> {
+    fn parse_copy_options(&mut self) -> Result<(CopyOptions, Option<CopyFormat>, bool, bool)> {
         self.expect_punct(&TokenKind::LParen, "'(' after WITH")?;
         let mut options = CopyOptions::default();
+        let mut format_specified = None;
+        let mut delimiter_specified = false;
+        let mut header_specified = false;
         loop {
             let location = self.current().location;
             let name = self.parse_name("a COPY option name")?;
             match name.to_ascii_lowercase().as_str() {
                 "format" => {
                     let value = self.parse_option_word()?;
-                    if !value.eq_ignore_ascii_case("csv") {
+                    if value.eq_ignore_ascii_case("csv") {
+                        format_specified = Some(CopyFormat::Csv);
+                    } else if value.eq_ignore_ascii_case("parquet") {
+                        format_specified = Some(CopyFormat::Parquet);
+                    } else {
                         return Err(Error::syntax(
-                            format!("unsupported COPY format '{value}'; only CSV is supported"),
+                            format!("unsupported COPY format '{value}'; use CSV or PARQUET"),
                             location,
                         ));
                     }
@@ -701,6 +722,7 @@ impl Parser {
                         ));
                     }
                     options.delimiter = bytes[0];
+                    delimiter_specified = true;
                 }
                 "header" => {
                     let location = self.current().location;
@@ -711,11 +733,12 @@ impl Parser {
                     } else {
                         return Err(Error::syntax("COPY header expects TRUE or FALSE", location));
                     };
+                    header_specified = true;
                 }
                 other => {
                     return Err(Error::syntax(
                         format!(
-                            "unsupported COPY option '{other}'; use FORMAT CSV, DELIMITER or HEADER"
+                            "unsupported COPY option '{other}'; use FORMAT CSV|PARQUET, DELIMITER or HEADER"
                         ),
                         location,
                     ));
@@ -726,7 +749,12 @@ impl Parser {
             }
         }
         self.expect_punct(&TokenKind::RParen, "')'")?;
-        Ok(options)
+        Ok((
+            options,
+            format_specified,
+            delimiter_specified,
+            header_specified,
+        ))
     }
 
     fn parse_option_word(&mut self) -> Result<String> {
@@ -1387,6 +1415,11 @@ fn set_op_select(op: SetOperator, all: bool, left: Select, right: Select) -> Sel
     }
 }
 
+fn path_has_parquet_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".parquet") && lower.len() > ".parquet".len()
+}
+
 fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
     Expr::Binary {
         op,
@@ -1922,7 +1955,41 @@ mod tests {
 
         let error = parse_statement("COPY (SELECT * FROM sales) FROM 'in.csv'").unwrap_err();
         assert!(error.to_string().contains("COPY ... FROM"), "{error}");
-        let error = parse_statement("COPY sales FROM 'in.csv' WITH (FORMAT PARQUET)").unwrap_err();
+
+        let statement = parse_statement("COPY sales FROM 'in.csv' WITH (FORMAT PARQUET)").unwrap();
+        assert!(matches!(
+            statement,
+            Statement::Copy(Copy {
+                options: CopyOptions {
+                    format: CopyFormat::Parquet,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        let inferred = parse_statement("COPY sales TO 'out.parquet'").unwrap();
+        assert!(matches!(
+            inferred,
+            Statement::Copy(Copy {
+                direction: CopyDirection::To,
+                options: CopyOptions {
+                    format: CopyFormat::Parquet,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        let error =
+            parse_statement("COPY sales FROM 'in.parquet' WITH (DELIMITER ';')").unwrap_err();
+        assert!(error.to_string().contains("FORMAT CSV"), "{error}");
+
+        let error = parse_statement("COPY sales TO 'out.bin' WITH (FORMAT PARQUET, HEADER true)")
+            .unwrap_err();
+        assert!(error.to_string().contains("FORMAT CSV"), "{error}");
+
+        let error = parse_statement("COPY sales FROM 'in.csv' WITH (FORMAT AVRO)").unwrap_err();
         assert!(
             error.to_string().contains("unsupported COPY format"),
             "{error}"

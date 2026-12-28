@@ -1,18 +1,21 @@
-//! sqlson is an embeddable SQL query engine that runs directly over a
-//! directory of CSV files or a directory of Parquet files.
+//! sqlson is an embeddable SQL query engine that runs directly over
+//! directories (or single files) of CSV and Parquet data.
 //!
-//! There is no server and no loading step: [`Engine::open`] inspects a CSV
-//! directory, including gzip-compressed files and multi-file table
-//! directories, infers a schema per table, and queries read plain CSV files
-//! through memory maps, falling back to in-memory buffers when mapping fails;
-//! `.csv.gz` files are decompressed into memory when opened.
-//! [`Engine::open_parquet`] opens a directory of `.parquet` files instead and
-//! reads schemas from the Parquet metadata.
+//! There is no server and no loading step: [`Engine::open`] inspects a
+//! directory and discovers `.csv`, `.csv.gz`, `.parquet` files and multi-file
+//! CSV/Parquet table directories together, or opens a single `.csv`, `.csv.gz`
+//! or `.parquet` file directly (read-only, named after its stem).
+//! [`Engine::open_parquet`] opens a Parquet-only directory or single `.parquet`
+//! file, and [`Engine::open_empty`] creates an empty in-memory engine for
+//! `FROM`-less queries.
 //!
 //! Write statements (`CREATE TABLE AS`, `INSERT`, `COPY`, `DROP TABLE`) update
-//! durable internal tables under `.sqlson` while root CSV files remain
-//! untouched, and [`Engine::snapshot`] captures an immutable read version for
-//! consistent queries. Parquet engines are read-only and reject writes.
+//! durable internal tables under `.sqlson` while root CSV and Parquet files
+//! remain untouched, and [`Engine::snapshot`] captures an immutable read
+//! version for consistent queries. `COPY ... TO/FROM` supports both CSV and
+//! Parquet formats (inferring Parquet from a `.parquet` path extension when
+//! `FORMAT` is omitted). Single-file, Parquet-only and empty engines are
+//! read-only and reject catalog writes.
 //!
 //! ```no_run
 //! use sqlson::Engine;
@@ -30,32 +33,56 @@
 #![deny(missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod catalog;
+
+use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use catalog::DirectoryCatalog;
 pub use sqlson_executor::ExecutionConfig;
 use sqlson_executor::{Executor, collect_batches};
-use sqlson_parser::{Statement, parse_sql, parse_statement};
-use sqlson_planner::{PhysicalPlan, PlannedStatement, plan, plan_statement};
-use sqlson_storage::CsvCatalog;
-use sqlson_types::{Batch, BatchStream, Catalog, Result, Schema};
-
 pub use sqlson_parquet::ParquetCatalog;
-pub use sqlson_storage::{CsvOptions, ReadMode, TypeOverrides};
+use sqlson_parser::{CopyFormat, Statement, parse_sql, parse_statement};
+pub use sqlson_planner::PlannedStatement;
+use sqlson_planner::{PhysicalPlan, plan, plan_statement};
+pub use sqlson_storage::{CsvCatalog, CsvOptions, ReadMode, TypeOverrides};
 pub use sqlson_types::{
     BATCH_SIZE, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Date, Decimal, Error,
     Timestamp, Value,
 };
+use sqlson_types::{Batch, BatchStream, Catalog, Field, Result, Schema};
+
+use crate::catalog::EmptyCatalog;
+
+#[derive(Clone)]
+enum EngineCatalog {
+    Directory(Arc<DirectoryCatalog>),
+    ReadOnly(Arc<dyn Catalog>),
+}
+
+impl EngineCatalog {
+    fn as_dyn(&self) -> Arc<dyn Catalog> {
+        match self {
+            Self::Directory(catalog) => Arc::clone(catalog) as Arc<dyn Catalog>,
+            Self::ReadOnly(catalog) => Arc::clone(catalog),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly(_))
+    }
+}
 
 /// Entry point for embedding sqlson.
 ///
-/// An engine owns a catalog over one directory, runs queries against pinned
-/// read snapshots and commits write statements to durable internal tables when
-/// the underlying catalog is mutable.
+/// An engine owns a catalog over one directory (or single file), runs queries
+/// against pinned read snapshots and commits write statements to durable
+/// internal tables when the underlying catalog is mutable.
 #[derive(Clone)]
 pub struct Engine {
-    catalog: Arc<dyn Catalog>,
-    csv_catalog: Option<Arc<CsvCatalog>>,
+    catalog: EngineCatalog,
     directory: PathBuf,
     config: ExecutionConfig,
 }
@@ -64,8 +91,8 @@ pub struct Engine {
 ///
 /// Queries executed through a snapshot keep seeing the same tables and data
 /// while other queries or writes commit new versions. Snapshots of read-only
-/// catalogs such as Parquet simply pin the immutable catalog and report version
-/// zero.
+/// catalogs such as Parquet or single-file engines pin the immutable catalog
+/// and report version zero.
 #[derive(Clone)]
 pub struct Snapshot {
     catalog: Arc<dyn Catalog>,
@@ -105,40 +132,92 @@ impl ExecutionResult {
 }
 
 impl Engine {
-    /// Opens a CSV `directory` with default CSV options.
-    pub fn open(directory: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(directory, CsvOptions::default())
+    /// Opens a directory (mixed CSV and Parquet) or a single `.csv`, `.csv.gz`
+    /// or `.parquet` file with default CSV options.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, CsvOptions::default())
     }
 
-    /// Opens `directory` with explicit CSV options, such as type overrides,
-    /// null markers, a delimiter, headerless mode or buffered reads.
-    pub fn open_with(directory: impl AsRef<Path>, options: CsvOptions) -> Result<Self> {
-        let directory = directory.as_ref().to_path_buf();
-        let csv_catalog = Arc::new(CsvCatalog::open(&directory, options)?);
-        let catalog: Arc<dyn Catalog> = Arc::clone(&csv_catalog) as Arc<dyn Catalog>;
-        Ok(Self {
-            catalog,
-            csv_catalog: Some(csv_catalog),
-            directory,
-            config: ExecutionConfig::default(),
-        })
-    }
-
-    /// Opens a `directory` of `.parquet` files as Parquet tables.
+    /// Opens a directory (mixed CSV and Parquet) or a single `.csv`, `.csv.gz`
+    /// or `.parquet` file with explicit CSV options.
     ///
-    /// The file stem becomes the table name; schemas and nullability come from
-    /// the Parquet metadata. See [`ParquetCatalog`] for the supported type
-    /// mapping. Parquet catalogs are read-only.
-    pub fn open_parquet(directory: impl AsRef<Path>) -> Result<Self> {
-        let directory = directory.as_ref().to_path_buf();
-        let parquet = Arc::new(ParquetCatalog::open(&directory)?);
-        let catalog: Arc<dyn Catalog> = Arc::clone(&parquet) as Arc<dyn Catalog>;
+    /// Directories support durable `.sqlson` write mode over both CSV and
+    /// Parquet root tables. Single-file opens are read-only and name the table
+    /// after the file stem.
+    pub fn open_with(path: impl AsRef<Path>, options: CsvOptions) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let metadata = fs::metadata(&path).map_err(|error| Error::io(&path, error))?;
+        if metadata.is_dir() {
+            let directory_catalog = Arc::new(DirectoryCatalog::open(&path, options)?);
+            Ok(Self {
+                catalog: EngineCatalog::Directory(directory_catalog),
+                directory: path,
+                config: ExecutionConfig::default(),
+            })
+        } else if metadata.is_file() {
+            if CsvCatalog::is_csv_file(&path) {
+                let csv = Arc::new(CsvCatalog::open_file(&path, options)?);
+                Ok(Self {
+                    catalog: EngineCatalog::ReadOnly(csv as Arc<dyn Catalog>),
+                    directory: path,
+                    config: ExecutionConfig::default(),
+                })
+            } else if sqlson_parquet::parquet_table_name(&path).is_some() {
+                let parquet = Arc::new(ParquetCatalog::open_file(&path)?);
+                Ok(Self {
+                    catalog: EngineCatalog::ReadOnly(parquet as Arc<dyn Catalog>),
+                    directory: path,
+                    config: ExecutionConfig::default(),
+                })
+            } else {
+                Err(Error::semantic(format!(
+                    "unsupported file '{}'; expected a directory or a .csv, .csv.gz or .parquet file",
+                    path.display()
+                )))
+            }
+        } else {
+            Err(Error::semantic(format!(
+                "'{}' is neither a file nor a directory",
+                path.display()
+            )))
+        }
+    }
+
+    /// Opens a Parquet-only directory (including multi-file Parquet table
+    /// directories) or a single `.parquet` file.
+    ///
+    /// The file stem or directory name becomes the table name; schemas and
+    /// nullability come from the Parquet metadata. See [`ParquetCatalog`] for
+    /// the supported type mapping. Parquet-only engines are read-only.
+    pub fn open_parquet(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let metadata = fs::metadata(&path).map_err(|error| Error::io(&path, error))?;
+        let parquet = if metadata.is_dir() {
+            Arc::new(ParquetCatalog::open(&path)?)
+        } else if metadata.is_file() {
+            Arc::new(ParquetCatalog::open_file(&path)?)
+        } else {
+            return Err(Error::semantic(format!(
+                "'{}' is neither a file nor a directory",
+                path.display()
+            )));
+        };
         Ok(Self {
-            catalog,
-            csv_catalog: None,
-            directory,
+            catalog: EngineCatalog::ReadOnly(parquet as Arc<dyn Catalog>),
+            directory: path,
             config: ExecutionConfig::default(),
         })
+    }
+
+    /// Creates an empty, read-only in-memory engine for `FROM`-less queries
+    /// without touching the filesystem.
+    #[must_use]
+    pub fn open_empty() -> Self {
+        Self {
+            catalog: EngineCatalog::ReadOnly(Arc::new(EmptyCatalog)),
+            directory: PathBuf::new(),
+            config: ExecutionConfig::default(),
+        }
     }
 
     /// Runs queries on `workers` worker threads (at least one).
@@ -160,19 +239,19 @@ impl Engine {
 
     /// Names of every table currently visible, sorted.
     pub fn table_names(&self) -> Result<Vec<String>> {
-        self.catalog.table_names()
+        self.catalog.as_dyn().table_names()
     }
 
     /// Schema of one table, including the table name as field relation.
     pub fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
-        self.catalog.table_schema(table)
+        self.catalog.as_dyn().table_schema(table)
     }
 
     /// Captures an immutable read snapshot of the current committed state.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        match &self.csv_catalog {
-            Some(csv_catalog) => {
-                let snapshot = csv_catalog.snapshot()?;
+        match &self.catalog {
+            EngineCatalog::Directory(catalog) => {
+                let snapshot = catalog.snapshot()?;
                 let version = snapshot.version();
                 Ok(Snapshot {
                     catalog: Arc::new(snapshot),
@@ -180,8 +259,8 @@ impl Engine {
                     config: self.config,
                 })
             }
-            None => Ok(Snapshot {
-                catalog: Arc::clone(&self.catalog),
+            EngineCatalog::ReadOnly(catalog) => Ok(Snapshot {
+                catalog: Arc::clone(catalog),
                 version: 0,
                 config: self.config,
             }),
@@ -263,15 +342,171 @@ impl Engine {
             }
             other => {
                 let planned = plan_statement(&other, snapshot.catalog.as_ref())?;
-                let read_catalog = snapshot.catalog;
-                let write_catalog = Arc::clone(&self.catalog);
-                let executor = Executor::with_write_catalog(read_catalog, write_catalog)
-                    .with_config(snapshot.config);
-                let rows_affected = executor.execute_write(&planned)?;
-                Ok(ExecutionResult::Write { rows_affected })
+                match &planned {
+                    PlannedStatement::CopyTo {
+                        plan,
+                        path,
+                        format: CopyFormat::Parquet,
+                        ..
+                    } => {
+                        let executor = Executor::new(snapshot.catalog).with_config(snapshot.config);
+                        let mut stream = executor.execute(plan)?;
+                        let rows_affected = sqlson_parquet::write_parquet_file(
+                            Path::new(path),
+                            plan.schema(),
+                            stream.as_mut(),
+                        )?;
+                        Ok(ExecutionResult::Write { rows_affected })
+                    }
+                    PlannedStatement::CopyFrom {
+                        table,
+                        columns,
+                        path,
+                        format: CopyFormat::Parquet,
+                        ..
+                    } => {
+                        if self.catalog.is_read_only() {
+                            return Err(Error::unsupported(
+                                "this catalog does not support write statements".to_string(),
+                            ));
+                        }
+                        let write_catalog = self.catalog.as_dyn();
+                        let rows_affected = copy_from_parquet(
+                            write_catalog.as_ref(),
+                            table,
+                            columns.as_deref(),
+                            Path::new(path),
+                        )?;
+                        Ok(ExecutionResult::Write { rows_affected })
+                    }
+                    _ => {
+                        let read_catalog = snapshot.catalog;
+                        let write_catalog = self.catalog.as_dyn();
+                        let executor = Executor::with_write_catalog(read_catalog, write_catalog)
+                            .with_config(snapshot.config);
+                        let rows_affected = executor.execute_write(&planned)?;
+                        Ok(ExecutionResult::Write { rows_affected })
+                    }
+                }
             }
         }
     }
+}
+
+fn copy_from_parquet(
+    catalog: &dyn Catalog,
+    table: &str,
+    columns: Option<&[String]>,
+    path: &Path,
+) -> Result<usize> {
+    let (source_schema, source_rows) = sqlson_parquet::read_parquet_file(path)?;
+    if let Ok(target_schema) = catalog.table_schema(table) {
+        let mapping = resolve_parquet_copy_mapping(&target_schema, &source_schema, columns)?;
+        let mut rows = Vec::with_capacity(source_rows.len());
+        for source_row in source_rows {
+            if source_row.len() != mapping.len() {
+                return Err(Error::Internal(
+                    "decoded Parquet row does not match source schema width".to_string(),
+                ));
+            }
+            let mut target_row = vec![Value::Null; target_schema.len()];
+            for (value, target_index) in source_row.into_iter().zip(&mapping) {
+                if let Some(slot) = target_row.get_mut(*target_index) {
+                    *slot = value;
+                }
+            }
+            rows.push(target_row);
+        }
+        catalog.insert_rows(table, rows)
+    } else {
+        let target_names = match columns {
+            Some(cols) => {
+                validate_copy_columns(cols)?;
+                if cols.len() != source_schema.len() {
+                    return Err(Error::semantic(format!(
+                        "COPY column list has {} column(s) but '{}' has {} column(s)",
+                        cols.len(),
+                        path.display(),
+                        source_schema.len()
+                    )));
+                }
+                cols.to_vec()
+            }
+            None => source_schema
+                .fields()
+                .iter()
+                .map(|field| field.name.clone())
+                .collect(),
+        };
+        let fields = target_names
+            .into_iter()
+            .zip(source_schema.fields())
+            .map(|(name, field)| {
+                let data_type = if field.data_type == DataType::Null {
+                    DataType::Utf8
+                } else {
+                    field.data_type
+                };
+                Field::qualified(table, name, data_type, field.nullable)
+            })
+            .collect();
+        let target_schema = Schema::new(fields);
+        catalog.create_table(table, &target_schema, source_rows, false)
+    }
+}
+
+fn resolve_parquet_copy_mapping(
+    target_schema: &Schema,
+    source_schema: &Schema,
+    columns: Option<&[String]>,
+) -> Result<Vec<usize>> {
+    match columns {
+        Some(cols) => {
+            validate_copy_columns(cols)?;
+            if cols.len() != source_schema.len() {
+                return Err(Error::semantic(format!(
+                    "Parquet file has {} column(s) but COPY column list has {} column(s)",
+                    source_schema.len(),
+                    cols.len()
+                )));
+            }
+            cols.iter()
+                .map(|name| target_schema.index_of(None, name))
+                .collect()
+        }
+        None => {
+            let mut mapping = Vec::with_capacity(source_schema.len());
+            let mut seen = HashSet::new();
+            for field in source_schema.fields() {
+                let index = target_schema.index_of(None, &field.name)?;
+                if !seen.insert(index) {
+                    return Err(Error::semantic(format!(
+                        "source column '{}' matches target column more than once",
+                        field.name
+                    )));
+                }
+                mapping.push(index);
+            }
+            Ok(mapping)
+        }
+    }
+}
+
+fn validate_copy_columns(columns: &[String]) -> Result<()> {
+    if columns.is_empty() {
+        return Err(Error::semantic(
+            "the column list must contain at least one column".to_string(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for column in columns {
+        if !seen.insert(column.as_str()) {
+            return Err(Error::semantic(format!(
+                "column '{column}' is specified more than once"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Snapshot {

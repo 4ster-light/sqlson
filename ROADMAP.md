@@ -206,24 +206,24 @@ Acceptance criteria: boundary tests cover leap years, pre-1970 epochs,
 sub-second precision, overflow/parse errors, CSV inference/override behavior,
 sorting/grouping/joining on temporal keys, and write-mode reopen durability.
 
-## Milestone 0.10 - Parquet parity, unified directory catalog and CLI file ergonomics
+## Milestone 0.10 - Parquet parity, unified directory catalog and CLI file ergonomics (completed)
 
-- [ ] Parquet read parity: map Parquet `DECIMAL`, `DATE32`/`DATE64`, and
+- [x] Parquet read parity: map Parquet `DECIMAL`, `DATE32`/`DATE64`, and
       `TIMESTAMP` columns into sqlson's `decimal`/`date`/`timestamp` types;
       expose row-group `Catalog::table_statistics`; implement `Catalog::scan_with`
       for row-group predicate pruning and limit pushdown; and support
       multi-file Parquet table directories alongside single `.parquet` files.
-- [ ] Parquet import and export via `COPY`: `COPY ... TO 'file.parquet' WITH
+- [x] Parquet import and export via `COPY`: `COPY ... TO 'file.parquet' WITH
       (FORMAT PARQUET)` and `COPY ... FROM 'file.parquet' WITH (FORMAT PARQUET)`
       (including inferring format from `.parquet` extension where unambiguous),
       using atomic temporary-file writes.
-- [ ] Unified mixed-format directory catalog: keep `sqlson-storage` and
+- [x] Unified mixed-format directory catalog: keep `sqlson-storage` and
       `sqlson-parquet` decoupled and introduce a composite `DirectoryCatalog`
       in the `sqlson` facade so `Engine::open` auto-discovers CSV, `.csv.gz`,
       and Parquet tables in the same directory alongside `.sqlson` write mode
       (rejecting duplicate table stems across formats). Keep `--parquet` and
       `Engine::open_parquet` as a Parquet-only mode.
-- [ ] Single-file and optional-path CLI/Engine ergonomics: accept a single
+- [x] Single-file and optional-path CLI/Engine ergonomics: accept a single
       `.csv`, `.csv.gz`, or `.parquet` file directly (table named after the
       file stem) in addition to directories, and allow omitting the path for
       `FROM`-less queries.
@@ -261,16 +261,20 @@ pathless CLI invocations are covered by CLI tests.
   tables honor the same scan hints and statistics. `FilterStream` remains for
   residual predicates (functions, casts, arithmetic) and for catalogs that do
   not advertise pushdown support.
-- Parquet scans push column projection into the Parquet reader. The default
-  `Catalog::scan_with` delegates to `Catalog::scan`, so predicate, limit and
-  statistics hints are ignored by the Parquet backend and remain executor-side.
-  `ParquetCatalog` does not expose `table_statistics`, so join-order estimates
-  use the deterministic fallback there; CSV catalogs, written tables and
-  snapshots report cached row/column statistics.
+- Parquet scans push column projection, `ScanExpr` predicates (with
+  row-group pruning from Parquet metadata statistics) and limits into the
+  Parquet reader through `Catalog::scan_with`, and `scan_morsels` prunes row
+  groups too (ignoring `limit` per the morsel contract). `ParquetCatalog`
+  exposes `Catalog::table_statistics` when every row group has complete
+  metadata, so join-order estimates use Parquet row counts when available.
+  Columns with missing, truncated or deprecated statistics are treated
+  conservatively (never pruned falsely).
 - The Parquet backend decodes through Apache Arrow Rust and supports boolean,
   signed integers up to 64 bits, unsigned integers up to 32 bits, float/double,
-  UTF-8 and null columns. Timestamp, date, Parquet decimal, binary, `uint64`
-  and nested columns are rejected with a Parquet error.
+  `Decimal128` (precision <= 38, scale 0..=18), `Date32`/`Date64`, naive and
+  UTC `Timestamp` (s/ms/us/ns), UTF-8 and null columns. Non-UTC timestamps,
+  out-of-range decimals, binary, `uint64` and nested columns are rejected with
+  a Parquet error.
 - Mmap remains the default plain-CSV read path with a buffered fallback when
   mapping fails, while `.csv.gz` parts are decompressed into memory at open.
   `ReadMode::Buffered` forces buffered reads for plain CSV in tests and
@@ -288,7 +292,7 @@ pathless CLI invocations are covered by CLI tests.
   stored when they were created, and internal checkpoints are not a stable
   user-editable format.
 - Query-language limits: `WITH` is non-recursive (`WITH RECURSIVE` is rejected),
-  `IN` accepts a subquery rather than a value list, and derived tables/CTE
+  and derived tables/CTE
   bodies cannot correlate with enclosing query columns (`LATERAL` is not
   implemented). CTE and derived subplans are inlined per reference, so a CTE
   referenced several times is executed once per reference. Correlated

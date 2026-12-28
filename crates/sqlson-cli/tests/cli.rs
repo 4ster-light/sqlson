@@ -142,3 +142,19 @@ fn invalid_mode_reports_error_and_keeps_current_format() {
     );
     assert!(stdout(&output).contains("n\n-\n3\n"), "{}", stdout(&output));
 }
+
+#[test]
+fn pathless_fromless_query_works_in_directory_with_bad_csv() {
+    let directory = tempfile::tempdir().unwrap();
+    // Unclosed quote would fail directory discovery if cwd were opened.
+    std::fs::write(directory.path().join("broken.csv"), "a,b\n\"unterminated").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sqlson"))
+        .current_dir(directory.path())
+        .args(["-q", "SELECT 2 * 21 AS answer", "-f", "csv"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "answer\n42\n");
+}

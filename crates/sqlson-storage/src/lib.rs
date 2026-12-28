@@ -121,7 +121,7 @@ impl TypeOverrides {
         })?;
         let data_type = DataType::parse(type_name).ok_or_else(|| {
             Error::semantic(format!(
-                "unknown type '{}'; expected one of: null, boolean, int64, decimal, float64, utf8",
+                "unknown type '{}'; expected one of: null, boolean, int64, decimal, float64, date, timestamp, utf8",
                 type_name.trim()
             ))
         })?;
@@ -404,11 +404,14 @@ impl TableEntry {
 struct CatalogState {
     version: u64,
     tables: BTreeMap<String, Arc<TableEntry>>,
+    dropped: HashSet<String>,
 }
 
 #[derive(Debug)]
 struct Inner {
     root: PathBuf,
+    base_tables: HashSet<String>,
+    read_only: bool,
     state: RwLock<Arc<CatalogState>>,
     write_lock: Mutex<()>,
     buffer_pool: Arc<BufferPool>,
@@ -433,6 +436,18 @@ impl CatalogSnapshot {
     #[must_use]
     pub fn version(&self) -> u64 {
         self.state.version
+    }
+
+    /// True when `table` exists in this snapshot.
+    #[must_use]
+    pub fn has_table(&self, table: &str) -> bool {
+        self.state.tables.contains_key(table)
+    }
+
+    /// True when `table` has a durable drop tombstone in this snapshot.
+    #[must_use]
+    pub fn is_dropped(&self, table: &str) -> bool {
+        self.state.dropped.contains(table)
     }
 
     fn buffer_pool(&self) -> &Arc<BufferPool> {
@@ -510,10 +525,22 @@ impl CsvCatalog {
             }
         }
 
-        let (tables, version, next_table_id) = recover(&root, &base_tables)?;
+        let base_table_names: HashSet<String> = base_tables.keys().cloned().collect();
+        let RecoveredState {
+            tables,
+            dropped,
+            version,
+            next_table_id,
+        } = recover(&root, &base_tables)?;
         let inner = Inner {
             root,
-            state: RwLock::new(Arc::new(CatalogState { version, tables })),
+            base_tables: base_table_names,
+            read_only: false,
+            state: RwLock::new(Arc::new(CatalogState {
+                version,
+                tables,
+                dropped,
+            })),
             write_lock: Mutex::new(()),
             buffer_pool: Arc::new(BufferPool::new(options.buffer_pool_pages)),
             next_table_id: AtomicU64::new(next_table_id),
@@ -521,6 +548,149 @@ impl CsvCatalog {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// True when `path` has a `.csv` or `.csv.gz` file name (case-insensitive).
+    #[must_use]
+    pub fn is_csv_file(path: &Path) -> bool {
+        csv_table_name(path).is_some()
+    }
+
+    /// Opens a single `.csv` or `.csv.gz` file as a read-only one-table catalog.
+    ///
+    /// The file stem (with `.csv` or `.csv.gz` stripped) becomes the table
+    /// name. Single-file catalogs skip `.sqlson` recovery and reject writes.
+    pub fn open_file(path: impl Into<PathBuf>, options: CsvOptions) -> Result<Self> {
+        let path = path.into();
+        let metadata = fs::metadata(&path).map_err(|error| Error::io(&path, error))?;
+        if !metadata.is_file() {
+            return Err(Error::semantic(format!(
+                "'{}' is not a file",
+                path.display()
+            )));
+        }
+        let name = csv_table_name(&path).ok_or_else(|| {
+            Error::semantic(format!(
+                "'{}' is not a valid .csv or .csv.gz file with a UTF-8 stem",
+                path.display()
+            ))
+        })?;
+        for (table, _, _) in options.overrides.iter() {
+            if table != name {
+                return Err(Error::semantic(format!(
+                    "type override refers to unknown table '{table}'; known tables: {name}"
+                )));
+            }
+        }
+        let table = Arc::new(Table::open(&path, &name, &options)?);
+        let root = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let mut tables = BTreeMap::new();
+        tables.insert(name.clone(), Arc::new(TableEntry::Csv(table)));
+        let mut base_tables = HashSet::new();
+        base_tables.insert(name);
+        let inner = Inner {
+            root,
+            base_tables,
+            read_only: true,
+            state: RwLock::new(Arc::new(CatalogState {
+                version: 0,
+                tables,
+                dropped: HashSet::new(),
+            })),
+            write_lock: Mutex::new(()),
+            buffer_pool: Arc::new(BufferPool::new(options.buffer_pool_pages)),
+            next_table_id: AtomicU64::new(1),
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Names of root CSV tables discovered on disk before `.sqlson` overlays,
+    /// sorted.
+    #[must_use]
+    pub fn base_table_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.inner.base_tables.iter().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// True when `table` currently exists in this catalog.
+    pub fn has_table(&self, table: &str) -> Result<bool> {
+        Ok(self.read_state()?.tables.contains_key(table))
+    }
+
+    /// True when `table` has a durable drop tombstone in `.sqlson`.
+    pub fn is_dropped(&self, table: &str) -> Result<bool> {
+        Ok(self.read_state()?.dropped.contains(table))
+    }
+
+    /// Records a durable drop tombstone for a table owned by an external
+    /// sibling catalog (such as a root Parquet table in a mixed directory).
+    pub fn drop_external_table(&self, table: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let _guard = self.lock_write()?;
+        let current = self.read_state()?;
+        let lsn = next_lsn(current.version)?;
+        persist::append_wal_drop(&self.inner.root, lsn, table)?;
+        let mut tables = current.tables.clone();
+        tables.remove(table);
+        let mut dropped = current.dropped.clone();
+        dropped.insert(table.to_string());
+        self.commit_state(CatalogState {
+            version: lsn,
+            tables,
+            dropped,
+        })?;
+        persist::remove_table_file(&self.inner.root, table)?;
+        Ok(())
+    }
+
+    /// Parses and validates a CSV file against `base_schema`, appends its rows
+    /// to `base_rows`, and commits the combined table as a written overlay.
+    ///
+    /// Returns the number of newly loaded CSV rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_from_csv_onto(
+        &self,
+        table: &str,
+        base_schema: &Schema,
+        mut base_rows: Vec<Vec<Value>>,
+        columns: Option<&[String]>,
+        path: &Path,
+        delimiter: u8,
+        header: bool,
+    ) -> Result<usize> {
+        self.ensure_writable()?;
+        let _guard = self.lock_write()?;
+        let current = self.read_state()?;
+        let source = read_csv_records(path, delimiter, header)?;
+        let new_rows = parse_csv_rows_for_schema(
+            table,
+            base_schema,
+            columns,
+            source.header.as_deref(),
+            &source.rows,
+            path,
+            header,
+        )?;
+        let loaded = new_rows.len();
+        base_rows.extend(new_rows);
+        self.commit_create_locked(&current, table, base_schema, base_rows)?;
+        Ok(loaded)
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::unsupported(
+                "single-file catalogs are read-only".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Directory this catalog was opened from.
@@ -596,9 +766,12 @@ impl CsvCatalog {
             name.to_string(),
             Arc::new(TableEntry::Written(Arc::clone(&table))),
         );
+        let mut dropped = current.dropped.clone();
+        dropped.remove(name);
         self.commit_state(CatalogState {
             version: lsn,
             tables,
+            dropped,
         })?;
         persist::write_table_file(
             &self.inner.root,
@@ -650,9 +823,12 @@ impl CsvCatalog {
         let new_entry = Arc::new(TableEntry::Written(Arc::clone(&table)));
         let mut tables = current.tables.clone();
         tables.insert(table_name.to_string(), Arc::clone(&new_entry));
+        let mut dropped = current.dropped.clone();
+        dropped.remove(table_name);
         self.commit_state(CatalogState {
             version: lsn,
             tables,
+            dropped,
         })?;
         persist::write_table_file(
             &self.inner.root,
@@ -754,6 +930,7 @@ impl Catalog for CsvCatalog {
         rows: Vec<Vec<Value>>,
         if_not_exists: bool,
     ) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         let current = self.read_state()?;
         if current.tables.contains_key(name) {
@@ -766,6 +943,7 @@ impl Catalog for CsvCatalog {
     }
 
     fn insert_rows(&self, table: &str, rows: Vec<Vec<Value>>) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         let current = self.read_state()?;
         self.commit_insert_locked(&current, table, rows)
@@ -779,6 +957,7 @@ impl Catalog for CsvCatalog {
         delimiter: u8,
         header: bool,
     ) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         let current = self.read_state()?;
         let source = read_csv_records(path, delimiter, header)?;
@@ -786,43 +965,15 @@ impl Catalog for CsvCatalog {
         let records = source.rows;
         if let Some(entry) = current.tables.get(table) {
             let schema = entry.schema();
-            let mapping = source_column_mapping(&schema, columns, header_names.as_deref(), header)?;
-            let mut rows = Vec::with_capacity(records.len());
-            for (line, fields) in &records {
-                if fields.len() != mapping.len() {
-                    return Err(Error::csv(
-                        path,
-                        *line,
-                        format!(
-                            "expected {} fields from header, found {}",
-                            mapping.len(),
-                            fields.len()
-                        ),
-                    ));
-                }
-                let mut row = vec![Value::Null; schema.len()];
-                for (source_index, target_index) in mapping.iter().enumerate() {
-                    let Some(text) = fields.get(source_index) else {
-                        return Err(Error::csv(
-                            path,
-                            *line,
-                            format!("missing source field {}", source_index + 1),
-                        ));
-                    };
-                    let field = schema.field(*target_index).ok_or_else(|| {
-                        Error::Internal(format!(
-                            "column index {target_index} is not in table '{table}'"
-                        ))
-                    })?;
-                    let value = Value::parse_scalar(text, field.data_type).map_err(|error| {
-                        Error::csv(path, *line, format!("column '{}': {error}", field.name))
-                    })?;
-                    if let Some(slot) = row.get_mut(*target_index) {
-                        *slot = value;
-                    }
-                }
-                rows.push(row);
-            }
+            let rows = parse_csv_rows_for_schema(
+                table,
+                &schema,
+                columns,
+                header_names.as_deref(),
+                &records,
+                path,
+                header,
+            )?;
             self.commit_insert_locked(&current, table, rows)
         } else {
             if !header {
@@ -905,6 +1056,7 @@ impl Catalog for CsvCatalog {
     }
 
     fn drop_table(&self, table: &str, if_exists: bool) -> Result<()> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         let current = self.read_state()?;
         if !current.tables.contains_key(table) {
@@ -917,9 +1069,12 @@ impl Catalog for CsvCatalog {
         persist::append_wal_drop(&self.inner.root, lsn, table)?;
         let mut tables = current.tables.clone();
         tables.remove(table);
+        let mut dropped = current.dropped.clone();
+        dropped.insert(table.to_string());
         self.commit_state(CatalogState {
             version: lsn,
             tables,
+            dropped,
         })?;
         persist::remove_table_file(&self.inner.root, table)?;
         Ok(())
@@ -1118,6 +1273,55 @@ fn validate_header_names(names: &[String], path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_csv_rows_for_schema(
+    table: &str,
+    schema: &Schema,
+    columns: Option<&[String]>,
+    header_names: Option<&[String]>,
+    records: &[(usize, Vec<String>)],
+    path: &Path,
+    header: bool,
+) -> Result<Vec<Vec<Value>>> {
+    let mapping = source_column_mapping(schema, columns, header_names, header)?;
+    let mut rows = Vec::with_capacity(records.len());
+    for (line, fields) in records {
+        if fields.len() != mapping.len() {
+            return Err(Error::csv(
+                path,
+                *line,
+                format!(
+                    "expected {} fields from header, found {}",
+                    mapping.len(),
+                    fields.len()
+                ),
+            ));
+        }
+        let mut row = vec![Value::Null; schema.len()];
+        for (source_index, target_index) in mapping.iter().enumerate() {
+            let Some(text) = fields.get(source_index) else {
+                return Err(Error::csv(
+                    path,
+                    *line,
+                    format!("missing source field {}", source_index + 1),
+                ));
+            };
+            let field = schema.field(*target_index).ok_or_else(|| {
+                Error::Internal(format!(
+                    "column index {target_index} is not in table '{table}'"
+                ))
+            })?;
+            let value = Value::parse_scalar(text, field.data_type).map_err(|error| {
+                Error::csv(path, *line, format!("column '{}': {error}", field.name))
+            })?;
+            if let Some(slot) = row.get_mut(*target_index) {
+                *slot = value;
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 fn source_column_mapping(
     schema: &Schema,
     columns: Option<&[String]>,
@@ -1213,10 +1417,14 @@ enum RecoveredEntry {
     Dropped { lsn: u64 },
 }
 
-fn recover(
-    root: &Path,
-    base_tables: &BTreeMap<String, Arc<Table>>,
-) -> Result<(BTreeMap<String, Arc<TableEntry>>, u64, u64)> {
+struct RecoveredState {
+    tables: BTreeMap<String, Arc<TableEntry>>,
+    dropped: HashSet<String>,
+    version: u64,
+    next_table_id: u64,
+}
+
+fn recover(root: &Path, base_tables: &BTreeMap<String, Arc<Table>>) -> Result<RecoveredState> {
     let mut entries: BTreeMap<String, RecoveredEntry> = BTreeMap::new();
     let mut max_lsn = 0u64;
     for file in persist::read_table_files(root)? {
@@ -1339,18 +1547,24 @@ fn recover(
     }
 
     let mut tables: BTreeMap<String, Arc<TableEntry>> = BTreeMap::new();
+    let mut dropped: HashSet<String> = HashSet::new();
     let handled: HashSet<String> = entries.keys().cloned().collect();
     let mut next_id = 1u64;
     for (name, entry) in entries {
-        if let RecoveredEntry::Exists(table) = entry {
-            let written = Arc::new(WrittenTable::from_rows(
-                name.clone(),
-                Arc::new(table.schema),
-                next_id,
-                table.rows,
-            ));
-            next_id += 1;
-            tables.insert(name, Arc::new(TableEntry::Written(written)));
+        match entry {
+            RecoveredEntry::Exists(table) => {
+                let written = Arc::new(WrittenTable::from_rows(
+                    name.clone(),
+                    Arc::new(table.schema),
+                    next_id,
+                    table.rows,
+                ));
+                next_id += 1;
+                tables.insert(name, Arc::new(TableEntry::Written(written)));
+            }
+            RecoveredEntry::Dropped { .. } => {
+                dropped.insert(name);
+            }
         }
     }
     for (name, table) in base_tables {
@@ -1358,7 +1572,12 @@ fn recover(
             tables.insert(name.clone(), Arc::new(TableEntry::Csv(Arc::clone(table))));
         }
     }
-    Ok((tables, max_lsn, next_id))
+    Ok(RecoveredState {
+        tables,
+        dropped,
+        version: max_lsn,
+        next_table_id: next_id,
+    })
 }
 
 #[cfg(test)]
@@ -2059,5 +2278,54 @@ mod tests {
         };
         let mut stream = catalog.scan_with("events", &request).unwrap();
         assert!(collect_values(stream.as_mut()).is_empty());
+    }
+
+    #[test]
+    fn open_file_supports_csv_and_gzip_and_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("items.csv");
+        std::fs::write(&csv_path, "id,name\n1,a\n2,b\n").unwrap();
+        let catalog = CsvCatalog::open_file(&csv_path, CsvOptions::default()).unwrap();
+        assert_eq!(catalog.table_names().unwrap(), vec!["items".to_string()]);
+        let err = catalog.drop_table("items", false).unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+
+        let gz_path = dir.path().join("archive.csv.gz");
+        std::fs::write(&gz_path, gzip_bytes("k,v\nx,10\n")).unwrap();
+        let gz_catalog = CsvCatalog::open_file(&gz_path, CsvOptions::default()).unwrap();
+        assert_eq!(
+            gz_catalog.table_names().unwrap(),
+            vec!["archive".to_string()]
+        );
+
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, "not csv").unwrap();
+        assert!(CsvCatalog::open_file(&txt_path, CsvOptions::default()).is_err());
+    }
+
+    #[test]
+    fn external_drop_tombstone_and_copy_onto_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        assert!(catalog.base_table_names().is_empty());
+        catalog.drop_external_table("ext").unwrap();
+        assert!(catalog.is_dropped("ext").unwrap());
+
+        let reopened = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+        assert!(reopened.is_dropped("ext").unwrap());
+
+        let extra_csv = dir.path().join("extra.csv");
+        std::fs::write(&extra_csv, "id,name\n3,c\n").unwrap();
+        let schema = Schema::new(vec![
+            Field::qualified("ext", "id", DataType::Int64, true),
+            Field::qualified("ext", "name", DataType::Utf8, true),
+        ]);
+        let base_rows = vec![vec![Value::Int64(1), Value::Utf8("a".to_string())]];
+        let loaded = reopened
+            .copy_from_csv_onto("ext", &schema, base_rows, None, &extra_csv, b',', true)
+            .unwrap();
+        assert_eq!(loaded, 1);
+        assert!(!reopened.is_dropped("ext").unwrap());
+        assert!(reopened.has_table("ext").unwrap());
     }
 }

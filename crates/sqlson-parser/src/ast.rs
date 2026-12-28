@@ -131,10 +131,22 @@ pub enum CopyDirection {
     To,
 }
 
-/// CSV options attached to `COPY`.
+/// File format used by a `COPY` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CopyFormat {
+    /// Comma/delimiter-separated text file.
+    #[default]
+    Csv,
+    /// Apache Parquet file.
+    Parquet,
+}
+
+/// Options attached to `COPY`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyOptions {
-    /// Field delimiter, `,` by default.
+    /// File format (`CSV` by default, or inferred from a `.parquet` path).
+    pub format: CopyFormat,
+    /// Field delimiter for CSV, `,` by default.
     pub delimiter: u8,
     /// Whether the CSV file contains a header record; true by default.
     pub header: bool,
@@ -143,6 +155,7 @@ pub struct CopyOptions {
 impl Default for CopyOptions {
     fn default() -> Self {
         Self {
+            format: CopyFormat::Csv,
             delimiter: b',',
             header: true,
         }

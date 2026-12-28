@@ -5,12 +5,13 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
 
-Query and write a directory of CSV or Parquet files with SQL. No server, no import
-step, no schema definitions. Plain and gzip-compressed CSV files, multi-file
-table directories, configurable null markers, headerless files and read-only
-Parquet files are supported. Write statements create durable internal tables
-under `.sqlson`, and read snapshots keep concurrent queries consistent while
-root CSV files remain untouched.
+Query and write a directory (or single file) of CSV and Parquet data with SQL.
+No server, no import step, no schema definitions. Plain and gzip-compressed CSV
+files, multi-file CSV and Parquet table directories, configurable null markers,
+headerless files and mixed CSV+Parquet directories are supported. Write
+statements create durable internal tables under `.sqlson`, and read snapshots
+keep concurrent queries consistent while root CSV and Parquet files remain
+untouched. `COPY` imports and exports both CSV and Parquet files.
 
 ## Table of Contents
 
@@ -236,13 +237,15 @@ Supported:
   `CREATE TABLE [IF NOT EXISTS] name (column type [NOT NULL], ...)`
 - `INSERT INTO name [(columns)] VALUES (...), ...` and
   `INSERT INTO name [(columns)] SELECT ...`
-- `COPY name [(columns)] FROM 'file.csv' [WITH (...)]`,
-  `COPY name [(columns)] TO 'file.csv' [WITH (...)]` and
-  `COPY (SELECT ...) TO 'file.csv' [WITH (...)]`
+- `COPY name [(columns)] FROM 'file.csv|file.parquet' [WITH (...)]`,
+  `COPY name [(columns)] TO 'file.csv|file.parquet' [WITH (...)]` and
+  `COPY (SELECT ...) TO 'file.csv|file.parquet' [WITH (...)]`
 - `DROP TABLE [IF EXISTS] name`
 
-`COPY` supports `WITH (FORMAT CSV, DELIMITER 'x', HEADER true|false)`; CSV is
-the only supported format and the delimiter must be a single ASCII character.
+`COPY` supports `WITH (FORMAT CSV|PARQUET, DELIMITER 'x', HEADER true|false)`.
+When `FORMAT` is omitted, a `.parquet` extension selects Parquet and anything
+else defaults to CSV. `DELIMITER` (a single ASCII character) and `HEADER` apply
+to CSV only.
 
 Not implemented: `WITH RECURSIVE`, `UPDATE`, `DELETE`, `ALTER TABLE`,
 multi-statement transactions, and correlated derived tables/`LATERAL` (derived
@@ -523,10 +526,17 @@ both Nix and rustup.
   decimals beyond `2^53` are not rounded to float keys. Arithmetic still
   widens through `int64` -> `decimal` -> `float64`.
 
-## Parquet tables
+## Parquet tables and mixed directories
 
-Pass `--parquet` to the CLI or call `Engine::open_parquet` to read a directory
-of `.parquet` files instead of CSV:
+`Engine::open` and the CLI auto-discover `.csv`, `.csv.gz`, `.parquet` files
+and multi-file CSV/Parquet subdirectories together in the same directory using
+`DirectoryCatalog` (duplicate table stems across formats are rejected). You can
+also pass a single `.csv`, `.csv.gz` or `.parquet` file directly (read-only,
+named after its stem), or omit the path for `FROM`-less queries such as
+`sqlson -q "SELECT 1 + 1"`.
+
+Pass `--parquet` to the CLI or call `Engine::open_parquet` to restrict
+discovery to `.parquet` files only (read-only, ignoring CSV and `.sqlson`):
 
 ```console
 $ sqlson --parquet data/warehouse -q "
@@ -537,9 +547,9 @@ $ sqlson --parquet data/warehouse -q "
 ```
 
 Every `.parquet` file directly inside the directory becomes a table named
-after its file stem; subdirectories and non-Parquet files are ignored, and
-duplicate stems are rejected. The schema is read from the Parquet metadata
-rather than inferred:
+after its file stem, and a direct subdirectory containing `.parquet` files
+becomes a multi-file table named after the directory (scanned in lexicographic
+order). The schema is read from the Parquet metadata rather than inferred:
 
 | Parquet / Arrow type | sqlson type |
 |----------------------|-------------|
@@ -547,51 +557,32 @@ rather than inferred:
 | `INT8`/`INT16`/`INT32`/`INT64` | `int64` |
 | `UINT8`/`UINT16`/`UINT32` | `int64` |
 | `FLOAT`/`DOUBLE` | `float64` |
+| `DECIMAL128(p <= 38, 0 <= s <= 18)` | `decimal` |
+| `DATE32`/`DATE64` | `date` |
+| `TIMESTAMP` (naive or UTC) | `timestamp` |
 | UTF-8 strings (`Utf8`/`LargeUtf8`/`Utf8View`) | `utf8` |
 | Arrow `Null` | `null` |
 
 Required fields become non-nullable sqlson columns and optional fields become
 nullable columns; null values are preserved in decoded batches. Unsupported
-types (for example timestamps, dates, Parquet decimal columns, binary,
-`uint64`, lists, structs and maps) are rejected when the catalog opens with a
-clear Parquet error.
+types (for example non-UTC timestamps, out-of-range decimals, binary, `uint64`,
+lists, structs and maps) are rejected when the catalog opens with a clear
+Parquet error.
 
-Scans push the projected column list into the Parquet reader, so unreferenced
-columns are not decoded. Predicate pushdown is still logical: pushed filters
-are evaluated by the executor's filter stream, and the `ScanRequest` limit and
-statistics hints are not yet used. Files are decoded by the Apache Arrow Rust
-`parquet` crate with its default codecs enabled (Snappy, brotli, gzip/zlib,
-LZ4 and Zstandard). CSV remains the default; `--delimiter`, `--sample-rows`,
-`--type`, `--headerless` and `--null-marker` apply to CSV directories only and
-are rejected together with `--parquet`.
+Scans push column projection, `ScanExpr` predicates (with row-group pruning
+from Parquet metadata statistics) and limits into the Parquet reader;
+`ParquetCatalog::table_statistics` exposes aggregated row/column statistics
+when every row group has complete metadata. Files are decoded by the Apache
+Arrow Rust `parquet` crate with its default codecs enabled (Snappy, brotli,
+gzip/zlib, LZ4 and Zstandard). `--delimiter`, `--sample-rows`, `--type`,
+`--headerless` and `--null-marker` apply to CSV sources only and are rejected
+with `--parquet` or when opening a single `.parquet` file.
 
 ## Roadmap
 
-Implemented in the current 0.1 line: `SELECT` projections and filters,
-`INNER`/`LEFT`/`RIGHT`/`FULL` joins with residual `ON` predicates and
-join-order/build-side selection for inner joins, aggregates, `GROUP BY`,
-`HAVING`, `DISTINCT`, `ORDER BY` expressions, `LIMIT`, `CAST`, the scalar
-functions `lower`, `upper`, `length`, `abs`, `round`, `floor`, `ceil` and
-`coalesce`, the `decimal` type with full numeric coercion, `WITH` CTEs,
-derived tables, and scalar/`IN`/`EXISTS` subqueries including correlated
-subqueries, gzip, multi-file directory, configurable-null-marker and headerless
-CSV storage, CSV-side predicate, limit and statistics pushdown through the
-`ScanRequest` seam, a read-only Parquet backend behind `Catalog`, durable
-write mode (`CREATE TABLE AS`, `CREATE TABLE`, `INSERT`, `COPY`, `DROP TABLE`)
-with WAL recovery, table checkpoints, a buffer pool and read snapshots,
-vectorized execution (selection vectors, late materialization, string
-dictionaries, radix joins, statistics) with parallel morsel-driven execution,
-and CLI quality of life (file-backed REPL history, tab completion, `.mode`,
-and writing results to files).
-
-Planned next milestones (details, completed items and acceptance criteria are
-in [ROADMAP.md](ROADMAP.md)):
-
-1. Parquet parity, unified directory catalog and CLI file ergonomics: Parquet
-   `DECIMAL`/`DATE`/`TIMESTAMP` mapping, row-group statistics and predicate/limit
-   pruning, multi-file Parquet directories, `COPY` Parquet import/export, a
-   composite `DirectoryCatalog` in `Engine::open` for mixed CSV+Parquet
-   directories, and single-file / optional-path CLI invocation.
+Milestones 0.1 through 0.10 are complete for the `v0.1.0` release; see
+[ROADMAP.md](ROADMAP.md) for the full milestone checklist, acceptance criteria
+and deferred notes.
 
 ## Contributing
 

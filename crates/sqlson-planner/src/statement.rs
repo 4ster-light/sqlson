@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use sqlson_parser::{
-    ColumnDefinition, ColumnRef, CopyDirection, CopyTarget, CreateTableBody, Expr, InsertSource,
-    Select, SelectItem, Statement, TableRef,
+    ColumnDefinition, ColumnRef, CopyDirection, CopyFormat, CopyTarget, CreateTableBody, Expr,
+    InsertSource, Select, SelectItem, Statement, TableRef,
 };
 use sqlson_types::{Catalog, DataType, Error, Field, Result, Schema};
 
@@ -66,22 +66,26 @@ pub enum PlannedStatement {
         table: String,
         /// Optional explicit target column names.
         columns: Option<Vec<String>>,
-        /// Source CSV path.
+        /// Source file path.
         path: String,
-        /// Field delimiter.
+        /// File format (`CSV` or `PARQUET`).
+        format: CopyFormat,
+        /// Field delimiter (CSV only).
         delimiter: u8,
-        /// Whether the source CSV has a header row.
+        /// Whether the source CSV has a header row (CSV only).
         header: bool,
     },
     /// `COPY table|(query) TO 'path'`.
     CopyTo {
         /// Query producing the rows to write.
         plan: PhysicalPlan,
-        /// Destination CSV path.
+        /// Destination file path.
         path: String,
-        /// Field delimiter.
+        /// File format (`CSV` or `PARQUET`).
+        format: CopyFormat,
+        /// Field delimiter (CSV only).
         delimiter: u8,
-        /// Whether to write a header row.
+        /// Whether to write a header row (CSV only).
         header: bool,
     },
     /// `DROP TABLE name`.
@@ -160,6 +164,7 @@ impl fmt::Display for PlannedStatement {
                 table,
                 columns,
                 path,
+                format,
                 delimiter,
                 header,
             } => {
@@ -167,23 +172,32 @@ impl fmt::Display for PlannedStatement {
                     .as_ref()
                     .map(|columns| format!(" ({})", columns.join(", ")))
                     .unwrap_or_default();
-                writeln!(
-                    f,
-                    "CopyFrom {table}{columns} path={path} delimiter={} header={header}",
-                    char::from(*delimiter)
-                )
+                match format {
+                    CopyFormat::Csv => writeln!(
+                        f,
+                        "CopyFrom {table}{columns} path={path} delimiter={} header={header}",
+                        char::from(*delimiter)
+                    ),
+                    CopyFormat::Parquet => {
+                        writeln!(f, "CopyFrom {table}{columns} path={path} format=parquet")
+                    }
+                }
             }
             Self::CopyTo {
                 plan,
                 path,
+                format,
                 delimiter,
                 header,
             } => {
-                writeln!(
-                    f,
-                    "CopyTo path={path} delimiter={} header={header}",
-                    char::from(*delimiter)
-                )?;
+                match format {
+                    CopyFormat::Csv => writeln!(
+                        f,
+                        "CopyTo path={path} delimiter={} header={header}",
+                        char::from(*delimiter)
+                    )?,
+                    CopyFormat::Parquet => writeln!(f, "CopyTo path={path} format=parquet")?,
+                }
                 write!(f, "{plan}")
             }
             Self::DropTable { name, if_exists } => {
@@ -290,6 +304,7 @@ pub(crate) fn plan_statement(
                     table,
                     columns,
                     path: copy.path.clone(),
+                    format: copy.options.format,
                     delimiter: copy.options.delimiter,
                     header: copy.options.header,
                 })
@@ -305,6 +320,7 @@ pub(crate) fn plan_statement(
                 Ok(PlannedStatement::CopyTo {
                     plan,
                     path: copy.path.clone(),
+                    format: copy.options.format,
                     delimiter: copy.options.delimiter,
                     header: copy.options.header,
                 })
