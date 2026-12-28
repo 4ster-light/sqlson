@@ -473,7 +473,7 @@ pub trait Catalog: Send + Sync {
     ///
     /// The default returns `Ok(None)`, so existing catalogs keep working and
     /// are scanned serially. A catalog that overrides this method guarantees
-    /// that concatenating the slices in [`ScanMorsel::ordinal`] order yields
+    /// that concatenating the slices in [`crate::ScanMorsel::ordinal`] order yields
     /// exactly the rows a serial [`Catalog::scan_with`] with the same
     /// `request` yields, with the same projection and predicate semantics and
     /// the same errors at the same logical positions. The `limit` hint is not
@@ -569,7 +569,6 @@ pub trait Catalog: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use std::sync::Mutex;

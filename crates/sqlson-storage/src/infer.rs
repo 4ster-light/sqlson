@@ -86,9 +86,16 @@ pub(crate) fn infer_schema_parts(
             let header_line = reader.record_line();
             let header: Vec<String> = fields
                 .iter()
-                .map(|field| {
+                .enumerate()
+                .map(|(index, field)| {
                     decode_field(part.data, *field)
-                        .map(|text| text.trim_start_matches('\u{feff}').to_string())
+                        .map(|text| {
+                            if index == 0 {
+                                text.trim_start_matches('\u{feff}').to_string()
+                            } else {
+                                text.into_owned()
+                            }
+                        })
                         .map_err(|message| Error::csv(part.path, header_line, message))
                 })
                 .collect::<Result<_>>()?;
@@ -240,7 +247,7 @@ pub(crate) fn infer_schema_parts(
     })
 }
 
-fn validate_header(path: &Path, line: usize, names: &[String]) -> Result<()> {
+pub(crate) fn validate_header(path: &Path, line: usize, names: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
     for name in names {
         if name.is_empty() {
@@ -282,7 +289,6 @@ pub(crate) fn detect_type(text: &str) -> DataType {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 

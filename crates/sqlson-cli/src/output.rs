@@ -135,7 +135,9 @@ pub fn write_result(
 fn format_scalar(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
-        Value::Float64(number) if number.is_finite() && number.fract().abs() < f64::EPSILON => {
+        Value::Float64(number)
+            if number.is_finite() && number.fract() == 0.0 && number.abs() < 1e15 =>
+        {
             format!("{number:.1}")
         }
         other => other.to_string(),
@@ -272,5 +274,21 @@ fn json_value(value: &Value) -> JsonValue {
         Value::Date(value) => JsonValue::String(value.to_string()),
         Value::Timestamp(value) => JsonValue::String(value.to_string()),
         Value::Utf8(value) => JsonValue::String(value.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_scalar_preserves_tiny_and_large_floats() {
+        assert_eq!(format_scalar(&Value::Float64(7.0)), "7.0");
+        assert_eq!(format_scalar(&Value::Float64(1e-16)), "0.0000000000000001");
+        assert_eq!(
+            format_scalar(&Value::Float64(1e20)),
+            "100000000000000000000"
+        );
+        assert_eq!(format_scalar(&Value::Null), "NULL");
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use sqlson_parquet::ParquetCatalog;
 use sqlson_storage::{CatalogSnapshot, CsvCatalog, CsvOptions};
@@ -29,6 +29,7 @@ pub struct DirectoryCatalog {
     csv: Arc<CsvCatalog>,
     parquet: Arc<ParquetCatalog>,
     parquet_names: BTreeSet<String>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 /// An immutable read snapshot of a [`DirectoryCatalog`] at one committed
@@ -108,7 +109,14 @@ impl DirectoryCatalog {
             csv,
             parquet,
             parquet_names,
+            write_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    fn lock_write(&self) -> Result<MutexGuard<'_, ()>> {
+        self.write_lock
+            .lock()
+            .map_err(|_| Error::Internal("directory catalog write lock was poisoned".to_string()))
     }
 
     /// Directory this catalog was opened from.
@@ -273,6 +281,7 @@ impl Catalog for DirectoryCatalog {
         rows: Vec<Vec<Value>>,
         if_not_exists: bool,
     ) -> Result<usize> {
+        let _guard = self.lock_write()?;
         if self.has_active_table(name)? {
             if if_not_exists {
                 return Ok(0);
@@ -283,6 +292,7 @@ impl Catalog for DirectoryCatalog {
     }
 
     fn insert_rows(&self, table: &str, rows: Vec<Vec<Value>>) -> Result<usize> {
+        let _guard = self.lock_write()?;
         match self.route(table)? {
             Source::Csv => self.csv.insert_rows(table, rows),
             Source::Parquet => {
@@ -306,6 +316,7 @@ impl Catalog for DirectoryCatalog {
         delimiter: u8,
         header: bool,
     ) -> Result<usize> {
+        let _guard = self.lock_write()?;
         if self.csv.has_table(table)? {
             self.csv
                 .copy_from_csv(table, columns, path, delimiter, header)
@@ -320,6 +331,7 @@ impl Catalog for DirectoryCatalog {
     }
 
     fn drop_table(&self, table: &str, if_exists: bool) -> Result<()> {
+        let _guard = self.lock_write()?;
         if self.csv.has_table(table)? {
             self.csv.drop_table(table, if_exists)
         } else if !self.csv.is_dropped(table)? && self.parquet_names.contains(table) {

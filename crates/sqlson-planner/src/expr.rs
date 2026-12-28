@@ -1227,7 +1227,6 @@ pub(crate) fn validate_binary_types(op: BinaryOp, left: DataType, right: DataTyp
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use sqlson_parser::parse_sql;

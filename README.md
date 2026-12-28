@@ -1,6 +1,6 @@
 # sqlson
 
-[![CI](https://img.shields.io/github/actions/workflow/status/4ster-light/sqlson/ci.yml?branch=main&event=push&style=flat-square&label=Checks)](https://github.com/4ster-light/sqlson/actions/workflows/ci.yml)
+[![Checks](https://img.shields.io/github/actions/workflow/status/4ster-light/sqlson/checks.yml?style=flat-square&label=Checks)](https://github.com/4ster-light/sqlson/actions/workflows/checks.yml)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue?style=flat-square)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
@@ -24,7 +24,7 @@ untouched. `COPY` imports and exports both CSV and Parquet files.
 - [Layout](#layout)
 - [Development](#development)
 - [CSV conventions and limits](#csv-conventions-and-limits)
-- [Parquet tables](#parquet-tables)
+- [Parquet tables and mixed directories](#parquet-tables-and-mixed-directories)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
@@ -74,6 +74,11 @@ nix run . -- examples/sales -q "SELECT count(*) FROM sales"
 cargo run -p sqlson-cli -- examples/sales -q "SELECT count(*) FROM sales"
 ```
 
+Prebuilt release archives (`x86_64` Linux static musl/glibc, `aarch64` macOS,
+`x86_64` Windows) with `SHA256SUMS.txt` are published on GitHub Releases for
+tagged versions, and `crates/sqlson-cli/Cargo.toml` includes `cargo-binstall`
+metadata for automated binary installation.
+
 Without `-q`, the CLI starts a shell:
 
 ```console
@@ -110,7 +115,7 @@ $ sqlson examples/sales -f json -q "SELECT region, sum(amount) AS total FROM sal
 Write one-shot query results or write confirmations to a file with `-o/--output`:
 
 ```console
-$ sqlson examples/sales -f csv -o results.csv -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
+sqlson examples/sales -f csv -o results.csv -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
 ```
 
 In the REPL, `.mode table|csv|json` switches the result format and `.mode`
@@ -166,17 +171,23 @@ batches for consumers that do not want to materialize the whole result.
 including the selected join order and hash build side (for example
 `HashJoin (INNER) build=right`).
 
-For a directory of `.parquet` files, use `Engine::open_parquet`:
+For a directory of `.parquet` files (for example `data/warehouse`), use
+`Engine::open_parquet`:
 
 ```rust
 use sqlson::Engine;
 
-let engine = Engine::open_parquet("examples/parquet_sales")?;
+let engine = Engine::open_parquet("data/warehouse")?;
 let result = engine.query("SELECT region, sum(amount) AS total FROM sales GROUP BY region")?;
 for row in result.rows() {
     println!("{}: {:?}", row[0], row[1]);
 }
 ```
+
+When embedding `sqlson` against untrusted SQL, configure
+`Engine::with_copy_policy(CopyPolicy::Disabled)` or `CopyPolicy::ConfinedTo(...)`
+to restrict `COPY` filesystem access; see [SECURITY.md](SECURITY.md) for the
+full threat model.
 
 `Engine::execute` runs either a query or a write statement and reports the
 affected row count for writes. `Engine::query` also accepts write statements,
@@ -442,11 +453,9 @@ acyclic and shallow. Storage and executor have no path to the CLI.
 
 ```console
 nix develop
-cargo test --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo fmt --all --check
-cargo bench -p sqlson-integration-tests --bench vectorized
-nix flake check      # fmt, clippy and test checks in the Nix sandbox
+just check           # fmt-check, clippy, workspace tests and rustdoc
+just bench           # vectorized benchmark (see docs/benchmarks.md)
+nix flake check      # fmt, clippy, doc, test, nix-lint and package build (add -L for live logs)
 ```
 
 The flake uses flake-parts modules (one per concern under `nix/`), crane for
@@ -586,8 +595,12 @@ and deferred notes.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks, release checklist
-and versioning/tag conventions. Release notes live in [CHANGELOG.md](CHANGELOG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the Issues & PRs workflow,
+development checks, release checklist and versioning/tag conventions,
+[AGENTS.md](AGENTS.md) for the contributor & coding-agent contract,
+[SECURITY.md](SECURITY.md) for vulnerability reporting and threat-model notes,
+and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards. Release
+notes live in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

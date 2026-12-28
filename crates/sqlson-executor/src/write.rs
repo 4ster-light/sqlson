@@ -1,18 +1,17 @@
 //! Execution of write statements.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqlson_planner::{CopyFormat, PhysicalPlan, PlannedStatement, ScalarExpr};
-use sqlson_types::{Array, Batch, DataType, Error, Field, Result, Schema, Value};
+use sqlson_types::{
+    Array, Batch, DataType, Error, Field, Result, Schema, Value, csv_quote_field, write_atomic,
+};
 
 use crate::eval::evaluate;
 use crate::{EvalContext, Executor, Runtime};
-
-static COPY_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl Executor {
     /// Executes a planned write statement and returns the affected row count.
@@ -148,47 +147,25 @@ impl Executor {
         header: bool,
     ) -> Result<usize> {
         let headers = plan.schema().headers();
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::semantic("COPY TO requires a file path".to_string()))?;
-        fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
-        let counter = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
-        let outcome = self.write_csv_to_temp(plan, &temp_path, &headers, delimiter, header);
-        match outcome {
-            Ok(rows) => {
-                if let Err(error) = fs::rename(&temp_path, path) {
-                    let _ = fs::remove_file(&temp_path);
-                    return Err(Error::io(path, error));
-                }
-                Ok(rows)
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temp_path);
-                Err(error)
-            }
-        }
+        write_atomic(path, |temp_path, file| {
+            self.write_csv_to_file(plan, temp_path, file, &headers, delimiter, header)
+        })
     }
 
-    fn write_csv_to_temp(
+    fn write_csv_to_file(
         &self,
         plan: &PhysicalPlan,
         temp_path: &Path,
+        file: File,
         headers: &[String],
         delimiter: u8,
         header: bool,
     ) -> Result<usize> {
-        let file = File::create(temp_path).map_err(|error| Error::io(temp_path, error))?;
         let mut writer = BufWriter::new(file);
         if header {
             let cells: Vec<String> = headers
                 .iter()
-                .map(|name| csv_field(name, delimiter))
+                .map(|name| csv_quote_field(name, delimiter))
                 .collect();
             write_csv_record(&mut writer, &cells, delimiter)
                 .map_err(|error| Error::io(temp_path, error))?;
@@ -209,11 +186,6 @@ impl Executor {
         }
         writer
             .flush()
-            .map_err(|error| Error::io(temp_path, error))?;
-        let file = writer
-            .into_inner()
-            .map_err(|error| Error::io(temp_path, error.into_error()))?;
-        file.sync_all()
             .map_err(|error| Error::io(temp_path, error))?;
         Ok(rows)
     }
@@ -249,20 +221,6 @@ fn write_csv_record(
     writer.write_all(b"\n")
 }
 
-fn csv_field(text: &str, delimiter: u8) -> String {
-    let needs_quotes = text.chars().any(|character| {
-        character == char::from(delimiter)
-            || character == '"'
-            || character == '\n'
-            || character == '\r'
-    });
-    if needs_quotes {
-        format!("\"{}\"", text.replace('"', "\"\""))
-    } else {
-        text.to_string()
-    }
-}
-
 fn csv_value(value: &Value, delimiter: u8) -> String {
     match value {
         Value::Null => String::new(),
@@ -272,7 +230,7 @@ fn csv_value(value: &Value, delimiter: u8) -> String {
         Value::Decimal(value) => value.to_string(),
         Value::Date(value) => value.to_string(),
         Value::Timestamp(value) => value.to_string(),
-        Value::Utf8(value) => csv_field(value, delimiter),
+        Value::Utf8(value) => csv_quote_field(value, delimiter),
     }
 }
 

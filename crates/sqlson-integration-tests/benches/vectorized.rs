@@ -75,7 +75,10 @@ fn compare_workers(
         return Err(format!("{name}: results differ between worker counts").into());
     }
     println!(
-        "{name:30} speed-up {:.2}x",
+        "{name:30} 1w={:.2}ms  {}w={:.2}ms  speed-up {:.2}x",
+        one.as_secs_f64() * 1_000.0,
+        parallel.execution_config().workers(),
+        many.as_secs_f64() * 1_000.0,
         one.as_secs_f64() / many.as_secs_f64().max(f64::EPSILON)
     );
     Ok(())
@@ -90,10 +93,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = engine.query("SELECT count(*) FROM sales s JOIN regions r ON s.region = r.code")?;
 
     std::hint::black_box(&engine);
-    // The default configuration uses one worker per available CPU.
-    let parallel = engine.clone();
+    // Explicitly pin the baseline to one worker; the default uses all CPUs.
+    let serial = engine.clone().with_workers(1);
+    let parallel = engine;
     compare_workers(
-        &engine,
+        &serial,
         &parallel,
         "filter+project (late)",
         "SELECT id, region FROM sales \
@@ -101,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         5,
     )?;
     compare_workers(
-        &engine,
+        &serial,
         &parallel,
         "string group by",
         "SELECT region, count(*) AS n, sum(amount) AS total \
@@ -110,21 +114,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     // Distinct stays serial: it is the control case that should not speed up.
     compare_workers(
-        &engine,
+        &serial,
         &parallel,
         "distinct strings (control)",
         "SELECT DISTINCT region FROM sales ORDER BY region",
         5,
     )?;
     compare_workers(
-        &engine,
+        &serial,
         &parallel,
         "stable sort with ties",
         "SELECT id, region FROM sales ORDER BY region, amount",
         5,
     )?;
     compare_workers(
-        &engine,
+        &serial,
         &parallel,
         "radix+dict join",
         "SELECT s.region, r.name, count(*) AS n \

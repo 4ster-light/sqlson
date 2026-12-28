@@ -260,7 +260,6 @@ impl Catalog for ParquetCatalog {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::fs::File;
     use std::path::Path;

@@ -46,7 +46,7 @@ pub(crate) fn run(
         )?;
     }
 
-    let tables = engine.table_names().unwrap_or_default();
+    let mut tables = engine.table_names().unwrap_or_default();
     let mut history_warned = false;
     let mut buffer = String::new();
     loop {
@@ -102,9 +102,10 @@ pub(crate) fn run(
                 }
 
                 buffer.push_str(&line);
-                if buffer.trim_end().ends_with(';') {
+                if has_statement_terminator(&buffer) {
                     let sql = buffer.trim().to_string();
                     execute(engine, &sql, format, &mut output_target, out, err)?;
+                    tables = engine.table_names().unwrap_or_default();
                     record_history(&mut history, &sql, &mut history_warned, err);
                     buffer.clear();
                 }
@@ -310,12 +311,82 @@ fn write_help(out: &mut dyn Write) -> Result<()> {
          Interactive editing: Up/Down recall history, Tab completes SQL keywords,\n\
          table names and dot commands, Ctrl-C cancels the current line.\n\
          \n\
-         SQL: SELECT [DISTINCT] ... FROM ... [INNER|LEFT|RIGHT|FULL JOIN ... ON ...]\n\
-         \x20    [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n]\n\
+         SQL: [WITH cte AS (...)] SELECT [DISTINCT] ... [FROM ...] [JOIN ... ON ...]\n\
+         \x20    [WHERE ...] [GROUP BY ...] [HAVING ...] [UNION|INTERSECT|EXCEPT ...]\n\
+         \x20    [ORDER BY ...] [LIMIT n] [OFFSET n]\n\
          \x20    CREATE TABLE [IF NOT EXISTS] t AS SELECT ... | (columns...)\n\
          \x20    INSERT INTO t [(columns)] VALUES (...), ... | SELECT ...\n\
-         \x20    COPY t [(columns)] FROM|TO 'path' [WITH (FORMAT CSV, DELIMITER ',', HEADER true)]\n\
+         \x20    COPY t [(columns)] FROM|TO 'path' [WITH (FORMAT CSV|PARQUET, DELIMITER ',', HEADER true)]\n\
          \x20    DROP TABLE [IF EXISTS] t"
     )?;
     Ok(())
+}
+
+/// True when `sql` ends with a top-level `;` outside quotes and comments.
+fn has_statement_terminator(sql: &str) -> bool {
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut last_non_ws: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            last_non_ws = Some(ch);
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_double = false;
+                }
+            }
+            last_non_ws = Some(ch);
+            continue;
+        }
+        if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            in_line_comment = true;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            last_non_ws = Some(ch);
+        } else if ch == '"' {
+            in_double = true;
+            last_non_ws = Some(ch);
+        } else if !ch.is_whitespace() {
+            last_non_ws = Some(ch);
+        }
+    }
+    !in_single && !in_double && last_non_ws == Some(';')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statement_terminator_ignores_quotes_and_comments() {
+        assert!(has_statement_terminator("SELECT 1;"));
+        assert!(has_statement_terminator("SELECT 1; -- trailing comment\n"));
+        assert!(!has_statement_terminator("SELECT ';'"));
+        assert!(!has_statement_terminator("SELECT 1 -- comment;"));
+        assert!(has_statement_terminator("SELECT ';' AS s;"));
+    }
 }

@@ -234,9 +234,9 @@ skipped row groups; `COPY` round-trips CSV <-> Parquet losslessly; mixed
 directories support cross-format joins and write overlays; and single-file /
 pathless CLI invocations are covered by CLI tests.
 
-> **Release target:** Cut the first bulk `v0.1.0` release after Milestones
-> 0.8–0.10 are complete, following the release checklist in
-> [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Release status:** `v0.1.0` was tagged after Milestones 0.1–0.10 completed.
+> Subsequent hardening, bug fixes, and workflow/release-automation improvements
+> are tracked under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
 
 ## Deferred notes
 

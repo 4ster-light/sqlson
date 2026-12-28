@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod decimal;
 pub mod dictionary;
 pub mod error;
+pub mod io;
 pub mod morsel;
 pub mod schema;
 pub mod selection;
@@ -27,6 +28,7 @@ pub use catalog::{
 pub use decimal::{DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, Decimal};
 pub use dictionary::StringDictionary;
 pub use error::{Error, Location, Result};
+pub use io::{csv_quote_field, sync_directory, validate_csv_delimiter, write_atomic};
 pub use morsel::{ScanMorsel, ScanMorselSource, hash_keys};
 pub use schema::{Field, Schema};
 pub use selection::SelectionVector;

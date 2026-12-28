@@ -644,7 +644,6 @@ fn drain_morsel(mut stream: Box<dyn sqlson_types::BatchStream>) -> TaskOutput<Ve
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use sqlson_types::{BatchStream, Catalog, ScanRequest, Schema};

@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a new SQL feature, CLI improvement, or storage capability.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or query is currently unsupported or awkward?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected SQL syntax, CLI flag, or API surface.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / Trade-offs
+      description: Any alternatives considered or compatibility constraints.
