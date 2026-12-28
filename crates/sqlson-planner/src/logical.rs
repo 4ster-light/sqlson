@@ -2633,7 +2633,6 @@ pub(crate) fn schema_has(schema: &Schema, id: &ColumnId) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use crate::test_catalog::TestCatalog;

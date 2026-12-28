@@ -9,16 +9,19 @@
 //!   They are written to a temporary file, synced and atomically renamed, and
 //!   carry the LSN they include so recovery skips WAL records already applied.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlson_types::{DataType, Date, Decimal, Error, Field, Result, Schema, Timestamp, Value};
+use sqlson_types::{
+    DataType, Date, Decimal, Error, Field, Result, Schema, Timestamp, Value, sync_directory,
+    write_atomic,
+};
 
-const TABLE_MAGIC: &[u8] = b"SQLSON_TABLE_V1";
+const TABLE_MAGIC_V1: &[u8] = b"SQLSON_TABLE_V1";
+const TABLE_MAGIC_V2: &[u8] = b"SQLSON_TABLE_V2";
 const WAL_MAGIC: &str = "SQLSON_WAL_V1";
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_PREALLOC: usize = 4096;
 
 /// Decoded table checkpoint.
 #[derive(Debug)]
@@ -97,29 +100,12 @@ pub(crate) fn write_table_file<'a, I>(
 where
     I: IntoIterator<Item = &'a Vec<Value>>,
 {
-    let directory = tables_dir(root);
-    fs::create_dir_all(&directory).map_err(|error| Error::io(&directory, error))?;
     let bytes = encode_table_file(name, lsn, schema, row_count, rows)?;
     let final_path = table_path(root, name);
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = directory.join(format!(
-        "{}.tbl.tmp-{}-{counter}",
-        hex_encode(name.as_bytes()),
-        std::process::id()
-    ));
-    {
-        let mut file = File::create(&temp_path).map_err(|error| Error::io(&temp_path, error))?;
+    write_atomic(&final_path, |temp_path, mut file| {
         file.write_all(&bytes)
-            .map_err(|error| Error::io(&temp_path, error))?;
-        file.sync_all()
-            .map_err(|error| Error::io(&temp_path, error))?;
-    }
-    if let Err(error) = fs::rename(&temp_path, &final_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(Error::io(&final_path, error));
-    }
-    sync_directory(&directory);
-    Ok(())
+            .map_err(|error| Error::io(temp_path, error))
+    })
 }
 
 pub(crate) fn remove_table_file(root: &Path, name: &str) -> Result<()> {
@@ -339,14 +325,13 @@ fn encode_table_file<'a, I>(
 where
     I: IntoIterator<Item = &'a Vec<Value>>,
 {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(TABLE_MAGIC);
-    bytes.extend_from_slice(&lsn.to_le_bytes());
-    push_str(&mut bytes, name)?;
-    push_schema(&mut bytes, schema)?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&lsn.to_le_bytes());
+    push_str(&mut body, name)?;
+    push_schema(&mut body, schema)?;
     let count = u64::try_from(row_count)
         .map_err(|_| Error::Internal("row count does not fit in u64".to_string()))?;
-    bytes.extend_from_slice(&count.to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
     let mut written = 0usize;
     for row in rows {
         if row.len() != schema.len() {
@@ -357,7 +342,7 @@ where
             )));
         }
         for value in row {
-            push_value(&mut bytes, value)?;
+            push_value(&mut body, value)?;
         }
         written += 1;
     }
@@ -366,14 +351,33 @@ where
             "expected {row_count} rows for table checkpoint, found {written}"
         )));
     }
+    let digest = checksum(&body);
+    let mut bytes = Vec::with_capacity(TABLE_MAGIC_V2.len() + 8 + body.len());
+    bytes.extend_from_slice(TABLE_MAGIC_V2);
+    bytes.extend_from_slice(&digest.to_le_bytes());
+    bytes.extend_from_slice(&body);
     Ok(bytes)
 }
 
 fn decode_table_file(bytes: &[u8]) -> std::result::Result<TableFile, String> {
-    if !bytes.starts_with(TABLE_MAGIC) {
+    let body = if let Some(rest) = bytes.strip_prefix(TABLE_MAGIC_V2) {
+        if rest.len() < 8 {
+            return Err("truncated table file checksum".to_string());
+        }
+        let mut checksum_bytes = [0u8; 8];
+        checksum_bytes.copy_from_slice(&rest[..8]);
+        let expected = u64::from_le_bytes(checksum_bytes);
+        let payload = &rest[8..];
+        if checksum(payload) != expected {
+            return Err("table file checksum mismatch".to_string());
+        }
+        payload
+    } else if let Some(rest) = bytes.strip_prefix(TABLE_MAGIC_V1) {
+        rest
+    } else {
         return Err("missing table file magic".to_string());
-    }
-    let mut cursor = Cursor::new(&bytes[TABLE_MAGIC.len()..]);
+    };
+    let mut cursor = Cursor::new(body);
     let lsn = cursor.read_u64().map_err(|error| error.to_string())?;
     let name = cursor.read_str().map_err(|error| error.to_string())?;
     let schema = cursor.read_schema().map_err(|error| error.to_string())?;
@@ -381,7 +385,11 @@ fn decode_table_file(bytes: &[u8]) -> std::result::Result<TableFile, String> {
         .read_u64()
         .map_err(|error| error.to_string())
         .and_then(|count| usize::try_from(count).map_err(|error| error.to_string()))?;
-    let mut rows = Vec::with_capacity(row_count);
+    let min_row_bytes = schema.len().max(1);
+    if row_count > cursor.remaining() / min_row_bytes {
+        return Err("persisted row count exceeds remaining file data".to_string());
+    }
+    let mut rows = Vec::with_capacity(row_count.min(MAX_PREALLOC));
     for _ in 0..row_count {
         let mut row = Vec::with_capacity(schema.len());
         for _ in 0..schema.len() {
@@ -590,7 +598,13 @@ impl<'a> Cursor<'a> {
 
     fn read_schema(&mut self) -> Result<Schema> {
         let count = self.read_u32()? as usize;
-        let mut fields = Vec::with_capacity(count);
+        // Each field requires at least type (1) + nullable (1) + name length (4) bytes.
+        if count > self.remaining() / 6 {
+            return Err(Error::Internal(
+                "persisted schema field count exceeds remaining data".to_string(),
+            ));
+        }
+        let mut fields = Vec::with_capacity(count.min(MAX_PREALLOC));
         for _ in 0..count {
             let data_type = type_from_tag(self.read_u8()?)
                 .ok_or_else(|| Error::Internal("unknown persisted column type".to_string()))?;
@@ -609,10 +623,21 @@ impl<'a> Cursor<'a> {
         let count = self.read_u64()?;
         let count = usize::try_from(count)
             .map_err(|_| Error::Internal("persisted row count is too large".to_string()))?;
-        let mut rows = Vec::with_capacity(count);
+        // Each row requires at least a 4-byte column count prefix.
+        if count > self.remaining() / 4 {
+            return Err(Error::Internal(
+                "persisted row count exceeds remaining data".to_string(),
+            ));
+        }
+        let mut rows = Vec::with_capacity(count.min(MAX_PREALLOC));
         for _ in 0..count {
             let columns = self.read_u32()? as usize;
-            let mut row = Vec::with_capacity(columns);
+            if columns > self.remaining() {
+                return Err(Error::Internal(
+                    "persisted column count exceeds remaining data".to_string(),
+                ));
+            }
+            let mut row = Vec::with_capacity(columns.min(MAX_PREALLOC));
             for _ in 0..columns {
                 row.push(self.read_value()?);
             }
@@ -704,8 +729,31 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn sync_directory(directory: &Path) {
-    if let Ok(handle) = File::open(directory) {
-        let _ = handle.sync_all();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_corrupt_v2_checksum_and_unbounded_counts() {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let rows = [vec![Value::Int64(42)]];
+        let mut encoded = encode_table_file("t", 1, &schema, 1, rows.iter()).unwrap();
+        assert!(decode_table_file(&encoded).is_ok());
+
+        // Flip a payload byte and verify checksum detection.
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0x01;
+        let err = decode_table_file(&encoded).unwrap_err();
+        assert!(err.contains("checksum mismatch"), "{err}");
+
+        // Craft a V1 header declaring an impossible row count; must reject without OOM.
+        let mut forged = Vec::new();
+        forged.extend_from_slice(TABLE_MAGIC_V1);
+        forged.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut forged, "t").unwrap();
+        push_schema(&mut forged, &schema).unwrap();
+        forged.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        let err = decode_table_file(&forged).unwrap_err();
+        assert!(err.contains("exceeds remaining"), "{err}");
     }
 }

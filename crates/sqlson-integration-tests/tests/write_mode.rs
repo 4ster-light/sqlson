@@ -792,3 +792,37 @@ fn write_overlay_works_with_gzip_multipart_and_headerless_csv() {
         .unwrap();
     assert_eq!(rows(&result), vec![vec![text("west")]]);
 }
+
+#[test]
+fn copy_policy_restricts_filesystem_access() {
+    let directory = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("sales.csv"), "id\n1\n2\n").unwrap();
+
+    let disabled = Engine::open(directory.path())
+        .unwrap()
+        .with_copy_policy(sqlson::CopyPolicy::Disabled);
+    let inside_out = directory.path().join("out.csv");
+    let err = disabled
+        .execute(&format!("COPY sales TO '{}'", inside_out.display()))
+        .unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+
+    let confined =
+        Engine::open(directory.path())
+            .unwrap()
+            .with_copy_policy(sqlson::CopyPolicy::ConfinedTo(
+                directory.path().to_path_buf(),
+            ));
+    let outside_out = outside.path().join("escape.csv");
+    let err = confined
+        .execute(&format!("COPY sales TO '{}'", outside_out.display()))
+        .unwrap_err();
+    assert!(err.to_string().contains("escapes"), "{err}");
+    assert!(!outside_out.exists());
+
+    confined
+        .execute(&format!("COPY sales TO '{}'", inside_out.display()))
+        .unwrap();
+    assert!(inside_out.exists());
+}

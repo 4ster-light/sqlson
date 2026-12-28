@@ -1,6 +1,5 @@
 # Shared source filter and dependency build used by packages and checks.
-{ ... }:
-{
+_: {
   perSystem =
     { craneLib, ... }:
     let

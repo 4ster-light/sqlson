@@ -266,7 +266,6 @@ fn merge_sorted_chunks(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use sqlson_planner::ScalarExpr;

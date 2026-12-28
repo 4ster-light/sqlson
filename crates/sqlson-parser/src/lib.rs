@@ -715,13 +715,14 @@ impl Parser {
                     let location = self.current().location;
                     let value = self.parse_option_word()?;
                     let bytes = value.as_bytes();
-                    if bytes.len() != 1 || !bytes[0].is_ascii() {
+                    if bytes.len() != 1 {
                         return Err(Error::syntax(
                             "COPY delimiter must be a single ASCII character",
                             location,
                         ));
                     }
-                    options.delimiter = bytes[0];
+                    options.delimiter = sqlson_types::validate_csv_delimiter(bytes[0])
+                        .map_err(|error| Error::syntax(error.to_string(), location))?;
                     delimiter_specified = true;
                 }
                 "header" => {
@@ -1430,7 +1431,6 @@ fn binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 

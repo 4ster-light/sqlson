@@ -43,14 +43,16 @@ use std::sync::Arc;
 pub use catalog::DirectoryCatalog;
 pub use sqlson_executor::ExecutionConfig;
 use sqlson_executor::{Executor, collect_batches};
-pub use sqlson_parquet::ParquetCatalog;
+pub use sqlson_parquet::{ParquetCatalog, parquet_table_name};
 use sqlson_parser::{CopyFormat, Statement, parse_sql, parse_statement};
 pub use sqlson_planner::PlannedStatement;
 use sqlson_planner::{PhysicalPlan, plan, plan_statement};
-pub use sqlson_storage::{CsvCatalog, CsvOptions, ReadMode, TypeOverrides};
+pub use sqlson_storage::{
+    CsvCatalog, CsvOptions, DEFAULT_MAX_DECOMPRESSED_BYTES, ReadMode, TypeOverrides,
+};
 pub use sqlson_types::{
     BATCH_SIZE, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Date, Decimal, Error,
-    Timestamp, Value,
+    Timestamp, Value, validate_csv_delimiter,
 };
 use sqlson_types::{Batch, BatchStream, Catalog, Field, Result, Schema};
 
@@ -75,6 +77,66 @@ impl EngineCatalog {
     }
 }
 
+/// Controls which filesystem paths SQL `COPY FROM` and `COPY TO` may access.
+///
+/// The default is [`CopyPolicy::AllowAll`] for local CLI and trusted embedding
+/// use. Applications or agents running untrusted SQL should select
+/// [`CopyPolicy::Disabled`] or [`CopyPolicy::ConfinedTo`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CopyPolicy {
+    /// Allow `COPY` to read or write any path permitted by the OS.
+    #[default]
+    AllowAll,
+    /// Reject all `COPY FROM` and `COPY TO` statements.
+    Disabled,
+    /// Restrict `COPY` paths to files located inside this directory (resolved
+    /// canonically so `..` segments and symlinks cannot escape).
+    ConfinedTo(PathBuf),
+}
+
+impl CopyPolicy {
+    fn check(&self, path: &Path, is_write: bool) -> Result<()> {
+        match self {
+            Self::AllowAll => Ok(()),
+            Self::Disabled => Err(Error::unsupported(
+                "COPY is disabled by engine policy".to_string(),
+            )),
+            Self::ConfinedTo(root) => {
+                let canonical_root =
+                    fs::canonicalize(root).map_err(|error| Error::io(root, error))?;
+                let candidate = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    canonical_root.join(path)
+                };
+                let resolved = if is_write {
+                    let parent = candidate
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or(&canonical_root);
+                    let file_name = candidate.file_name().ok_or_else(|| {
+                        Error::semantic(format!("COPY path '{}' has no file name", path.display()))
+                    })?;
+                    fs::canonicalize(parent)
+                        .map_err(|error| Error::io(parent, error))?
+                        .join(file_name)
+                } else {
+                    fs::canonicalize(&candidate).map_err(|error| Error::io(&candidate, error))?
+                };
+                if resolved.starts_with(&canonical_root) {
+                    Ok(())
+                } else {
+                    Err(Error::unsupported(format!(
+                        "COPY path '{}' escapes allowed directory '{}'",
+                        path.display(),
+                        root.display()
+                    )))
+                }
+            }
+        }
+    }
+}
+
 /// Entry point for embedding sqlson.
 ///
 /// An engine owns a catalog over one directory (or single file), runs queries
@@ -85,6 +147,7 @@ pub struct Engine {
     catalog: EngineCatalog,
     directory: PathBuf,
     config: ExecutionConfig,
+    copy_policy: CopyPolicy,
 }
 
 /// An immutable read snapshot of a catalog at one committed version.
@@ -153,6 +216,7 @@ impl Engine {
                 catalog: EngineCatalog::Directory(directory_catalog),
                 directory: path,
                 config: ExecutionConfig::default(),
+                copy_policy: CopyPolicy::default(),
             })
         } else if metadata.is_file() {
             if CsvCatalog::is_csv_file(&path) {
@@ -161,6 +225,7 @@ impl Engine {
                     catalog: EngineCatalog::ReadOnly(csv as Arc<dyn Catalog>),
                     directory: path,
                     config: ExecutionConfig::default(),
+                    copy_policy: CopyPolicy::default(),
                 })
             } else if sqlson_parquet::parquet_table_name(&path).is_some() {
                 let parquet = Arc::new(ParquetCatalog::open_file(&path)?);
@@ -168,6 +233,7 @@ impl Engine {
                     catalog: EngineCatalog::ReadOnly(parquet as Arc<dyn Catalog>),
                     directory: path,
                     config: ExecutionConfig::default(),
+                    copy_policy: CopyPolicy::default(),
                 })
             } else {
                 Err(Error::semantic(format!(
@@ -206,6 +272,7 @@ impl Engine {
             catalog: EngineCatalog::ReadOnly(parquet as Arc<dyn Catalog>),
             directory: path,
             config: ExecutionConfig::default(),
+            copy_policy: CopyPolicy::default(),
         })
     }
 
@@ -217,7 +284,21 @@ impl Engine {
             catalog: EngineCatalog::ReadOnly(Arc::new(EmptyCatalog)),
             directory: PathBuf::new(),
             config: ExecutionConfig::default(),
+            copy_policy: CopyPolicy::default(),
         }
+    }
+
+    /// Configures which filesystem paths SQL `COPY` statements may access.
+    #[must_use]
+    pub fn with_copy_policy(mut self, policy: CopyPolicy) -> Self {
+        self.copy_policy = policy;
+        self
+    }
+
+    /// Returns the active `COPY` path policy.
+    #[must_use]
+    pub fn copy_policy(&self) -> &CopyPolicy {
+        &self.copy_policy
     }
 
     /// Runs queries on `workers` worker threads (at least one).
@@ -342,6 +423,15 @@ impl Engine {
             }
             other => {
                 let planned = plan_statement(&other, snapshot.catalog.as_ref())?;
+                match &planned {
+                    PlannedStatement::CopyTo { path, .. } => {
+                        self.copy_policy.check(Path::new(path), true)?;
+                    }
+                    PlannedStatement::CopyFrom { path, .. } => {
+                        self.copy_policy.check(Path::new(path), false)?;
+                    }
+                    _ => {}
+                }
                 match &planned {
                     PlannedStatement::CopyTo {
                         plan,

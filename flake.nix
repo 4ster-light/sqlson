@@ -6,6 +6,7 @@
     # Shared curated systems list from nix-systems/default.
     systems.url = "github:nix-systems/default";
     flake-parts.url = "github:hercules-ci/flake-parts";
+    import-tree.url = "github:denful/import-tree";
     crane.url = "github:ipetkov/crane";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -14,17 +15,9 @@
   };
 
   outputs =
-    inputs:
-    inputs.flake-parts.lib.mkFlake { inherit inputs; } {
+    inputs@{ flake-parts, import-tree, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
       systems = import inputs.systems;
-
-      imports = [
-        ./nix/nixpkgs.nix
-        ./nix/rust.nix
-        ./nix/workspace.nix
-        ./nix/package.nix
-        ./nix/devshell.nix
-        ./nix/checks.nix
-      ];
+      imports = [ (import-tree ./nix) ];
     };
 }

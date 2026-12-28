@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug, incorrect query result, crash, or CLI issue in sqlson.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: What happened vs what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Include the SQL query, sample CSV/Parquet schema or rows, and CLI flags.
+      placeholder: |
+        sqlson examples/sales -q "SELECT ..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: sqlson version & environment
+      placeholder: "sqlson 0.1.0, Linux x86_64, rustc 1.85+"
+    validations:
+      required: true

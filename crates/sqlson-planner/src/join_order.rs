@@ -533,7 +533,6 @@ fn estimate_plan(node: &LogicalPlan, catalog: &dyn Catalog) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
     use crate::test_catalog::TestCatalog;

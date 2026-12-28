@@ -87,7 +87,6 @@ fn constant_value(expr: &ScalarExpr) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 

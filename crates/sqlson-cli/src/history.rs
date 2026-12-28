@@ -9,12 +9,14 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 const MAX_HISTORY: usize = 1000;
+const COMPACT_THRESHOLD: usize = MAX_HISTORY * 2;
 
 /// In-memory and optionally file-backed command history.
 #[derive(Debug, Default)]
 pub(crate) struct History {
     path: Option<PathBuf>,
     entries: Vec<String>,
+    disk_lines: usize,
 }
 
 impl History {
@@ -24,11 +26,13 @@ impl History {
     /// returned so the caller can warn without failing the REPL.
     pub(crate) fn load(path: Option<PathBuf>) -> (Self, Option<io::Error>) {
         let mut entries = Vec::new();
+        let mut disk_lines = 0usize;
         let mut error = None;
         if let Some(path) = &path {
             match std::fs::read_to_string(path) {
                 Ok(contents) => {
                     for line in contents.lines() {
+                        disk_lines += 1;
                         if let Some(entry) = normalize_entry(line) {
                             if entries.last() != Some(&entry) {
                                 entries.push(entry);
@@ -43,7 +47,14 @@ impl History {
                 Err(read_error) => error = Some(read_error),
             }
         }
-        (Self { path, entries }, error)
+        (
+            Self {
+                path,
+                entries,
+                disk_lines,
+            },
+            error,
+        )
     }
 
     /// Previously recorded entries, oldest first.
@@ -71,11 +82,36 @@ impl History {
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            writeln!(file, "{entry}")?;
+            self.disk_lines += 1;
+            if self.disk_lines > COMPACT_THRESHOLD {
+                let mut file = open_private_file(path, false)?;
+                for item in &self.entries {
+                    writeln!(file, "{item}")?;
+                }
+                self.disk_lines = self.entries.len();
+            } else {
+                let mut file = open_private_file(path, true)?;
+                writeln!(file, "{entry}")?;
+            }
         }
         Ok(())
     }
+}
+
+fn open_private_file(path: &std::path::Path, append: bool) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn normalize_entry(entry: &str) -> Option<String> {
@@ -93,7 +129,6 @@ fn normalize_entry(entry: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 

@@ -11,7 +11,7 @@ use memmap2::Mmap;
 use sqlson_types::{
     Batch, BatchBuilder, ColumnStatistics, DataType, Error, Field, Result, ScanExpr, ScanMorsel,
     ScanMorselSource, ScanPredicate, ScanRequest, Schema, TableStatistics, Value, ValueRef,
-    compare_values,
+    compare_values, validate_csv_delimiter,
 };
 
 use crate::CsvOptions;
@@ -35,9 +35,9 @@ pub(crate) enum TableData {
 }
 
 impl TableData {
-    fn open(path: &Path, mode: ReadMode) -> Result<Self> {
+    fn open(path: &Path, mode: ReadMode, max_decompressed_bytes: u64) -> Result<Self> {
         if is_gzip_path(path) {
-            Self::open_gzip(path)
+            Self::open_gzip(path, max_decompressed_bytes)
         } else {
             Self::open_with(path, mode, MappedFile::open)
         }
@@ -57,13 +57,21 @@ impl TableData {
         }
     }
 
-    fn open_gzip(path: &Path) -> Result<Self> {
+    fn open_gzip(path: &Path, max_decompressed_bytes: u64) -> Result<Self> {
         let file = File::open(path).map_err(|error| Error::io(path, error))?;
-        let mut decoder = MultiGzDecoder::new(BufReader::new(file));
+        let decoder = MultiGzDecoder::new(BufReader::new(file));
+        let mut limited = decoder.take(max_decompressed_bytes.saturating_add(1));
         let mut bytes = Vec::new();
-        decoder
+        limited
             .read_to_end(&mut bytes)
             .map_err(|error| Error::io(path, error))?;
+        if (bytes.len() as u64) > max_decompressed_bytes {
+            return Err(Error::csv(
+                path,
+                1,
+                format!("decompressed gzip file exceeds limit of {max_decompressed_bytes} bytes"),
+            ));
+        }
         Ok(Self::Buffered(bytes))
     }
 
@@ -136,6 +144,7 @@ impl Table {
         options: &CsvOptions,
     ) -> Result<Self> {
         let name = name.into();
+        validate_csv_delimiter(options.delimiter)?;
         if paths.is_empty() {
             return Err(Error::Internal(format!(
                 "table '{name}' requires at least one CSV file"
@@ -145,7 +154,11 @@ impl Table {
         for path in paths {
             opened.push((
                 path.clone(),
-                Arc::new(TableData::open(path, options.read_mode)?),
+                Arc::new(TableData::open(
+                    path,
+                    options.read_mode,
+                    options.max_decompressed_bytes,
+                )?),
             ));
         }
         let sources: Vec<PartSource<'_>> = opened
@@ -186,7 +199,9 @@ impl Table {
     /// Path of the first backing file.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.parts[0].path
+        self.parts
+            .first()
+            .map_or_else(|| Path::new(""), |part| part.path.as_path())
     }
 
     /// Paths of all backing files in scan order.
@@ -306,10 +321,10 @@ impl Table {
     }
 
     /// Splits the table into independently scannable slices of roughly
-    /// [`CSV_MORSEL_RECORDS`] records each.
+    /// `CSV_MORSEL_RECORDS` records each.
     ///
     /// Slice boundaries are found by walking the records with the same
-    /// [`RecordReader`] the scan uses, so a slice resumed at a boundary parses
+    /// `RecordReader` the scan uses, so a slice resumed at a boundary parses
     /// exactly the records a serial scan would read next, with identical line
     /// numbers. The walk stops at the first malformed record: the remaining
     /// bytes, and every later part, stay in the last slice so the error is
@@ -740,7 +755,6 @@ impl MappedFile {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::cell::Cell;
     use std::io;
@@ -801,7 +815,7 @@ mod tests {
     fn auto_mode_uses_the_mapping_when_it_succeeds() {
         let contents = b"a,b\n1,2\n";
         let (_directory, path) = fixture(contents);
-        let data = TableData::open(&path, ReadMode::Auto).unwrap();
+        let data = TableData::open(&path, ReadMode::Auto, 1024).unwrap();
         assert!(matches!(data, TableData::Mapped(_)));
         assert_eq!(data.bytes(), contents);
     }
@@ -811,10 +825,18 @@ mod tests {
         let contents = b"a,b\n1,2\n";
         let (_directory, path) = gzip_fixture(contents);
         for mode in [ReadMode::Auto, ReadMode::Buffered] {
-            let data = TableData::open(&path, mode).unwrap();
+            let data = TableData::open(&path, mode, 1024).unwrap();
             assert!(matches!(data, TableData::Buffered(_)));
             assert_eq!(data.bytes(), contents);
         }
+    }
+
+    #[test]
+    fn rejects_gzip_exceeding_decompressed_limit() {
+        let contents = "a\n".to_string() + &"x\n".repeat(500);
+        let (_directory, path) = gzip_fixture(contents.as_bytes());
+        let error = TableData::open(&path, ReadMode::Auto, 128).unwrap_err();
+        assert!(error.to_string().contains("exceeds limit"), "{error}");
     }
     fn drain_rows(stream: impl Iterator<Item = Result<Batch>>) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();

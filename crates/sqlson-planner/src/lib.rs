@@ -2,7 +2,7 @@
 //!
 //! The pipeline is:
 //!
-//! 1. [`logical_plan`] turns a parsed [`Select`](sqlson_parser::Select) into a
+//! 1. [`logical_plan`] turns a parsed [`Select`] into a
 //!    logical plan with symbolic expressions.
 //! 2. [`optimize`] applies predicate pushdown, inner-join order and build-side
 //!    selection, and projection pruning.
@@ -64,7 +64,6 @@ pub fn plan_statement(statement: &Statement, catalog: &dyn Catalog) -> Result<Pl
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use sqlson_parser::{parse_sql, parse_statement};

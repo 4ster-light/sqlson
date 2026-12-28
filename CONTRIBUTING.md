@@ -1,7 +1,17 @@
 # Contributing
 
-Thanks for helping improve sqlson. The project is a small Rust workspace, so
-changes should stay focused, documented and covered by tests.
+Thanks for helping improve `sqlson`. The project is a focused Rust workspace, so
+changes should stay small, documented, and covered by tests. All contributors
+are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md) and review
+[AGENTS.md](AGENTS.md) for architectural and tooling invariants.
+
+## Workflow (Issues & Pull Requests)
+
+1. Open or pick an issue describing the bug or enhancement before large changes.
+2. Create a topic branch from `main` and keep commits focused.
+3. Open a pull request using the PR template. CI checks
+   (`.github/workflows/checks.yml` and `.github/workflows/security.yml`) run on
+   pull requests rather than on every direct push to `main`.
 
 ## Development setup
 
@@ -11,27 +21,39 @@ toolchain.
 
 ```console
 nix develop
-cargo test --workspace
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo fmt --all --check
-nix flake check -L
+just check
+nix flake check
 ```
 
-`nix flake check -L` runs the same formatting, clippy and test checks in the
-Nix sandbox plus the CLI package build. Run `cargo fmt --all` before opening a
-pull request.
+`just check` runs:
+
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo test --workspace`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+
+`nix flake check` runs formatting, clippy, rustdoc, workspace tests, Nix lints
+(`nixfmt`, `statix`, `deadnix`), and the CLI package build inside the Nix
+sandbox. Pass `-L` (`--print-build-logs`) if you want Nix to stream full build
+and test logs live (useful in CI or when debugging failures).
+
+See [docs/benchmarks.md](docs/benchmarks.md) for running and reporting
+benchmarks (`just bench`), and [SECURITY.md](SECURITY.md) for security
+reporting and embedding threat-model guidelines.
 
 ## Change guidelines
 
-- Keep the dependency graph layered: `types` at the bottom, then lexer, parser,
-  storage and planner, then executor, facade and CLI. Do not add a dependency
-  that points back up the graph.
-- Public items in crates with `#![deny(missing_docs)]` need doc comments.
-- Add focused unit tests next to the code and end-to-end tests under
-  `crates/sqlson-integration-tests/tests/` when behavior crosses crate
-  boundaries.
-- Update `README.md`, `ROADMAP.md` and `CHANGELOG.md` when a change affects
-  documented behavior, planned work or release notes.
+- Keep the dependency graph layered and avoid increasing the crate count:
+  `sqlson-types` at the bottom, then lexer, parser, storage, parquet and
+  planner, then executor, facade and CLI. Do not add upward edges or couple
+  `sqlson-storage` and `sqlson-parquet`.
+- All public items require doc comments (`missing_docs = "deny"` at the
+  workspace level) and must preserve MSRV `1.85` (Edition 2024).
+- Add focused unit tests next to the code (or in a sibling `tests.rs` module)
+  and end-to-end tests under `crates/sqlson-integration-tests/tests/` when
+  behavior crosses crate boundaries.
+- Update `README.md`, `ROADMAP.md` and `CHANGELOG.md` (`[Unreleased]`) when a
+  change affects documented behavior, planned work or release notes.
 - Keep SQL semantics explicit; if a coercion or cast rule changes, update the
   shared implementation in `sqlson-types` and add boundary tests.
 
@@ -47,28 +69,31 @@ pull request.
 - Release tags use annotated tags named `vMAJOR.MINOR.PATCH`, for example
   `v0.2.0`. Tags are created only from a passing commit on `main`. Never move or
   overwrite an existing release tag; publish a new patch release instead.
-- Crates are `publish = false`; releases are distributed from the repository
-  and Nix flake, so there is no crates.io publish step.
+- Pushing a `v*` tag triggers `.github/workflows/release.yml`, which verifies
+  the tag matches `Cargo.toml`, builds release archives (Linux static musl and
+  glibc, macOS arm64, Windows x86_64) compatible with `cargo-binstall`,
+  generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## Release checklist
 
 1. Ensure the working tree is clean and up to date with `main`.
-2. Update `version` in the root `Cargo.toml` if needed; confirm every member
-   crate uses `version.workspace = true`.
+2. Update `version` in the root `Cargo.toml`; confirm every member crate uses
+   `version.workspace = true`.
 3. Move `CHANGELOG.md` entries from `[Unreleased]` into a dated version section
    and update the comparison links.
 4. Run all checks:
 
    ```console
-   cargo fmt --all --check
-   cargo clippy --workspace --all-targets --all-features -- -D warnings
-   cargo test --workspace
+   just check
+   just deny
    nix flake check -L
    nix build
    ```
 
 5. Verify the built binary reports the expected version with
    `result/bin/sqlson --version`.
-6. Commit the release preparation (for example `Release vX.Y.Z`).
-7. Create an annotated tag: `git tag -a vX.Y.Z -m "sqlson vX.Y.Z"`.
-8. Push the commit and the tag, then confirm CI is green for the tagged commit.
+6. Open and merge the release preparation PR (`Release vX.Y.Z`).
+7. Create and push an annotated tag on the merged `main` commit:
+   `git tag -a vX.Y.Z -m "sqlson vX.Y.Z" && git push origin vX.Y.Z`.
+8. Confirm `.github/workflows/release.yml` succeeds and verify the published
+   GitHub Release assets and `SHA256SUMS.txt`.

@@ -746,7 +746,6 @@ fn null_array(data_type: DataType, rows: usize) -> Array {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use sqlson_planner::BinaryOp;

@@ -313,6 +313,7 @@ fn handle_escape(
     };
     match next {
         b'[' => {
+            const MAX_CSI_PARAMS: usize = 32;
             let mut params = Vec::new();
             while let Some(byte) = read_byte(input)? {
                 if (0x40..=0x7e).contains(&byte) {
@@ -337,7 +338,9 @@ fn handle_escape(
                     }
                     break;
                 }
-                params.push(byte);
+                if params.len() < MAX_CSI_PARAMS {
+                    params.push(byte);
+                }
             }
         }
         b'O' => {
@@ -462,7 +465,6 @@ use raw_mode::RawMode;
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 

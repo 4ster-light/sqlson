@@ -1,9 +1,8 @@
 //! Parquet file import/export helpers for `COPY`.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{
     ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch,
@@ -15,12 +14,10 @@ use arrow_schema::{
 use parquet::arrow::ArrowWriter;
 use sqlson_types::{
     Array, Batch, BatchStream, DECIMAL_MAX_PRECISION, DataType, Decimal, Error, Result, Schema,
-    Value,
+    Value, write_atomic,
 };
 
 use crate::table::Table;
-
-static PARQUET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MAX_DECIMAL_MANTISSA: u128 = pow10_const(DECIMAL_MAX_PRECISION as u8) - 1;
 
@@ -68,35 +65,14 @@ pub fn write_parquet_file(
             "COPY TO Parquet requires at least one column".to_string(),
         ));
     }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| Error::semantic("COPY TO requires a file path".to_string()))?;
-    fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
-    let counter = PARQUET_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
-    let outcome = write_parquet_to_temp(&temp_path, schema, stream);
-    match outcome {
-        Ok(rows) => {
-            if let Err(error) = fs::rename(&temp_path, path) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(Error::io(path, error));
-            }
-            Ok(rows)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            Err(error)
-        }
-    }
+    write_atomic(path, |temp_path, file| {
+        write_parquet_to_file(temp_path, file, schema, stream)
+    })
 }
 
-fn write_parquet_to_temp(
+fn write_parquet_to_file(
     temp_path: &Path,
+    file: File,
     schema: &Schema,
     stream: &mut dyn BatchStream,
 ) -> Result<usize> {
@@ -116,6 +92,7 @@ fn write_parquet_to_temp(
         let arrow_schema = build_arrow_schema(schema, &scales)?;
         write_batches(
             temp_path,
+            file,
             arrow_schema,
             &scales,
             batches.into_iter().map(Ok),
@@ -123,7 +100,7 @@ fn write_parquet_to_temp(
     } else {
         let scales = vec![0u8; schema.len()];
         let arrow_schema = build_arrow_schema(schema, &scales)?;
-        write_batches(temp_path, arrow_schema, &scales, stream)
+        write_batches(temp_path, file, arrow_schema, &scales, stream)
     }
 }
 
@@ -163,12 +140,11 @@ fn build_arrow_schema(schema: &Schema, decimal_scales: &[u8]) -> Result<Arc<Arro
 
 fn write_batches(
     path: &Path,
+    file: File,
     arrow_schema: Arc<ArrowSchema>,
     decimal_scales: &[u8],
     batches: impl Iterator<Item = Result<Batch>>,
 ) -> Result<usize> {
-    let file = File::create(path).map_err(|error| Error::io(path, error))?;
-    let sync_handle = file.try_clone().map_err(|error| Error::io(path, error))?;
     let mut writer = ArrowWriter::try_new(file, Arc::clone(&arrow_schema), None)
         .map_err(|error| Error::parquet(path, error.to_string()))?;
 
@@ -188,9 +164,6 @@ fn write_batches(
     writer
         .close()
         .map_err(|error| Error::parquet(path, error.to_string()))?;
-    sync_handle
-        .sync_all()
-        .map_err(|error| Error::io(path, error))?;
     Ok(total_rows)
 }
 

@@ -8,6 +8,58 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## [Unreleased]
 
+### Added
+
+- `CopyPolicy` (`AllowAll`, `Disabled`, `ConfinedTo`) on `Engine` to restrict
+  `COPY FROM`/`COPY TO` filesystem access for embedded and agent workloads.
+- `CsvOptions::max_decompressed_bytes` (default 512 MiB) to bound `.csv.gz`
+  decompression against gzip bombs.
+- `SQLSON_TABLE_V2` table checkpoint checksums (keeping `V1` backward-compatible
+  decoding) and remaining-byte allocation bounds in `.tbl`/WAL deserialization.
+- Lexer input size (`MAX_SQL_BYTES`, 1 MiB) and token count (`MAX_TOKENS`,
+  65,536) caps in `sqlson-lexer`.
+- Shared `sqlson_types::io` utilities (`write_atomic` using `create_new(true)`,
+  `sync_all`, and directory sync; `validate_csv_delimiter`; `csv_quote_field`).
+- `AGENTS.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `docs/benchmarks.md`,
+  `justfile`, `deny.toml`, `.editorconfig`, `rustfmt.toml`, Dependabot config,
+  PR/issue templates, `CODEOWNERS`, `[package.metadata.binstall]` metadata,
+  and dedicated `.github/workflows/{checks,security,release}.yml` pipelines.
+- `cargoDoc` (`-D warnings`) and `nix-lint` (`nixfmt`, `statix`, `deadnix`)
+  checks in `nix/checks.nix`, plus dev tools in `nix/devshell.nix`.
+
+### Changed
+
+- Replaced `.github/workflows/ci.yml` with PR-driven `checks.yml` (with
+  `magic-nix-cache-action`, MSRV `1.85` check, cross-platform macOS/Windows
+  tests, `actionlint`, and `markdownlint-cli2`).
+- Tightened `[workspace.lints]` (`missing_docs`, `undocumented_unsafe_blocks`,
+  `dbg_macro`, `todo`, `unimplemented` denied), removed redundant per-module
+  test `#![allow(...)]` attributes, and extracted large inline test modules in
+  `sqlson-cli` and `sqlson-storage`.
+- `History` creates Unix history files with `0600` permissions and compacts
+  on-disk history when it exceeds `2 * MAX_HISTORY` lines.
+- `DirectoryCatalog` now serializes in-process writes across CSV and Parquet
+  overlays with a dedicated write lock.
+
+### Fixed
+
+- Fixed `benches/vectorized.rs` comparing default worker counts against itself
+  by pinning the baseline to `Engine::with_workers(1)` and printing raw times.
+- Fixed CLI `Float64` formatting collapsing tiny non-zero floats (e.g. `1e-16`)
+  to `0.0`.
+- Fixed post-commit checkpoint write/remove failures misreporting already-synced
+  WAL commits as failed.
+- Fixed REPL tab-completion table lists going stale after `CREATE`/`DROP TABLE`,
+  naive `;` termination inside quotes/comments, and outdated `.help` text.
+- Fixed pathless `-q` queries swallowing SQL syntax errors when `.` contains
+  invalid CSV files.
+- Fixed UTF-8 BOM stripping (applied only to header column 0, and also in
+  `COPY FROM`), invalid CSV delimiter acceptance (`"`, `\n`, `\r`, `\0`),
+  unbounded CSI escape parameter collection in the REPL terminal editor, and
+  overlong table names exceeding filesystem limits.
+- Fixed broken README TOC anchor (`#parquet-tables`) and nonexistent
+  `examples/parquet_sales` snippet.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

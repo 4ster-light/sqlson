@@ -557,7 +557,6 @@ fn update_extreme(slot: &mut Option<Value>, value: &Value, maximum: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use sqlson_types::{Array, Field};

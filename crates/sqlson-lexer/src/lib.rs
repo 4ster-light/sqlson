@@ -359,6 +359,12 @@ impl Token {
     }
 }
 
+/// Maximum SQL input size in bytes accepted by [`tokenize`].
+pub const MAX_SQL_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of tokens emitted by [`tokenize`] for one statement.
+pub const MAX_TOKENS: usize = 65_536;
+
 /// Tokenizes a complete query.
 ///
 /// ```
@@ -368,6 +374,12 @@ impl Token {
 /// assert!(matches!(tokens[0].kind, TokenKind::Keyword(Keyword::Select)));
 /// ```
 pub fn tokenize(input: &str) -> Result<Vec<Token>> {
+    if input.len() > MAX_SQL_BYTES {
+        return Err(Error::syntax(
+            format!("SQL input exceeds maximum length of {MAX_SQL_BYTES} bytes"),
+            Location::new(1, 1),
+        ));
+    }
     Lexer::new(input).run()
 }
 
@@ -414,6 +426,12 @@ impl<'a> Lexer<'a> {
     fn run(mut self) -> Result<Vec<Token>> {
         let mut tokens = Vec::new();
         loop {
+            if tokens.len() >= MAX_TOKENS {
+                return Err(Error::syntax(
+                    format!("SQL input exceeds maximum token limit of {MAX_TOKENS}"),
+                    self.location(),
+                ));
+            }
             self.skip_trivia()?;
             let location = self.location();
             let Some(character) = self.bump() else {
@@ -619,7 +637,6 @@ fn is_ident_continue(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 

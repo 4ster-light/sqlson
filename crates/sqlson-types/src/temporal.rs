@@ -471,7 +471,6 @@ fn parse_ascii_digits(bytes: &[u8], full: &str) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
 
