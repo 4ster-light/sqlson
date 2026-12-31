@@ -795,7 +795,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "sqlson"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sqlson-executor",
  "sqlson-parquet",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-executor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sqlson-planner",
  "sqlson-types",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-integration-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -845,14 +845,14 @@ dependencies = [
 
 [[package]]
 name = "sqlson-lexer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sqlson-types",
 ]
 
 [[package]]
 name = "sqlson-parquet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-parser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sqlson-lexer",
  "sqlson-types",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-planner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sqlson-parser",
  "sqlson-types",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "memmap2",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "sqlson-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]

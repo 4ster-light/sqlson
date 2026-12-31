@@ -43,7 +43,7 @@ following are intentionally out of scope:
 - **Client-server protocol or network daemon:** `sqlson` is strictly local and
   embeddable (CLI + Rust library).
 
-## Completed Milestones (`v0.1.0`)
+## Completed Milestones (`v0.1.0`–`v0.2.0`)
 
 ### Milestone 0.1 - CSV SELECT engine (completed)
 
@@ -275,11 +275,9 @@ skipped row groups; `COPY` round-trips CSV <-> Parquet losslessly; mixed
 directories support cross-format joins and write overlays; and single-file /
 pathless CLI invocations are covered by CLI tests.
 
-> **Release status:** `v0.1.0` was tagged after Milestones 0.1–0.10 completed.
-> Subsequent hardening, bug fixes, and workflow/release-automation improvements
-> are tracked under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
-
-## Planned Milestones (`v0.2.0`+)
+> **Release status:** `v0.1.0` was tagged after Milestones 0.1–0.10 completed,
+> and `v0.2.0` was tagged after Milestone 0.11 completed. See
+> [CHANGELOG.md](CHANGELOG.md) for full release notes.
 
 ### Milestone 0.11 (`v0.2.0`) - Lean embedding, sandboxed CLI & CSV lineage (completed)
 
@@ -311,6 +309,8 @@ abort cleanly across both serial and parallel execution; `jsonl` output and
 structured errors are covered by CLI tests; and `_file`/`_line` lineage plus
 `file:line:column` diagnostics are verified across single-file, multi-part, and
 gzip CSV inputs.
+
+## Planned Milestones (`v0.3.0`+)
 
 ### Milestone 0.12 (`v0.3.0`) - Messy CSV ergonomics & CI validation
 

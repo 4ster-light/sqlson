@@ -148,7 +148,7 @@ Without `-q`, the CLI starts a shell:
 
 ```console
 $ sqlson examples/sales
-sqlson 0.1.0 - .help for commands, .quit to exit
+sqlson 0.2.0 - .help for commands, .quit to exit
 sqlson> .schema sales
 sales.sale_id int64 null
 sales.region utf8 null
@@ -163,8 +163,8 @@ sale_id | region | product | amount | units | closed
 2       | south  | gizmo   | 7.0    | 1     | true
 ```
 
-Output formats are `table` (default), `csv` and `json` (the flag is also
-available as `--mode`):
+Output formats are `table` (default), `csv`, `json` and `jsonl` (the flag is
+also available as `--mode`):
 
 ```console
 $ sqlson examples/sales -f json -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
@@ -713,19 +713,21 @@ from Parquet metadata statistics) and limits into the Parquet reader;
 `ParquetCatalog::table_statistics` exposes aggregated row/column statistics
 when every row group has complete metadata. Files are decoded by the Apache
 Arrow Rust `parquet` crate with its default codecs enabled (Snappy, brotli,
-gzip/zlib, LZ4 and Zstandard). `--delimiter`, `--sample-rows`, `--type`,
-`--headerless` and `--null-marker` apply to CSV sources only and are rejected
-with `--parquet` or when opening a single `.parquet` file.
+gzip/zlib, LZ4 and Zstandard). `--delimiter`, `--sample-rows`, `--type`, `--headerless`, `--null-marker`, and
+`--lineage` apply to CSV sources only and are rejected with `--parquet` or when
+opening a single `.parquet` file.
 
 ## Roadmap
 
-Milestones 0.1 through 0.10 shipped in `v0.1.0`. Post-`v0.1.0` work (`v0.2.0`
-and `v0.3.0`) focuses on lean zero-Arrow embedding, sandboxed CLI/agent
-execution budgets, row-level CSV lineage (`_file`/`_line`), multi-file schema
-drift, CI validation/quarantine, and CSV sniffing—while explicitly keeping
-`.sqlson/` write mode frozen as a scratch overlay rather than expanding into a
-full DBMS. See [ROADMAP.md](ROADMAP.md) for the Design Pillars, Explicit
-Non-Goals, milestone checklists, and acceptance criteria.
+Milestones 0.1 through 0.10 shipped in `v0.1.0`, and Milestone 0.11 shipped in
+`v0.2.0` (zero-Arrow optional `parquet` feature, sandboxed CLI/read-only
+controls, query execution budgets, streaming `jsonl` + `--error-format json`,
+and CSV `_file`/`_line` lineage with `file:line:column` diagnostics). Planned
+`v0.3.0` work focuses on multi-file schema drift, CI validation/quarantine, and
+CSV sniffing—while explicitly keeping `.sqlson/` write mode frozen as a scratch
+overlay rather than expanding into a full DBMS. See [ROADMAP.md](ROADMAP.md)
+for the Design Pillars, Explicit Non-Goals, milestone checklists, and
+acceptance criteria.
 
 ## Contributing
 

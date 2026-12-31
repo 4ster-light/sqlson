@@ -8,6 +8,8 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Added
 
 - Sandboxed CLI and read-only engine controls: `CsvCatalog::open_read_only`,
@@ -409,5 +411,6 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 - Fixed REPL prompts and banner leaking into non-interactive/captured input
   runs when process stdin happened to be a terminal.
 
-[Unreleased]: https://github.com/4ster-light/sqlson/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/4ster-light/sqlson/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/4ster-light/sqlson/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/4ster-light/sqlson/releases/tag/v0.1.0
