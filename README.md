@@ -5,16 +5,21 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-dea584?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white&style=flat-square)](flake.nix)
 
-Query and write a directory (or single file) of CSV and Parquet data with SQL.
-No server, no import step, no schema definitions. Plain and gzip-compressed CSV
-files, multi-file CSV and Parquet table directories, configurable null markers,
-headerless files and mixed CSV+Parquet directories are supported. Write
-statements create durable internal tables under `.sqlson`, and read snapshots
-keep concurrent queries consistent while root CSV and Parquet files remain
-untouched. `COPY` imports and exports both CSV and Parquet files.
+A pure-Rust, resource-bounded SQL engine and CLI for querying directories (or
+single files) of CSV and optional Parquet data. No server, no import step, no
+C++ bindings, and no schema definitions.
+
+Plain and gzip-compressed CSV files, multi-file CSV and Parquet table
+directories, configurable null markers, headerless files, and mixed CSV+Parquet
+directories work out of the box. Exact fixed-point `decimal` inference prevents
+silent float rounding on financial and export data; write statements persist
+into a non-destructive `.sqlson` overlay while leaving root files untouched;
+and Rust embedders can opt out of Apache Arrow/Parquet entirely via
+`default-features = false`.
 
 ## Table of Contents
 
+- [Why sqlson?](#why-sqlson)
 - [Quick start](#quick-start)
 - [Install and run](#install-and-run)
 - [Embedding](#embedding)
@@ -28,6 +33,44 @@ untouched. `COPY` imports and exports both CSV and Parquet files.
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
+
+## Why sqlson?
+
+`sqlson` is intentionally scoped around three things rather than trying to be
+another general-purpose analytical DBMS:
+
+- **Lean, readable pure-Rust core:** Layered, acyclic crates with
+  `unsafe_code = "deny"` (outside two narrow mmap/termios boundaries), zero C++
+  dependencies, clear `EXPLAIN` plans, and an optional `parquet` Cargo feature
+  (`default-features = false` drops Apache Arrow and Parquet completely).
+- **Hardened & agent-safe SQL:** Explicit `CopyPolicy` filesystem sandboxing,
+  `ReadMode::Buffered` for mutable directories, bounded lexer/parser/gzip/checkpoint
+  decoders, deterministic parallel-vs-serial parity, and exact `decimal` +
+  mixed-numeric comparison/join semantics beyond 2^53—built for CI checks,
+  internal Rust tools, and AI-agent SQL execution.
+- **CSV-first, non-destructive ergonomics:** Point at a directory and query
+  immediately; root CSV/Parquet files are never modified (scratch writes live
+  under `.sqlson/`), with `v0.2`–`v0.3` focused on row-level lineage
+  (`_file`/`_line`), schema drift, quarantine/validation for CI, and CSV
+  sniffing.
+
+| Aspect | `sqlson` | DuckDB | DataFusion | CSV CLIs (`qsv`/`xsv`) |
+|---|---|---|---|---|
+| Runtime / language | Pure Rust (MSRV 1.85), zero C++ | C++ engine (+ bindings) | Pure Rust (Arrow ecosystem) | Rust / CLI utilities |
+| Dependency footprint | Tiny core (`default-features = false`); optional Arrow/Parquet | Heavy C++ binary / build | Large Arrow + DataFusion tree | Small CLI binary |
+| Default decimal precision | Exact `decimal` inferred; exact mixed numeric joins > 2^53 | `DOUBLE` unless configured | Explicit / Arrow types | Mostly string / float |
+| Untrusted / agent SQL safety | Built-in `CopyPolicy`, bounded lexer/parser/gzip, minimal `unsafe` | Broad extensions / filesystem access | Embedder-configured | Not SQL |
+| Scope & non-goals | Local CSV/Parquet SQL + frozen `.sqlson/` scratch overlay | Full analytical DBMS | Full extensible query engine | Fast non-SQL CSV transforms |
+| License | `GPL-3.0-or-later` | MIT | Apache-2.0 | MIT / Unlicense |
+
+### When not to choose `sqlson`
+
+- If you need a permissive MIT/Apache-2.0 library for proprietary software
+  embedding (`sqlson` is `GPL-3.0-or-later`—well suited for CLI/CI use,
+  copyleft apps, internal services, and self-hosted agent runtimes).
+- If you need a full analytical DBMS with `UPDATE`/`DELETE`, transactions,
+  remote S3/HTTP object stores, or terabyte-scale out-of-core execution—use
+  DuckDB or DataFusion.
 
 ## Quick start
 
@@ -175,6 +218,18 @@ sqlson data --null-marker NA --null-marker NULL -q "SELECT count(*) FROM events"
 
 ## Embedding
 
+### Zero-Arrow pure-Rust core vs. Parquet support
+
+By default, the `sqlson` crate enables its `parquet` feature (pulling in
+`sqlson-parquet` and Apache Arrow). To embed the lean, zero-Arrow pure-Rust CSV
+engine, disable default features in `Cargo.toml`:
+
+```toml
+[dependencies]
+# Lean pure-Rust CSV core (zero Arrow / Parquet / C++ dependencies)
+sqlson = { git = "https://github.com/4ster-light/sqlson", default-features = false }
+```
+
 ```rust
 use sqlson::Engine;
 
@@ -187,14 +242,49 @@ for row in result.rows() {
 }
 ```
 
+### Sandboxed / AI-agent embedding
+
+When executing untrusted or agent-generated SQL over local CSV directories,
+disable or confine `COPY` filesystem access, use `ReadMode::Buffered` if files
+may be modified concurrently, and cap worker threads if needed (see
+[SECURITY.md](SECURITY.md) for the full threat model):
+
+```rust
+use sqlson::{CopyPolicy, CsvOptions, Engine, ReadMode};
+
+let options = CsvOptions::default().with_read_mode(ReadMode::Buffered);
+let engine = Engine::open_with("examples/sales", options)?
+    .with_copy_policy(CopyPolicy::Disabled)
+    .with_workers(2);
+
+// Exact decimal aggregation with zero float rounding; COPY FROM/TO is rejected.
+let result = engine.query("SELECT region, sum(amount) FROM sales GROUP BY region")?;
+for row in result.rows() {
+    println!("{row:?}");
+}
+```
+
+### CI / CSV validation snippet
+
+Because `sqlson` ships as a single static binary with exact `decimal`
+arithmetic and JSON output, it fits cleanly into CI checks without spinning up
+a database or Python environment:
+
+```console
+$ sqlson examples/sales -f json -q "
+    SELECT count(*) AS invalid_rows
+    FROM sales
+    WHERE amount <= 0 OR region IS NULL"
+```
+
 `Engine::query_stream` returns the output schema and a stream of columnar
 batches for consumers that do not want to materialize the whole result.
 `Engine::plan` exposes the physical plan, and `Engine::explain` renders it,
 including the selected join order and hash build side (for example
 `HashJoin (INNER) build=right`).
 
-For a directory of `.parquet` files (for example `data/warehouse`), use
-`Engine::open_parquet`:
+For a directory of `.parquet` files (for example `data/warehouse`, with the
+default `parquet` feature enabled), use `Engine::open_parquet`:
 
 ```rust
 use sqlson::Engine;
@@ -205,11 +295,6 @@ for row in result.rows() {
     println!("{}: {:?}", row[0], row[1]);
 }
 ```
-
-When embedding `sqlson` against untrusted SQL, configure
-`Engine::with_copy_policy(CopyPolicy::Disabled)` or `CopyPolicy::ConfinedTo(...)`
-to restrict `COPY` filesystem access; see [SECURITY.md](SECURITY.md) for the
-full threat model.
 
 `Engine::execute` runs either a query or a write statement and reports the
 affected row count for writes. `Engine::query` also accepts write statements,
@@ -611,9 +696,13 @@ with `--parquet` or when opening a single `.parquet` file.
 
 ## Roadmap
 
-Milestones 0.1 through 0.10 are complete for the `v0.1.0` release; see
-[ROADMAP.md](ROADMAP.md) for the full milestone checklist, acceptance criteria
-and deferred notes.
+Milestones 0.1 through 0.10 shipped in `v0.1.0`. Post-`v0.1.0` work (`v0.2.0`
+and `v0.3.0`) focuses on lean zero-Arrow embedding, sandboxed CLI/agent
+execution budgets, row-level CSV lineage (`_file`/`_line`), multi-file schema
+drift, CI validation/quarantine, and CSV sniffing—while explicitly keeping
+`.sqlson/` write mode frozen as a scratch overlay rather than expanding into a
+full DBMS. See [ROADMAP.md](ROADMAP.md) for the Design Pillars, Explicit
+Non-Goals, milestone checklists, and acceptance criteria.
 
 ## Contributing
 

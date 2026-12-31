@@ -28,15 +28,15 @@ use crate::output::OutputTarget;
 #[command(
     name = "sqlson",
     version,
-    about = "Query and write directories or files of CSV and Parquet data with SQL",
-    long_about = "Runs SQL statements directly over .csv, .csv.gz and .parquet files in a directory \
-                  (or a single .csv, .csv.gz or .parquet file). There is no server and no loading step: \
-                  point it at a directory to auto-discover CSV and Parquet tables together (including \
-                  multi-file CSV and Parquet subdirectories), or pass a single file to query it as a \
-                  read-only table named after its stem. Omit PATH for FROM-less queries (for example \
-                  `sqlson -q \"SELECT 1 + 1\"`). Pass --parquet to restrict discovery to Parquet files. \
-                  Write statements (CREATE TABLE AS, INSERT, COPY, DROP TABLE) persist into the \
-                  directory's .sqlson folder while leaving root CSV and Parquet files untouched."
+    about = "Pure-Rust SQL engine over directories or files of CSV and Parquet data",
+    long_about = "Runs exact-decimal SQL directly over .csv, .csv.gz and .parquet files in a directory \
+                  (or a single .csv, .csv.gz or .parquet file). There is no server, no C++ runtime, \
+                  and no loading step: point it at a directory to auto-discover CSV and Parquet tables \
+                  together (including multi-file CSV and Parquet subdirectories), or pass a single file \
+                  to query it as a read-only table named after its stem. Omit PATH for FROM-less queries \
+                  (for example `sqlson -q \"SELECT 1 + 1\"`). Pass --parquet to restrict discovery to \
+                  Parquet files. Scratch write statements (CREATE TABLE AS, INSERT, COPY, DROP TABLE) \
+                  persist into the directory's .sqlson overlay while leaving root files untouched."
 )]
 pub struct Cli {
     /// Directory or single .csv/.csv.gz/.parquet file to query (defaults to '.' when omitted for table queries).

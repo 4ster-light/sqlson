@@ -7,6 +7,8 @@ This file is the working contract for humans and coding agents collaborating on 
 - **Layered, acyclic crate graph** (do not increase the crate count or add upward dependencies):
   `sqlson-types` -> `{sqlson-lexer, sqlson-parser, sqlson-storage, sqlson-parquet, sqlson-planner}` -> `sqlson-executor` -> `sqlson` -> `sqlson-cli` (plus `sqlson-integration-tests` -> `sqlson`).
 - Keep `sqlson-storage` and `sqlson-parquet` completely decoupled from each other and from the planner/executor. Shared seams (`Catalog`, `ScanRequest`, `ScanExpr`, `ScanMorselSource`, `write_atomic`, `validate_csv_delimiter`) live in `sqlson-types`.
+- **Optional Parquet / Zero-Arrow Core:** `sqlson-parquet` is behind the default-enabled `parquet` Cargo feature on `sqlson`. `sqlson` must always compile, pass clippy (`-D warnings`), pass tests, and build rustdoc (`-D warnings`) with `--no-default-features`, pulling zero `arrow-*` or `parquet` crates.
+- **Frozen DBMS Non-Goals:** `.sqlson/` write mode is intentionally frozen as a single-writer scratch overlay over root files. Do not expand scope into `UPDATE`, `DELETE`, `ALTER TABLE`, multi-statement transactions, multi-process write locking, WAL compaction, full cost-based optimization, or `WITH RECURSIVE` without an explicit roadmap decision (see `ROADMAP.md`).
 - Keep modules focused and trim unnecessary boilerplate rather than adding new crates. Split large files (> 1,000 lines) internally into cohesive submodules when touching them.
 
 ## Non-Negotiable Code Rules
@@ -25,8 +27,11 @@ Run `just check` (or individual commands) before opening or updating a PR:
 ```console
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p sqlson --no-default-features --all-targets -- -D warnings
 cargo test --workspace
+cargo test -p sqlson --no-default-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p sqlson --no-default-features --no-deps
 nix flake check
 ```
 

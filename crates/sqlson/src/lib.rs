@@ -1,21 +1,22 @@
-//! sqlson is an embeddable SQL query engine that runs directly over
-//! directories (or single files) of CSV and Parquet data.
+//! sqlson is a pure-Rust embeddable SQL query engine that runs directly over
+//! directories (or single files) of CSV (and optional Parquet) data.
 //!
 //! There is no server and no loading step: [`Engine::open`] inspects a
-//! directory and discovers `.csv`, `.csv.gz`, `.parquet` files and multi-file
-//! CSV/Parquet table directories together, or opens a single `.csv`, `.csv.gz`
-//! or `.parquet` file directly (read-only, named after its stem).
-//! [`Engine::open_parquet`] opens a Parquet-only directory or single `.parquet`
-//! file, and [`Engine::open_empty`] creates an empty in-memory engine for
-//! `FROM`-less queries.
+//! directory and discovers `.csv`, `.csv.gz` (and `.parquet` when the default
+//! `parquet` Cargo feature is enabled) files and multi-file table directories
+//! together, or opens a single file directly (read-only, named after its stem).
+//! `Engine::open_parquet` (behind the `parquet` feature) opens a Parquet-only
+//! directory or single `.parquet` file, and [`Engine::open_empty`] creates an
+//! empty in-memory engine for `FROM`-less queries.
+//!
+//! Disable default Cargo features (`default-features = false`) to embed the
+//! CSV engine without Apache Arrow or Parquet dependencies.
 //!
 //! Write statements (`CREATE TABLE AS`, `INSERT`, `COPY`, `DROP TABLE`) update
 //! durable internal tables under `.sqlson` while root CSV and Parquet files
 //! remain untouched, and [`Engine::snapshot`] captures an immutable read
-//! version for consistent queries. `COPY ... TO/FROM` supports both CSV and
-//! Parquet formats (inferring Parquet from a `.parquet` path extension when
-//! `FORMAT` is omitted). Single-file, Parquet-only and empty engines are
-//! read-only and reject catalog writes.
+//! version for consistent queries. Single-file, Parquet-only and empty engines
+//! are read-only and reject catalog writes.
 //!
 //! ```no_run
 //! use sqlson::Engine;
@@ -35,6 +36,7 @@
 
 mod catalog;
 
+#[cfg(feature = "parquet")]
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,7 @@ use std::sync::Arc;
 pub use catalog::DirectoryCatalog;
 pub use sqlson_executor::ExecutionConfig;
 use sqlson_executor::{Executor, collect_batches};
+#[cfg(feature = "parquet")]
 pub use sqlson_parquet::{ParquetCatalog, parquet_table_name};
 use sqlson_parser::{CopyFormat, Statement, parse_sql, parse_statement};
 pub use sqlson_planner::PlannedStatement;
@@ -50,11 +53,13 @@ use sqlson_planner::{PhysicalPlan, plan, plan_statement};
 pub use sqlson_storage::{
     CsvCatalog, CsvOptions, DEFAULT_MAX_DECOMPRESSED_BYTES, ReadMode, TypeOverrides,
 };
+#[cfg(feature = "parquet")]
+use sqlson_types::Field;
 pub use sqlson_types::{
     BATCH_SIZE, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Date, Decimal, Error,
     Timestamp, Value, validate_csv_delimiter,
 };
-use sqlson_types::{Batch, BatchStream, Catalog, Field, Result, Schema};
+use sqlson_types::{Batch, BatchStream, Catalog, Result, Schema};
 
 use crate::catalog::EmptyCatalog;
 
@@ -72,6 +77,7 @@ impl EngineCatalog {
         }
     }
 
+    #[cfg(feature = "parquet")]
     fn is_read_only(&self) -> bool {
         matches!(self, Self::ReadOnly(_))
     }
@@ -227,15 +233,23 @@ impl Engine {
                     config: ExecutionConfig::default(),
                     copy_policy: CopyPolicy::default(),
                 })
-            } else if sqlson_parquet::parquet_table_name(&path).is_some() {
-                let parquet = Arc::new(ParquetCatalog::open_file(&path)?);
-                Ok(Self {
-                    catalog: EngineCatalog::ReadOnly(parquet as Arc<dyn Catalog>),
-                    directory: path,
-                    config: ExecutionConfig::default(),
-                    copy_policy: CopyPolicy::default(),
-                })
             } else {
+                #[cfg(feature = "parquet")]
+                if sqlson_parquet::parquet_table_name(&path).is_some() {
+                    let parquet = Arc::new(ParquetCatalog::open_file(&path)?);
+                    return Ok(Self {
+                        catalog: EngineCatalog::ReadOnly(parquet as Arc<dyn Catalog>),
+                        directory: path,
+                        config: ExecutionConfig::default(),
+                        copy_policy: CopyPolicy::default(),
+                    });
+                }
+
+                #[cfg(not(feature = "parquet"))]
+                if has_parquet_extension(&path) {
+                    return Err(parquet_feature_disabled_error());
+                }
+
                 Err(Error::semantic(format!(
                     "unsupported file '{}'; expected a directory or a .csv, .csv.gz or .parquet file",
                     path.display()
@@ -255,6 +269,7 @@ impl Engine {
     /// The file stem or directory name becomes the table name; schemas and
     /// nullability come from the Parquet metadata. See [`ParquetCatalog`] for
     /// the supported type mapping. Parquet-only engines are read-only.
+    #[cfg(feature = "parquet")]
     pub fn open_parquet(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let metadata = fs::metadata(&path).map_err(|error| Error::io(&path, error))?;
@@ -433,6 +448,7 @@ impl Engine {
                     _ => {}
                 }
                 match &planned {
+                    #[cfg(feature = "parquet")]
                     PlannedStatement::CopyTo {
                         plan,
                         path,
@@ -448,6 +464,7 @@ impl Engine {
                         )?;
                         Ok(ExecutionResult::Write { rows_affected })
                     }
+                    #[cfg(feature = "parquet")]
                     PlannedStatement::CopyFrom {
                         table,
                         columns,
@@ -469,6 +486,15 @@ impl Engine {
                         )?;
                         Ok(ExecutionResult::Write { rows_affected })
                     }
+                    #[cfg(not(feature = "parquet"))]
+                    PlannedStatement::CopyTo {
+                        format: CopyFormat::Parquet,
+                        ..
+                    }
+                    | PlannedStatement::CopyFrom {
+                        format: CopyFormat::Parquet,
+                        ..
+                    } => Err(parquet_feature_disabled_error()),
                     _ => {
                         let read_catalog = snapshot.catalog;
                         let write_catalog = self.catalog.as_dyn();
@@ -483,6 +509,21 @@ impl Engine {
     }
 }
 
+#[cfg(not(feature = "parquet"))]
+fn has_parquet_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
+}
+
+#[cfg(not(feature = "parquet"))]
+fn parquet_feature_disabled_error() -> Error {
+    Error::unsupported(
+        "Parquet support is disabled; enable the 'parquet' feature on sqlson".to_string(),
+    )
+}
+
+#[cfg(feature = "parquet")]
 fn copy_from_parquet(
     catalog: &dyn Catalog,
     table: &str,
@@ -545,6 +586,7 @@ fn copy_from_parquet(
     }
 }
 
+#[cfg(feature = "parquet")]
 fn resolve_parquet_copy_mapping(
     target_schema: &Schema,
     source_schema: &Schema,
@@ -582,6 +624,7 @@ fn resolve_parquet_copy_mapping(
     }
 }
 
+#[cfg(feature = "parquet")]
 fn validate_copy_columns(columns: &[String]) -> Result<()> {
     if columns.is_empty() {
         return Err(Error::semantic(
@@ -702,5 +745,58 @@ impl QueryResult {
     /// Iterates over rows as owned values.
     pub fn rows(&self) -> impl Iterator<Item = Vec<Value>> + '_ {
         self.batches.iter().flat_map(Batch::rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_directory_queries_work_with_or_without_parquet_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("sales.csv"), "region,amount\nnorth,10.5\n").unwrap();
+
+        let engine = Engine::open(dir.path()).unwrap();
+        let result = engine.query("SELECT region, amount FROM sales").unwrap();
+        let rows: Vec<Vec<Value>> = result.rows().collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Value::Utf8("north".to_string()));
+        assert_eq!(rows[0][1], Value::Decimal(Decimal::parse("10.5").unwrap()));
+    }
+
+    #[cfg(not(feature = "parquet"))]
+    #[test]
+    fn parquet_operations_report_disabled_feature_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let parquet_file = dir.path().join("events.parquet");
+        fs::write(&parquet_file, b"PAR1").unwrap();
+
+        let open_err = Engine::open(&parquet_file).unwrap_err();
+        assert!(
+            matches!(open_err, Error::Unsupported(_)),
+            "expected Unsupported error, got {open_err:?}"
+        );
+        assert!(open_err.to_string().contains("parquet"));
+
+        fs::write(dir.path().join("sales.csv"), "id\n1\n").unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let out = dir.path().join("out.parquet");
+
+        let copy_to_err = engine
+            .execute(&format!(
+                "COPY sales TO '{}' WITH (FORMAT PARQUET)",
+                out.display()
+            ))
+            .unwrap_err();
+        assert!(matches!(copy_to_err, Error::Unsupported(_)));
+
+        let copy_from_err = engine
+            .execute(&format!(
+                "COPY imported FROM '{}' WITH (FORMAT PARQUET)",
+                parquet_file.display()
+            ))
+            .unwrap_err();
+        assert!(matches!(copy_from_err, Error::Unsupported(_)));
     }
 }
