@@ -81,7 +81,7 @@ const DOT_COMMANDS: &[&str] = &[
     ".exit", ".explain", ".help", ".mode", ".output", ".quit", ".schema", ".tables",
 ];
 
-const MODES: &[&str] = &["csv", "json", "table"];
+const MODES: &[&str] = &["csv", "json", "jsonl", "table"];
 
 /// Candidate replacements for the token ending at the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(completion.single(), Some("csv"));
 
         let completion = complete(".mode ", &[]);
-        assert_eq!(completion.matches, ["csv", "json", "table"]);
+        assert_eq!(completion.matches, ["csv", "json", "jsonl", "table"]);
 
         let completion = complete(".tables", &[]);
         assert_eq!(completion.single(), Some(".tables"));

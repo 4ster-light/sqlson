@@ -371,7 +371,7 @@ fn headerless_errors_report_empty_files_and_width_mismatches() {
     let mut stream = catalog.scan("t", &[0]).unwrap();
     let error = stream.next().unwrap().unwrap_err();
     let message = error.to_string();
-    assert!(message.contains("line 3"), "{message}");
+    assert!(message.contains("t.csv:3:2:"), "{message}");
     assert!(
         message.contains("expected 2 fields from first record, found 1"),
         "{message}"
@@ -741,4 +741,116 @@ fn external_drop_tombstone_and_copy_onto_persist() {
     assert_eq!(loaded, 1);
     assert!(!reopened.is_dropped("ext").unwrap());
     assert!(reopened.has_table("ext").unwrap());
+}
+
+#[test]
+fn read_only_catalog_rejects_writes_and_preserves_wal_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = CsvCatalog::open(dir.path(), CsvOptions::default()).unwrap();
+    let schema = Schema::new(vec![Field::qualified("t", "id", DataType::Int64, true)]);
+    writer
+        .create_table("t", &schema, vec![vec![Value::Int64(1)]], false)
+        .unwrap();
+    drop(writer);
+
+    let wal_path = dir.path().join(".sqlson").join("wal.log");
+    let mut wal_bytes = std::fs::read(&wal_path).unwrap();
+    wal_bytes.extend_from_slice(b"partial-tail");
+    std::fs::write(&wal_path, &wal_bytes).unwrap();
+    let expected_len = wal_bytes.len();
+
+    let ro = CsvCatalog::open_read_only(dir.path(), CsvOptions::default()).unwrap();
+    assert!(ro.is_read_only());
+    assert_eq!(std::fs::read(&wal_path).unwrap().len(), expected_len);
+    assert_eq!(ro.table_names().unwrap(), vec!["t".to_string()]);
+    assert!(ro.insert_rows("t", vec![vec![Value::Int64(2)]]).is_err());
+    assert!(ro.drop_table("t", false).is_err());
+}
+
+#[test]
+fn lineage_columns_track_file_and_record_line_across_parts_and_gzip() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events");
+    std::fs::create_dir(&events).unwrap();
+    let part_a = events.join("01.csv");
+    let part_b = events.join("02.csv.gz");
+    std::fs::write(&part_a, "id,note\n1,\"line one\nline two\"\n\n2,ok\n").unwrap();
+    {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"id,note\n3,gz\n").unwrap();
+        std::fs::write(&part_b, encoder.finish().unwrap()).unwrap();
+    }
+
+    let options = CsvOptions::default().with_lineage_columns(true);
+    let catalog = CsvCatalog::open(dir.path(), options).unwrap();
+    let schema = catalog.table_schema("events").unwrap();
+    assert_eq!(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "note", "_file", "_line"]
+    );
+
+    let mut stream = catalog.scan("events", &[0, 2, 3]).unwrap();
+    let batch = stream.next().unwrap().unwrap();
+    let rows: Vec<Vec<Value>> = batch.rows().collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Utf8(part_a.to_string_lossy().into_owned()),
+                Value::Int64(2),
+            ],
+            vec![
+                Value::Int64(2),
+                Value::Utf8(part_a.to_string_lossy().into_owned()),
+                Value::Int64(5),
+            ],
+            vec![
+                Value::Int64(3),
+                Value::Utf8(part_b.to_string_lossy().into_owned()),
+                Value::Int64(2),
+            ],
+        ]
+    );
+
+    let stats = catalog.table_statistics("events").unwrap().unwrap();
+    assert_eq!(stats.row_count, 3);
+    assert_eq!(stats.columns[3].min, Some(Value::Int64(2)));
+    assert_eq!(stats.columns[3].max, Some(Value::Int64(5)));
+}
+
+#[test]
+fn lineage_rejects_conflicting_user_column_names() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bad.csv"), "_file,val\na,1\n").unwrap();
+    let error =
+        CsvCatalog::open(dir.path(), CsvOptions::default().with_lineage_columns(true)).unwrap_err();
+    assert!(error.to_string().contains("_file"), "{error}");
+}
+
+#[test]
+fn csv_diagnostics_include_file_line_and_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.csv");
+    std::fs::write(&path, "id,amount,note\n1,10,ok\n2,oops,bad\n").unwrap();
+    let options = CsvOptions::default().with_sample_rows(1);
+    let catalog = CsvCatalog::open(dir.path(), options).unwrap();
+    let mut stream = catalog.scan("bad", &[0, 1, 2]).unwrap();
+    let error = stream.next().unwrap().unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("bad.csv:3:2:"), "{message}");
+    assert!(message.contains("column 'amount'"), "{message}");
+
+    let dup_dir = tempfile::tempdir().unwrap();
+    let dup_path = dup_dir.path().join("dup.csv");
+    std::fs::write(&dup_path, "a,b,a\n1,2,3\n").unwrap();
+    let error = CsvCatalog::open(dup_dir.path(), CsvOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("dup.csv:1:3:"), "{error}");
 }

@@ -58,6 +58,43 @@ impl Array {
         self.len() == 0
     }
 
+    /// Estimated heap/payload bytes held by this array.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        match self {
+            Self::Boolean(values) => values
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<bool>>()),
+            Self::Int64(values) => values
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<i64>>()),
+            Self::Float64(values) => values
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<f64>>()),
+            Self::Decimal(values) => values
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<Decimal>>()),
+            Self::Date(values) => values
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<Date>>()),
+            Self::Timestamp(values) => values
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<Timestamp>>()),
+            Self::Utf8(values) => {
+                let slots = values
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Option<String>>());
+                let text: usize = values
+                    .iter()
+                    .flatten()
+                    .map(String::len)
+                    .fold(0usize, usize::saturating_add);
+                slots.saturating_add(text)
+            }
+            Self::Null(_) => 0,
+        }
+    }
+
     /// The type of the values in this array.
     #[must_use]
     pub fn data_type(&self) -> DataType {
@@ -601,6 +638,15 @@ impl Batch {
         self.num_rows() == 0
     }
 
+    /// Estimated heap/payload bytes held by all columns in this batch.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.columns
+            .iter()
+            .map(Array::estimated_memory_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Column at `index`.
     pub fn column(&self, index: usize) -> Result<&Array> {
         self.columns.get(index).ok_or_else(|| {
@@ -863,5 +909,26 @@ mod tests {
         let gathered = Batch::empty_columns(3).gather(&[0, 2]).unwrap();
         assert_eq!(gathered.num_columns(), 0);
         assert_eq!(gathered.num_rows(), 2);
+    }
+
+    #[test]
+    fn estimates_batch_and_value_memory_bytes() {
+        let mut builder = BatchBuilder::new(schema());
+        builder
+            .push_row(&[Value::Int64(1), Value::Utf8("hello".into())])
+            .unwrap();
+        builder.push_row(&[Value::Int64(2), Value::Null]).unwrap();
+        let batch = builder.finish().unwrap();
+        assert!(batch.estimated_memory_bytes() >= 2 * std::mem::size_of::<Option<i64>>() + 5);
+        assert!(
+            Value::Utf8("hello".into()).estimated_memory_bytes()
+                >= std::mem::size_of::<Value>() + 5
+        );
+        assert!(
+            Value::Utf8("hello".into())
+                .to_key()
+                .estimated_memory_bytes()
+                >= std::mem::size_of::<crate::value::Key>() + 5
+        );
     }
 }

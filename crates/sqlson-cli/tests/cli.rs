@@ -122,7 +122,7 @@ fn piped_repl_help_lists_new_commands() {
     let output = run_binary(&[directory.path().to_str().unwrap()], ".help\n.quit\n");
     assert!(output.status.success(), "{}", stderr(&output));
     let out = stdout(&output);
-    assert!(out.contains(".mode [table|csv|json]"), "{out}");
+    assert!(out.contains(".mode [table|csv|json|jsonl]"), "{out}");
     assert!(out.contains(".output [FILE|stdout]"), "{out}");
     assert!(out.contains("Tab completes"), "{out}");
 }

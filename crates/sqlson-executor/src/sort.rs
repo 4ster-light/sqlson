@@ -7,10 +7,10 @@ use std::sync::Arc;
 use sqlson_planner::{PhysicalSortKey, SortDirection};
 use sqlson_types::{BATCH_SIZE, Batch, BatchBuilder, BatchStream, Result, Schema, Value};
 
-use crate::EvalContext;
 use crate::eval::evaluate;
 use crate::operators::row_values;
 use crate::parallel::{OrderedTasks, TaskOutput, TaskSource};
+use crate::{EvalContext, ExecutionBudget, MemoryTracker};
 
 /// Sorts all input rows and emits them in batches.
 ///
@@ -22,6 +22,7 @@ pub(crate) struct SortStream {
     schema: Arc<Schema>,
     dropped: usize,
     emitted: usize,
+    _memory: MemoryTracker,
 }
 
 impl SortStream {
@@ -32,14 +33,19 @@ impl SortStream {
         schema: Arc<Schema>,
         ctx: EvalContext,
     ) -> Result<Self> {
+        let mut memory = ctx.runtime.budget().tracker();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut key_values: Vec<Vec<Value>> = Vec::new();
 
         for batch in input {
+            memory.check()?;
             let batch = batch?;
+            memory.grow(batch.estimated_memory_bytes())?;
             let mut key_arrays = Vec::with_capacity(keys.len());
             for key in keys {
-                key_arrays.push(evaluate(&key.expr, &batch, &ctx)?);
+                let array = evaluate(&key.expr, &batch, &ctx)?;
+                memory.grow(array.estimated_memory_bytes())?;
+                key_arrays.push(array);
             }
             for row in 0..batch.num_rows() {
                 rows.push(row_values(&batch, row)?);
@@ -56,6 +62,7 @@ impl SortStream {
 
         let mut sorted = Vec::with_capacity(rows.len());
         for index in order {
+            memory.check()?;
             if let Some(row) = rows.get(index) {
                 sorted.push(row.clone());
             }
@@ -66,6 +73,7 @@ impl SortStream {
             schema,
             dropped,
             emitted: 0,
+            _memory: memory,
         })
     }
 }
@@ -163,12 +171,14 @@ fn sort_order(
 
     let key_values: Arc<[Vec<Value>]> = Arc::from(key_values);
     let keys: Arc<[PhysicalSortKey]> = Arc::from(keys);
+    let budget = Arc::clone(ctx.runtime.budget());
     let mut next = 0usize;
     let source: TaskSource<Vec<usize>> = {
         let key_values = Arc::clone(&key_values);
         let keys = Arc::clone(&keys);
+        let budget = Arc::clone(&budget);
         Box::new(move || {
-            if next >= total {
+            if next >= total || budget.is_cancelled() {
                 return None;
             }
             let end = (next + SORT_CHUNK_ROWS).min(total);
@@ -176,19 +186,26 @@ fn sort_order(
             next = end;
             let key_values = Arc::clone(&key_values);
             let keys = Arc::clone(&keys);
+            let budget = Arc::clone(&budget);
             Some(Box::new(move || {
                 TaskOutput::catching_panics(|| {
+                    if let Err(error) = budget.check() {
+                        return TaskOutput::failed(Vec::new(), error);
+                    }
                     let mut order: Vec<usize> = chunk.collect();
                     order.sort_by(|left, right| {
                         compare_keys(&key_values[*left], &key_values[*right], &keys)
                     });
+                    if let Err(error) = budget.check() {
+                        return TaskOutput::failed(Vec::new(), error);
+                    }
                     TaskOutput::ok(order)
                 })
             }))
         })
     };
     let chunks = OrderedTasks::new(Arc::clone(&ctx.runtime), 0, source).collect_all()?;
-    Ok(merge_sorted_chunks(key_values, keys, chunks))
+    merge_sorted_chunks(key_values, keys, chunks, &budget)
 }
 
 /// K-way merge of sorted chunks; ties go to the earlier chunk.
@@ -196,7 +213,8 @@ fn merge_sorted_chunks(
     key_values: Arc<[Vec<Value>]>,
     keys: Arc<[PhysicalSortKey]>,
     chunks: Vec<Vec<usize>>,
-) -> Vec<usize> {
+    budget: &ExecutionBudget,
+) -> Result<Vec<usize>> {
     /// One chunk's smallest unmerged row. Ordering compares sort keys first
     /// and the chunk index second, which makes the merge stable.
     struct Head {
@@ -254,6 +272,9 @@ fn merge_sorted_chunks(
         }
     }
     while let Some(std::cmp::Reverse(current)) = heap.pop() {
+        if merged.len() % 1024 == 0 {
+            budget.check()?;
+        }
         merged.push(current.row);
         let next = positions[current.chunk] + 1;
         positions[current.chunk] = next;
@@ -261,7 +282,7 @@ fn merge_sorted_chunks(
             heap.push(head(row, current.chunk));
         }
     }
-    merged
+    Ok(merged)
 }
 
 #[cfg(test)]

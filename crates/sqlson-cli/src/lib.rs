@@ -15,13 +15,17 @@ mod terminal;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
-use sqlson::{CsvOptions, Engine, ExecutionResult, PlannedStatement};
+use sqlson::{
+    CopyPolicy, CsvOptions, Engine, ExecutionConfig, ExecutionResult, PlannedStatement,
+    StreamExecutionResult,
+};
 
 use crate::history::History;
-pub use crate::output::OutputFormat;
-use crate::output::OutputTarget;
+pub use crate::output::{ErrorFormat, OutputFormat};
+use crate::output::{OutputTarget, write_error};
 
 /// Query directories or files of CSV and Parquet data with SQL.
 #[derive(Debug, clap::Parser)]
@@ -90,6 +94,38 @@ pub struct Cli {
     #[arg(long = "null-marker", value_name = "TEXT")]
     pub null_markers: Vec<String>,
 
+    /// Expose virtual `_file` and `_line` lineage columns on CSV tables.
+    #[arg(long)]
+    pub lineage: bool,
+
+    /// Open in read-only mode (reject catalog writes and avoid modifying .sqlson).
+    #[arg(long)]
+    pub read_only: bool,
+
+    /// Disable SQL COPY FROM and COPY TO statements.
+    #[arg(long, conflicts_with = "copy_dir")]
+    pub no_copy: bool,
+
+    /// Restrict SQL COPY paths to files inside DIR.
+    #[arg(long, value_name = "DIR", conflicts_with = "no_copy")]
+    pub copy_dir: Option<PathBuf>,
+
+    /// Limit wall-clock execution time per query (for example 500ms, 5s, 2m).
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<String>,
+
+    /// Maximum number of output rows a query may emit.
+    #[arg(long, value_name = "ROWS")]
+    pub max_rows: Option<usize>,
+
+    /// Operator and materialization memory cap (for example 64MiB, 100MB, 1048576).
+    #[arg(long, value_name = "SIZE")]
+    pub max_memory: Option<String>,
+
+    /// Format used when reporting errors.
+    #[arg(long, value_enum, default_value = "text")]
+    pub error_format: ErrorFormat,
+
     /// Print the physical plan instead of running the query.
     #[arg(long)]
     pub explain: bool,
@@ -151,14 +187,36 @@ fn run_with_streams_inner(
     interactive: bool,
     history_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let error_format = cli.error_format;
+    let result = run_session(cli, out, err, input, interactive, history_path);
+    if let Err(error) = &result {
+        if error_format == ErrorFormat::Json {
+            let _ = write_error(err, error, error_format);
+        }
+    }
+    result
+}
+
+fn run_session(
+    cli: Cli,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    input: &mut dyn BufRead,
+    interactive: bool,
+    history_path: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let has_csv_flags = cli.delimiter.is_some()
         || cli.sample_rows.is_some()
         || !cli.types.is_empty()
         || cli.headerless
-        || !cli.null_markers.is_empty();
-    let csv_only_msg = "--delimiter, --sample-rows, --type, --headerless and --null-marker apply to CSV sources only";
+        || !cli.null_markers.is_empty()
+        || cli.lineage;
+    let csv_only_msg = "--delimiter, --sample-rows, --type, --headerless, --null-marker and --lineage apply to CSV sources only";
 
-    let engine = if cli.parquet {
+    let copy_policy = build_copy_policy(&cli);
+    let execution_config = build_execution_config(&cli)?;
+
+    let mut engine = if cli.parquet {
         if has_csv_flags {
             anyhow::bail!("{csv_only_msg}");
         }
@@ -170,8 +228,13 @@ fn run_with_streams_inner(
         if is_parquet_file && has_csv_flags {
             anyhow::bail!("{csv_only_msg}");
         }
-        Engine::open_with(path, build_options(&cli)?)
-            .with_context(|| format!("failed to open {}", path.display()))?
+        let options = build_options(&cli)?;
+        let opened = if cli.read_only {
+            Engine::open_read_only_with(path, options)
+        } else {
+            Engine::open_with(path, options)
+        };
+        opened.with_context(|| format!("failed to open {}", path.display()))?
     } else {
         let use_empty = if !has_csv_flags {
             if let Some(sql) = cli.query.as_deref() {
@@ -191,10 +254,22 @@ fn run_with_streams_inner(
             Engine::open_empty()
         } else {
             let dot = Path::new(".");
-            Engine::open_with(dot, build_options(&cli)?)
-                .with_context(|| format!("failed to open {}", dot.display()))?
+            let options = build_options(&cli)?;
+            let opened = if cli.read_only {
+                Engine::open_read_only_with(dot, options)
+            } else {
+                Engine::open_with(dot, options)
+            };
+            opened.with_context(|| format!("failed to open {}", dot.display()))?
         }
     };
+
+    if cli.read_only {
+        engine = engine.read_only();
+    }
+    engine = engine
+        .with_copy_policy(copy_policy)
+        .with_execution_config(execution_config);
 
     let mut target = match &cli.output {
         Some(path) => OutputTarget::file(path.clone()),
@@ -211,6 +286,19 @@ fn run_with_streams_inner(
             target
                 .write_text(out, &plan)
                 .with_context(|| write_context.clone())?;
+        } else if cli.format == OutputFormat::Jsonl {
+            match engine.execute_stream(query)? {
+                StreamExecutionResult::Query { schema, mut stream } => {
+                    target
+                        .write_jsonl_stream(out, schema.as_ref(), stream.as_mut())
+                        .map_err(|error| error.into_anyhow(&write_context))?;
+                }
+                StreamExecutionResult::Write { rows_affected } => {
+                    target
+                        .write_text(out, &format!("{rows_affected} row(s) affected"))
+                        .with_context(|| write_context.clone())?;
+                }
+            }
         } else {
             match engine.execute(query)? {
                 ExecutionResult::Query(result) => {
@@ -237,6 +325,7 @@ fn run_with_streams_inner(
         &engine,
         repl::ReplOptions {
             format: cli.format,
+            error_format: cli.error_format,
             output: target,
             history,
             interactive,
@@ -280,8 +369,105 @@ fn default_history_path() -> Option<PathBuf> {
         })
 }
 
+fn build_copy_policy(cli: &Cli) -> CopyPolicy {
+    if cli.no_copy {
+        CopyPolicy::Disabled
+    } else if let Some(dir) = &cli.copy_dir {
+        CopyPolicy::ConfinedTo(dir.clone())
+    } else {
+        CopyPolicy::AllowAll
+    }
+}
+
+fn build_execution_config(cli: &Cli) -> anyhow::Result<ExecutionConfig> {
+    let mut config = ExecutionConfig::default();
+    if let Some(timeout) = &cli.timeout {
+        config = config.with_timeout(parse_duration(timeout)?);
+    }
+    if let Some(max_rows) = cli.max_rows {
+        config = config.with_max_output_rows(max_rows);
+    }
+    if let Some(max_memory) = &cli.max_memory {
+        config = config.with_max_memory_bytes(parse_byte_size(max_memory)?);
+    }
+    Ok(config)
+}
+
+fn parse_duration(input: &str) -> anyhow::Result<Duration> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--timeout must not be empty");
+    }
+    let split = trimmed
+        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .unwrap_or(trimmed.len());
+    let (number_text, suffix) = trimmed.split_at(split);
+    if number_text.is_empty() {
+        anyhow::bail!("invalid --timeout '{input}'; expected e.g. 500ms, 5s or 2m");
+    }
+    let value: f64 = number_text
+        .parse()
+        .with_context(|| format!("invalid --timeout '{input}'"))?;
+    if !value.is_finite() || value <= 0.0 {
+        anyhow::bail!("--timeout must be greater than zero");
+    }
+    let multiplier = match suffix.trim().to_ascii_lowercase().as_str() {
+        "ms" => 0.001,
+        "s" => 1.0,
+        "m" => 60.0,
+        _ => anyhow::bail!("invalid --timeout unit in '{input}'; expected ms, s or m"),
+    };
+    let seconds = value * multiplier;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        anyhow::bail!("invalid --timeout '{input}'");
+    }
+    Duration::try_from_secs_f64(seconds)
+        .with_context(|| format!("--timeout '{input}' is out of range"))
+}
+
+fn parse_byte_size(input: &str) -> anyhow::Result<usize> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--max-memory must not be empty");
+    }
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (number_text, suffix) = trimmed.split_at(split);
+    if number_text.is_empty() {
+        anyhow::bail!("invalid --max-memory '{input}'; expected e.g. 64MiB, 100MB or 1048576");
+    }
+    let count: u64 = number_text
+        .parse()
+        .with_context(|| format!("invalid --max-memory '{input}'"))?;
+    if count == 0 {
+        anyhow::bail!("--max-memory must be greater than zero");
+    }
+    let unit: u64 = match suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kib" => 1024,
+        "kb" => 1000,
+        "m" | "mib" => 1024 * 1024,
+        "mb" => 1000 * 1000,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        "gb" => 1000 * 1000 * 1000,
+        _ => {
+            anyhow::bail!(
+                "invalid --max-memory unit in '{input}'; expected B, KB, KiB, MB, MiB, GB or GiB"
+            )
+        }
+    };
+    let bytes = count
+        .checked_mul(unit)
+        .ok_or_else(|| anyhow::anyhow!("--max-memory '{input}' overflows"))?;
+    usize::try_from(bytes)
+        .map_err(|_| anyhow::anyhow!("--max-memory '{input}' exceeds platform address space"))
+}
+
 fn build_options(cli: &Cli) -> anyhow::Result<CsvOptions> {
-    let mut options = CsvOptions::default().with_header(!cli.headerless);
+    let mut options = CsvOptions::default()
+        .with_header(!cli.headerless)
+        .with_lineage_columns(cli.lineage);
     if let Some(delimiter) = &cli.delimiter {
         match delimiter.as_bytes() {
             [byte] => options.delimiter = sqlson::validate_csv_delimiter(*byte)?,

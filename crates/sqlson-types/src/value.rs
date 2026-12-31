@@ -175,6 +175,15 @@ impl Value {
         matches!(self, Self::Null)
     }
 
+    /// Estimated memory bytes held by this value, including heap text bytes.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(match self {
+            Self::Utf8(text) => text.len(),
+            _ => 0,
+        })
+    }
+
     /// Borrows the text of a [`Value::Utf8`].
     #[must_use]
     pub fn as_str(&self) -> Option<&str> {
@@ -769,6 +778,15 @@ impl Key {
             Self::Timestamp(_) => DataType::Timestamp,
             Self::Utf8(_) => DataType::Utf8,
         }
+    }
+
+    /// Estimated memory bytes held by this key, including heap text bytes.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(match self {
+            Self::Utf8(text) => text.len(),
+            _ => 0,
+        })
     }
 }
 

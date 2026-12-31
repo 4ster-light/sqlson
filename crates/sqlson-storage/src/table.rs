@@ -98,6 +98,7 @@ fn is_gzip_path(path: &Path) -> bool {
 #[derive(Debug)]
 struct TablePart {
     path: PathBuf,
+    display_path: String,
     data: Arc<TableData>,
     start_offset: usize,
     start_line: usize,
@@ -109,6 +110,8 @@ pub struct Table {
     name: String,
     parts: Vec<TablePart>,
     schema: Arc<Schema>,
+    data_columns: usize,
+    include_lineage: bool,
     delimiter: u8,
     has_header: bool,
     null_markers: Arc<[String]>,
@@ -169,20 +172,47 @@ impl Table {
             })
             .collect();
         let inferred = infer_schema_parts(&name, &sources, options)?;
+        let data_columns = inferred.schema.len();
+        let schema = if options.include_lineage {
+            for reserved in ["_file", "_line"] {
+                if inferred
+                    .schema
+                    .fields()
+                    .iter()
+                    .any(|field| field.name == reserved)
+                {
+                    return Err(Error::semantic(format!(
+                        "table '{name}' already has a column named '{reserved}', which conflicts with lineage columns"
+                    )));
+                }
+            }
+            let mut fields = inferred.schema.fields().to_vec();
+            fields.push(Field::qualified(&name, "_file", DataType::Utf8, false));
+            fields.push(Field::qualified(&name, "_line", DataType::Int64, false));
+            Schema::new(fields)
+        } else {
+            inferred.schema
+        };
         let parts = opened
             .into_iter()
             .zip(inferred.starts)
-            .map(|((path, data), start)| TablePart {
-                path,
-                data,
-                start_offset: start.offset,
-                start_line: start.line,
+            .map(|((path, data), start)| {
+                let display_path = path.to_string_lossy().into_owned();
+                TablePart {
+                    path,
+                    display_path,
+                    data,
+                    start_offset: start.offset,
+                    start_line: start.line,
+                }
             })
             .collect();
         Ok(Self {
             name,
             parts,
-            schema: Arc::new(inferred.schema),
+            schema: Arc::new(schema),
+            data_columns,
+            include_lineage: options.include_lineage,
             delimiter: options.delimiter,
             has_header: options.has_header,
             null_markers: Arc::from(options.null_markers.as_slice()),
@@ -248,18 +278,24 @@ impl Table {
             );
             while reader.next_record(&mut fields)? {
                 let line = reader.record_line();
-                if fields.len() != self.schema.len() {
+                if fields.len() != self.data_columns {
                     let expected_from = if self.has_header {
                         "header"
                     } else {
                         "first record"
                     };
-                    return Err(Error::csv(
+                    let column = if fields.len() < self.data_columns {
+                        fields.len() + 1
+                    } else {
+                        self.data_columns + 1
+                    };
+                    return Err(Error::csv_at(
                         &part.path,
                         line,
+                        column,
                         format!(
                             "expected {} fields from {expected_from}, found {}",
-                            self.schema.len(),
+                            self.data_columns,
                             fields.len()
                         ),
                     ));
@@ -275,7 +311,7 @@ impl Table {
                         *field,
                         table_field,
                         &part.path,
-                        line,
+                        index + 1,
                         &self.null_markers,
                     )?;
                     let statistics = &mut columns[index];
@@ -283,6 +319,15 @@ impl Table {
                         statistics.null_count += 1;
                     } else {
                         update_min_max(statistics, &value)?;
+                    }
+                }
+                if self.include_lineage {
+                    if let Some(statistics) = columns.get_mut(self.data_columns) {
+                        update_min_max(statistics, &Value::Utf8(part.display_path.clone()))?;
+                    }
+                    if let Some(statistics) = columns.get_mut(self.data_columns + 1) {
+                        let line_value = Value::Int64(i64::try_from(line).unwrap_or(i64::MAX));
+                        update_min_max(statistics, &line_value)?;
                     }
                 }
                 row_count += 1;
@@ -351,6 +396,7 @@ impl Table {
             .iter()
             .map(|part| ScanPart {
                 path: part.path.clone(),
+                display_path: part.display_path.clone(),
                 data: Arc::clone(&part.data),
                 offset: part.start_offset,
                 line: part.start_line,
@@ -392,6 +438,8 @@ impl Table {
             projection: request.projection.clone(),
             schema,
             table_schema: Arc::clone(&self.schema),
+            data_columns: self.data_columns,
+            include_lineage: self.include_lineage,
             delimiter: self.delimiter,
             has_header: self.has_header,
             null_markers: Arc::clone(&self.null_markers),
@@ -420,6 +468,7 @@ impl Table {
 #[derive(Debug, Clone)]
 struct ScanPart {
     path: PathBuf,
+    display_path: String,
     data: Arc<TableData>,
     offset: usize,
     line: usize,
@@ -433,6 +482,8 @@ struct PreparedScan {
     projection: Vec<usize>,
     schema: Arc<Schema>,
     table_schema: Arc<Schema>,
+    data_columns: usize,
+    include_lineage: bool,
     delimiter: u8,
     has_header: bool,
     null_markers: Arc<[String]>,
@@ -485,51 +536,72 @@ impl Iterator for CsvBatchStream {
                     }
                     Ok(true) => {
                         let line = reader.record_line();
-                        if fields.len() != prepared.table_schema.len() {
+                        if fields.len() != prepared.data_columns {
                             self.exhausted = true;
                             let expected_from = if prepared.has_header {
                                 "header"
                             } else {
                                 "first record"
                             };
-                            return Some(Err(Error::csv(
+                            let column = if fields.len() < prepared.data_columns {
+                                fields.len() + 1
+                            } else {
+                                prepared.data_columns + 1
+                            };
+                            return Some(Err(Error::csv_at(
                                 &part.path,
                                 line,
+                                column,
                                 format!(
                                     "expected {} fields from {expected_from}, found {}",
-                                    prepared.table_schema.len(),
+                                    prepared.data_columns,
                                     fields.len()
                                 ),
                             )));
                         }
                         values.clear();
                         for column_index in &prepared.projection {
-                            let Some(field) = fields.get(*column_index) else {
-                                self.exhausted = true;
-                                return Some(Err(Error::Internal(format!(
-                                    "column index {column_index} is missing from the scan schema"
-                                ))));
-                            };
-                            let Some(table_field) = prepared.table_schema.field(*column_index)
-                            else {
+                            if *column_index < prepared.data_columns {
+                                let Some(field) = fields.get(*column_index) else {
+                                    self.exhausted = true;
+                                    return Some(Err(Error::Internal(format!(
+                                        "column index {column_index} is missing from the scan schema"
+                                    ))));
+                                };
+                                let Some(table_field) = prepared.table_schema.field(*column_index)
+                                else {
+                                    self.exhausted = true;
+                                    return Some(Err(Error::Internal(format!(
+                                        "column index {column_index} is missing from the table schema"
+                                    ))));
+                                };
+                                match decode_value(
+                                    data,
+                                    *field,
+                                    table_field,
+                                    &part.path,
+                                    *column_index + 1,
+                                    &prepared.null_markers,
+                                ) {
+                                    Ok(value) => values.push(value),
+                                    Err(error) => {
+                                        self.exhausted = true;
+                                        return Some(Err(error));
+                                    }
+                                }
+                            } else if prepared.include_lineage
+                                && *column_index == prepared.data_columns
+                            {
+                                values.push(Value::Utf8(part.display_path.clone()));
+                            } else if prepared.include_lineage
+                                && *column_index == prepared.data_columns + 1
+                            {
+                                values.push(Value::Int64(i64::try_from(line).unwrap_or(i64::MAX)));
+                            } else {
                                 self.exhausted = true;
                                 return Some(Err(Error::Internal(format!(
                                     "column index {column_index} is missing from the table schema"
                                 ))));
-                            };
-                            match decode_value(
-                                data,
-                                *field,
-                                table_field,
-                                &part.path,
-                                line,
-                                &prepared.null_markers,
-                            ) {
-                                Ok(value) => values.push(value),
-                                Err(error) => {
-                                    self.exhausted = true;
-                                    return Some(Err(error));
-                                }
                             }
                         }
                         if let Some(predicate) = &prepared.predicate {
@@ -677,19 +749,21 @@ fn decode_value(
     field: RawField,
     table_field: &Field,
     path: &Path,
-    line: usize,
+    column: usize,
     null_markers: &[String],
 ) -> Result<Value> {
-    let text = decode_field(data, field).map_err(|message| Error::csv(path, line, message))?;
+    let text = decode_field(data, field)
+        .map_err(|message| Error::csv_at(path, field.line, column, message))?;
     if is_null_marker(null_markers, text.as_ref()) {
         Ok(Value::Null)
     } else if table_field.data_type == DataType::Utf8 {
         Ok(Value::Utf8(text.into_owned()))
     } else {
         Value::parse_scalar(&text, table_field.data_type).map_err(|error| {
-            Error::csv(
+            Error::csv_at(
                 path,
-                line,
+                field.line,
+                column,
                 format!("column '{}': {error}", table_field.name),
             )
         })

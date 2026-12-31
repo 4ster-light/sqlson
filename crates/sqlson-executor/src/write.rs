@@ -128,10 +128,15 @@ impl Executor {
     }
 
     fn collect_plan_rows(&self, plan: &PhysicalPlan) -> Result<Vec<Vec<Value>>> {
-        let mut stream = self.execute(plan)?;
+        let runtime = Runtime::with_config(Arc::clone(&self.catalog), self.config);
+        let budget = Arc::clone(runtime.budget());
+        let mut tracker = budget.tracker();
+        let mut stream = runtime.build(plan, Arc::from(Vec::<Value>::new()))?;
         let mut rows = Vec::new();
         for batch in stream.by_ref() {
+            tracker.check()?;
             let batch = batch?;
+            tracker.grow(batch.estimated_memory_bytes())?;
             for row in batch.rows() {
                 rows.push(row);
             }

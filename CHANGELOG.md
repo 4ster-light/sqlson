@@ -10,6 +10,22 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Sandboxed CLI and read-only engine controls: `CsvCatalog::open_read_only`,
+  `DirectoryCatalog::open_read_only`, `Engine::open_read_only`,
+  `Engine::open_read_only_with`, `Engine::read_only`, `Engine::is_read_only`,
+  plus `--read-only`, `--no-copy`, and `--copy-dir DIR` CLI flags.
+- Query execution budgets on `ExecutionConfig` and `Engine` (`with_timeout`,
+  `with_max_output_rows`, `with_max_memory_bytes`, `with_execution_config`) and
+  CLI flags (`--timeout`, `--max-rows`, `--max-memory`), backed by
+  `Error::ResourceLimit` with worker-pool cancellation and operator memory
+  tracking.
+- Streaming `jsonl` (NDJSON) output format (`--format jsonl` / `--mode ndjson` /
+  `.mode jsonl` via `Engine::execute_stream`) and structured JSON error
+  reporting (`--error-format json`) across one-shot and REPL modes.
+- Opt-in row-level CSV lineage columns (`_file` and `_line`) via
+  `CsvOptions::with_lineage_columns` and `--lineage`, plus `file:line:column`
+  coordinates (`Error::csv_at` and optional `Error::Csv::column`) across CSV
+  parse, header, width, UTF-8, and type-cast diagnostics.
 - Optional `parquet` Cargo feature on `sqlson` (`default = ["parquet"]`):
   disabling default features (`default-features = false`) compiles the pure-Rust
   CSV engine with zero Apache Arrow or Parquet dependencies, with CI and

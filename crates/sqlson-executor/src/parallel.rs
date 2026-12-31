@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use sqlson_types::{Batch, Error, Result};
 
+use crate::budget::ExecutionBudget;
 use crate::runtime::Runtime;
 
 thread_local! {
@@ -161,11 +162,18 @@ impl Shared {
     ///
     /// `pool_alive` is checked whenever the wait times out: if no worker is
     /// left to produce the result, waiting would never finish, so the
-    /// collector fails instead of hanging.
-    fn take<T>(&self, ordinal: u64, pool_alive: impl Fn() -> bool) -> Result<TaskOutput<T>>
+    /// collector fails instead of hanging. The execution `budget` is also
+    /// checked before and after each wait so timeouts cancel promptly.
+    fn take<T>(
+        &self,
+        ordinal: u64,
+        budget: &ExecutionBudget,
+        pool_alive: impl Fn() -> bool,
+    ) -> Result<TaskOutput<T>>
     where
         T: Send + 'static,
     {
+        budget.check()?;
         let mut state = self.lock();
         loop {
             if let Some(slot) = state.results.remove(&ordinal) {
@@ -186,10 +194,22 @@ impl Shared {
                     )),
                 };
             }
-            state = match self.ready.wait_timeout(state, LIVENESS_INTERVAL) {
+            budget.check()?;
+            let wait = budget
+                .remaining_timeout()
+                .map_or(LIVENESS_INTERVAL, |remaining| {
+                    remaining.min(LIVENESS_INTERVAL)
+                });
+            if wait.is_zero() {
+                drop(state);
+                budget.check()?;
+                return Err(Error::resource_limit("query exceeded timeout"));
+            }
+            state = match self.ready.wait_timeout(state, wait) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+            budget.check()?;
             if !pool_alive() {
                 return Err(Error::Internal(
                     "query worker pool stopped before a task completed".to_string(),
@@ -203,6 +223,7 @@ impl Shared {
 struct ErasedJob {
     ordinal: u64,
     shared: Arc<Shared>,
+    budget: Arc<ExecutionBudget>,
     run: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
 }
 
@@ -396,7 +417,7 @@ fn worker_loop(queue: &JobQueue, active: Arc<AtomicUsize>) {
             shared: Some(Arc::clone(&job.shared)),
             ordinal: job.ordinal,
         };
-        let slot = if job.shared.is_cancelled() {
+        let slot = if job.shared.is_cancelled() || job.budget.is_cancelled() {
             Slot::Skipped
         } else {
             IN_WORKER.with(|flag| flag.set(true));
@@ -453,6 +474,16 @@ where
     /// exhausted.
     fn fill(&mut self) {
         while !self.exhausted && self.dispatched - self.next_emit < self.max_in_flight {
+            if let Err(error) = self.runtime.budget().check() {
+                let ordinal = self.dispatched;
+                self.dispatched += 1;
+                self.exhausted = true;
+                self.shared.complete(
+                    ordinal,
+                    Slot::Output(Box::new(TaskOutput::<T>::failed(T::default(), error))),
+                );
+                break;
+            }
             let Some(task) = (self.source)() else {
                 self.exhausted = true;
                 break;
@@ -467,12 +498,14 @@ where
                 continue;
             }
             let shared = Arc::clone(&self.shared);
+            let budget = Arc::clone(self.runtime.budget());
             let run: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send> =
                 Box::new(move || Box::new(TaskOutput::catching_panics(task)));
             let submitted = self.runtime.pool().and_then(|pool| {
                 pool.submit(ErasedJob {
                     ordinal,
                     shared,
+                    budget,
                     run,
                 })
             });
@@ -506,7 +539,9 @@ where
         }
         let result = self
             .shared
-            .take::<T>(self.next_emit, || self.runtime.pool_alive());
+            .take::<T>(self.next_emit, self.runtime.budget(), || {
+                self.runtime.pool_alive()
+            });
         self.next_emit += 1;
         match result {
             Ok(output) => {
@@ -609,17 +644,25 @@ pub(crate) fn morsel_tasks(
     runtime: &Arc<Runtime>,
     mut source: Box<dyn sqlson_types::ScanMorselSource>,
 ) -> BatchTaskStream {
+    let budget = Arc::clone(runtime.budget());
     let mut exhausted = false;
     let tasks: TaskSource<Vec<Batch>> = Box::new(move || {
         if exhausted {
             return None;
+        }
+        if let Err(error) = budget.check() {
+            exhausted = true;
+            return Some(Box::new(move || TaskOutput::failed(Vec::new(), error)));
         }
         match source.next_morsel() {
             Ok(None) => {
                 exhausted = true;
                 None
             }
-            Ok(Some(morsel)) => Some(Box::new(move || drain_morsel(morsel.stream))),
+            Ok(Some(morsel)) => {
+                let budget = Arc::clone(&budget);
+                Some(Box::new(move || drain_morsel(morsel.stream, &budget)))
+            }
             Err(error) => {
                 exhausted = true;
                 Some(Box::new(move || TaskOutput::failed(Vec::new(), error)))
@@ -629,10 +672,16 @@ pub(crate) fn morsel_tasks(
     BatchTaskStream::new(runtime, 0, tasks)
 }
 
-fn drain_morsel(mut stream: Box<dyn sqlson_types::BatchStream>) -> TaskOutput<Vec<Batch>> {
+fn drain_morsel(
+    mut stream: Box<dyn sqlson_types::BatchStream>,
+    budget: &ExecutionBudget,
+) -> TaskOutput<Vec<Batch>> {
     TaskOutput::catching_panics(|| {
         let mut batches = Vec::new();
         for batch in stream.by_ref() {
+            if let Err(error) = budget.check() {
+                return TaskOutput::failed(batches, error);
+            }
             match batch {
                 Ok(batch) => batches.push(batch),
                 Err(error) => return TaskOutput::failed(batches, error),

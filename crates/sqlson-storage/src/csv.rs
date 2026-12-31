@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 
 use sqlson_types::{Error, Result};
 
-/// Byte range of one field inside the file.
+/// Byte range and starting line of one field inside the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RawField {
     pub(crate) start: usize,
     pub(crate) end: usize,
+    pub(crate) line: usize,
     pub(crate) quoted: bool,
 }
 
@@ -88,7 +89,8 @@ impl<'a> RecordReader<'a> {
         fields.clear();
         self.record_line = self.line;
         loop {
-            let (field, terminator) = self.read_field()?;
+            let field_column = fields.len() + 1;
+            let (field, terminator) = self.read_field(field_column)?;
             fields.push(field);
             match terminator {
                 Some(byte) => {
@@ -103,16 +105,18 @@ impl<'a> RecordReader<'a> {
         }
     }
 
-    fn read_field(&mut self) -> Result<(RawField, Option<u8>)> {
+    fn read_field(&mut self, field_column: usize) -> Result<(RawField, Option<u8>)> {
+        let field_line = self.line;
         if self.data.get(self.position) == Some(&b'"') {
             self.position += 1;
             let start = self.position;
             loop {
                 match self.data.get(self.position) {
                     None => {
-                        return Err(Error::csv(
+                        return Err(Error::csv_at(
                             &self.path,
-                            self.record_line,
+                            field_line,
+                            field_column,
                             "unterminated quoted field",
                         ));
                     }
@@ -130,9 +134,10 @@ impl<'a> RecordReader<'a> {
                             }
                             None => None,
                             Some(&byte) => {
-                                return Err(Error::csv(
+                                return Err(Error::csv_at(
                                     &self.path,
-                                    self.record_line,
+                                    self.line,
+                                    field_column,
                                     format!(
                                         "unexpected character '{}' after closing quote",
                                         char::from(byte)
@@ -147,6 +152,7 @@ impl<'a> RecordReader<'a> {
                             RawField {
                                 start,
                                 end,
+                                line: field_line,
                                 quoted: true,
                             },
                             terminator.map(|byte| if byte == b'\r' { b'\n' } else { byte }),
@@ -177,6 +183,7 @@ impl<'a> RecordReader<'a> {
             RawField {
                 start,
                 end,
+                line: field_line,
                 quoted: false,
             },
             terminator,

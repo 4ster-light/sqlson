@@ -99,8 +99,37 @@ impl DirectoryCatalog {
     /// CSV source and a Parquet source (including a subdirectory containing
     /// both formats).
     pub fn open(root: impl Into<PathBuf>, options: CsvOptions) -> Result<Self> {
-        let root = root.into();
-        let csv = Arc::new(CsvCatalog::open(&root, options)?);
+        Self::open_internal(root.into(), options, false)
+    }
+
+    /// Opens `root` in read-only mode, recovering committed `.sqlson` state in
+    /// memory without truncating or modifying any files on disk.
+    pub fn open_read_only(root: impl Into<PathBuf>, options: CsvOptions) -> Result<Self> {
+        Self::open_internal(root.into(), options, true)
+    }
+
+    /// True when this catalog rejects writes and avoids mutating `.sqlson`.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.csv.is_read_only()
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.csv.is_read_only() {
+            Err(Error::unsupported(
+                "this catalog is read-only; write statements are disabled".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn open_internal(root: PathBuf, options: CsvOptions, read_only: bool) -> Result<Self> {
+        let csv = Arc::new(if read_only {
+            CsvCatalog::open_read_only(&root, options)?
+        } else {
+            CsvCatalog::open(&root, options)?
+        });
 
         #[cfg(feature = "parquet")]
         {
@@ -346,6 +375,7 @@ impl Catalog for DirectoryCatalog {
         rows: Vec<Vec<Value>>,
         if_not_exists: bool,
     ) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         if self.has_active_table(name)? {
             if if_not_exists {
@@ -357,6 +387,7 @@ impl Catalog for DirectoryCatalog {
     }
 
     fn insert_rows(&self, table: &str, rows: Vec<Vec<Value>>) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         match self.route(table)? {
             Source::Csv => self.csv.insert_rows(table, rows),
@@ -381,6 +412,7 @@ impl Catalog for DirectoryCatalog {
         delimiter: u8,
         header: bool,
     ) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         if self.csv.has_table(table)? {
             self.csv
@@ -396,6 +428,7 @@ impl Catalog for DirectoryCatalog {
     }
 
     fn drop_table(&self, table: &str, if_exists: bool) -> Result<()> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         if self.csv.has_table(table)? {
             self.csv.drop_table(table, if_exists)
@@ -450,11 +483,13 @@ impl Catalog for DirectoryCatalog {
         rows: Vec<Vec<Value>>,
         if_not_exists: bool,
     ) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         self.csv.create_table(name, schema, rows, if_not_exists)
     }
 
     fn insert_rows(&self, table: &str, rows: Vec<Vec<Value>>) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         self.csv.insert_rows(table, rows)
     }
@@ -467,12 +502,14 @@ impl Catalog for DirectoryCatalog {
         delimiter: u8,
         header: bool,
     ) -> Result<usize> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         self.csv
             .copy_from_csv(table, columns, path, delimiter, header)
     }
 
     fn drop_table(&self, table: &str, if_exists: bool) -> Result<()> {
+        self.ensure_writable()?;
         let _guard = self.lock_write()?;
         self.csv.drop_table(table, if_exists)
     }
