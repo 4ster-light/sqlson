@@ -9,9 +9,9 @@ use sqlson_types::{
     Schema, StringDictionary, Value, ValueRef, hash_keys, int64_to_float64,
 };
 
-use crate::EvalContext;
 use crate::eval::evaluate;
 use crate::parallel::{OrderedTasks, TaskOutput, TaskSource};
+use crate::{EvalContext, ExecutionBudget, MemoryTracker};
 
 /// Groups its input and emits one row per group.
 ///
@@ -23,6 +23,7 @@ pub(crate) struct HashAggregateStream {
     groups: Vec<GroupEntry>,
     schema: Arc<Schema>,
     emitted: usize,
+    _memory: MemoryTracker,
 }
 
 #[derive(Debug)]
@@ -64,28 +65,39 @@ impl HashAggregateStream {
         // Expression evaluation and text interning stay on the calling
         // thread: the shared dictionary gives equal text the same code in
         // every batch, which is what makes partition routing consistent.
+        let mut memory = ctx.runtime.budget().tracker();
         let mut dictionary = StringDictionary::new();
         let mut batches: Vec<EvaluatedBatch> = Vec::new();
         let mut row_offset = 0usize;
         for batch in input {
+            memory.check()?;
             let batch = batch?;
             let rows = batch.num_rows();
             let mut group_arrays = Vec::with_capacity(group_exprs.len());
             for expr in group_exprs {
-                group_arrays.push(evaluate(expr, &batch, &ctx)?);
+                let array = evaluate(expr, &batch, &ctx)?;
+                memory.grow(array.estimated_memory_bytes())?;
+                group_arrays.push(array);
             }
             let mut argument_arrays = Vec::with_capacity(specs.len());
             let mut filter_arrays = Vec::with_capacity(specs.len());
             for spec in specs {
                 argument_arrays.push(match &spec.argument {
-                    Some(argument) => Some(evaluate(argument, &batch, &ctx)?),
+                    Some(argument) => {
+                        let array = evaluate(argument, &batch, &ctx)?;
+                        memory.grow(array.estimated_memory_bytes())?;
+                        Some(array)
+                    }
                     None => None,
                 });
                 filter_arrays.push(match &spec.filter {
                     Some(filter) => {
                         let mask = evaluate(filter, &batch, &ctx)?;
                         match &mask {
-                            Array::Boolean(_) | Array::Null(_) => Some(mask),
+                            Array::Boolean(_) | Array::Null(_) => {
+                                memory.grow(mask.estimated_memory_bytes())?;
+                                Some(mask)
+                            }
                             other => {
                                 return Err(Error::type_error(format!(
                                     "FILTER predicate produced {}, expected boolean",
@@ -115,6 +127,7 @@ impl HashAggregateStream {
             && row_offset >= AGGREGATE_MIN_PARALLEL_ROWS
             && ctx.runtime.parallel_enabled();
         let batches = Arc::new(batches);
+        let budget = Arc::clone(ctx.runtime.budget());
         let groups = if partitioned {
             let partition_count = ctx.runtime.workers() * AGGREGATE_PARTITIONS_PER_WORKER;
             let routed = route_rows(&batches, partition_count);
@@ -123,7 +136,7 @@ impl HashAggregateStream {
             let count = batches.len();
             let all = (0..count)
                 .flat_map(|batch| (0..batch_rows(&batches[batch])).map(move |row| (batch, row)));
-            accumulate(&batches, specs, all)?
+            accumulate(&batches, specs, all, &budget)?
         };
 
         // An aggregate without GROUP BY over an empty input still produces one
@@ -140,6 +153,7 @@ impl HashAggregateStream {
                 }],
                 schema,
                 emitted: 0,
+                _memory: memory,
             });
         }
 
@@ -147,6 +161,7 @@ impl HashAggregateStream {
             groups,
             schema,
             emitted: 0,
+            _memory: memory,
         })
     }
 }
@@ -204,15 +219,19 @@ fn partitioned_groups(
     runtime: Arc<crate::Runtime>,
 ) -> Result<Vec<GroupEntry>> {
     let specs: Arc<[AggregateSpec]> = Arc::from(specs);
+    let budget = Arc::clone(runtime.budget());
     let mut remaining = routed.into_iter();
     let source: TaskSource<Vec<GroupEntry>> = Box::new(move || {
         let rows = remaining.next()?;
         let batches = Arc::clone(&batches);
         let specs = Arc::clone(&specs);
+        let budget = Arc::clone(&budget);
         Some(Box::new(move || {
-            TaskOutput::catching_panics(|| match accumulate(&batches, &specs, rows.into_iter()) {
-                Ok(groups) => TaskOutput::ok(groups),
-                Err(error) => TaskOutput::failed(Vec::new(), error),
+            TaskOutput::catching_panics(|| {
+                match accumulate(&batches, &specs, rows.into_iter(), &budget) {
+                    Ok(groups) => TaskOutput::ok(groups),
+                    Err(error) => TaskOutput::failed(Vec::new(), error),
+                }
             })
         }))
     });
@@ -230,11 +249,16 @@ fn accumulate(
     batches: &[EvaluatedBatch],
     specs: &[AggregateSpec],
     rows: impl Iterator<Item = (usize, usize)>,
+    budget: &Arc<ExecutionBudget>,
 ) -> Result<Vec<GroupEntry>> {
+    let mut memory = budget.tracker();
     let mut groups: Vec<GroupEntry> = Vec::new();
     let mut index: HashMap<Vec<Key>, usize> = HashMap::new();
     let mut key = Vec::new();
-    for (batch_index, row) in rows {
+    for (processed, (batch_index, row)) in rows.enumerate() {
+        if processed % 1024 == 0 {
+            memory.check()?;
+        }
         let batch = batches
             .get(batch_index)
             .ok_or_else(|| Error::Internal("aggregate batch index is out of bounds".to_string()))?;
@@ -247,6 +271,12 @@ fn accumulate(
                     .iter()
                     .map(|array| array.value(row).unwrap_or(Value::Null))
                     .collect();
+                let key_bytes = key
+                    .iter()
+                    .map(Key::estimated_memory_bytes)
+                    .fold(0usize, usize::saturating_add)
+                    .saturating_add(64);
+                memory.grow(key_bytes)?;
                 let slot = groups.len();
                 index.insert(key.clone(), slot);
                 groups.push(GroupEntry {

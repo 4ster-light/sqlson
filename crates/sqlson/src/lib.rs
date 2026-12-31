@@ -41,10 +41,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use catalog::DirectoryCatalog;
 pub use sqlson_executor::ExecutionConfig;
-use sqlson_executor::{Executor, collect_batches};
+use sqlson_executor::Executor;
 #[cfg(feature = "parquet")]
 pub use sqlson_parquet::{ParquetCatalog, parquet_table_name};
 use sqlson_parser::{CopyFormat, Statement, parse_sql, parse_statement};
@@ -56,10 +57,10 @@ pub use sqlson_storage::{
 #[cfg(feature = "parquet")]
 use sqlson_types::Field;
 pub use sqlson_types::{
-    BATCH_SIZE, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Date, Decimal, Error,
-    Timestamp, Value, validate_csv_delimiter,
+    BATCH_SIZE, BatchStream, DECIMAL_MAX_PRECISION, DECIMAL_MAX_SCALE, DataType, Date, Decimal,
+    Error, Location, Schema, Timestamp, Value, validate_csv_delimiter,
 };
-use sqlson_types::{Batch, BatchStream, Catalog, Result, Schema};
+use sqlson_types::{Batch, Catalog, Result};
 
 use crate::catalog::EmptyCatalog;
 
@@ -77,9 +78,11 @@ impl EngineCatalog {
         }
     }
 
-    #[cfg(feature = "parquet")]
     fn is_read_only(&self) -> bool {
-        matches!(self, Self::ReadOnly(_))
+        match self {
+            Self::Directory(catalog) => catalog.is_read_only(),
+            Self::ReadOnly(_) => true,
+        }
     }
 }
 
@@ -154,6 +157,7 @@ pub struct Engine {
     directory: PathBuf,
     config: ExecutionConfig,
     copy_policy: CopyPolicy,
+    read_only: bool,
 }
 
 /// An immutable read snapshot of a catalog at one committed version.
@@ -189,6 +193,37 @@ pub enum ExecutionResult {
     },
 }
 
+/// Outcome of running one SQL statement in streaming mode.
+pub enum StreamExecutionResult {
+    /// A `SELECT` query with its output schema and streaming batch iterator.
+    Query {
+        /// Output schema.
+        schema: Arc<Schema>,
+        /// Streaming batch iterator.
+        stream: Box<dyn BatchStream>,
+    },
+    /// A write statement and the number of rows it affected.
+    Write {
+        /// Rows inserted, loaded, exported or otherwise affected.
+        rows_affected: usize,
+    },
+}
+
+impl std::fmt::Debug for StreamExecutionResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Query { schema, .. } => f
+                .debug_struct("Query")
+                .field("schema", schema)
+                .finish_non_exhaustive(),
+            Self::Write { rows_affected } => f
+                .debug_struct("Write")
+                .field("rows_affected", rows_affected)
+                .finish(),
+        }
+    }
+}
+
 impl ExecutionResult {
     /// Returns the query result for `SELECT`, or `None` for a write.
     #[must_use]
@@ -214,15 +249,36 @@ impl Engine {
     /// Parquet root tables. Single-file opens are read-only and name the table
     /// after the file stem.
     pub fn open_with(path: impl AsRef<Path>, options: CsvOptions) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_internal(path.as_ref().to_path_buf(), options, false)
+    }
+
+    /// Opens a directory or single file in read-only mode with default CSV
+    /// options, rejecting catalog write statements and avoiding `.sqlson`
+    /// mutations (including WAL truncation).
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_read_only_with(path, CsvOptions::default())
+    }
+
+    /// Opens a directory or single file in read-only mode with explicit CSV
+    /// options.
+    pub fn open_read_only_with(path: impl AsRef<Path>, options: CsvOptions) -> Result<Self> {
+        Self::open_internal(path.as_ref().to_path_buf(), options, true)
+    }
+
+    fn open_internal(path: PathBuf, options: CsvOptions, read_only: bool) -> Result<Self> {
         let metadata = fs::metadata(&path).map_err(|error| Error::io(&path, error))?;
         if metadata.is_dir() {
-            let directory_catalog = Arc::new(DirectoryCatalog::open(&path, options)?);
+            let directory_catalog = Arc::new(if read_only {
+                DirectoryCatalog::open_read_only(&path, options)?
+            } else {
+                DirectoryCatalog::open(&path, options)?
+            });
             Ok(Self {
                 catalog: EngineCatalog::Directory(directory_catalog),
                 directory: path,
                 config: ExecutionConfig::default(),
                 copy_policy: CopyPolicy::default(),
+                read_only,
             })
         } else if metadata.is_file() {
             if CsvCatalog::is_csv_file(&path) {
@@ -232,6 +288,7 @@ impl Engine {
                     directory: path,
                     config: ExecutionConfig::default(),
                     copy_policy: CopyPolicy::default(),
+                    read_only: true,
                 })
             } else {
                 #[cfg(feature = "parquet")]
@@ -242,6 +299,7 @@ impl Engine {
                         directory: path,
                         config: ExecutionConfig::default(),
                         copy_policy: CopyPolicy::default(),
+                        read_only: true,
                     });
                 }
 
@@ -288,6 +346,7 @@ impl Engine {
             directory: path,
             config: ExecutionConfig::default(),
             copy_policy: CopyPolicy::default(),
+            read_only: true,
         })
     }
 
@@ -300,7 +359,22 @@ impl Engine {
             directory: PathBuf::new(),
             config: ExecutionConfig::default(),
             copy_policy: CopyPolicy::default(),
+            read_only: true,
         }
+    }
+
+    /// Disables catalog write statements (`CREATE TABLE`, `INSERT`, `DROP TABLE`,
+    /// and `COPY FROM`) on this engine handle.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// True when catalog write statements are rejected by this engine.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only || self.catalog.is_read_only()
     }
 
     /// Configures which filesystem paths SQL `COPY` statements may access.
@@ -316,6 +390,13 @@ impl Engine {
         &self.copy_policy
     }
 
+    /// Replaces the execution configuration (workers and resource budgets).
+    #[must_use]
+    pub fn with_execution_config(mut self, config: ExecutionConfig) -> Self {
+        self.config = config;
+        self
+    }
+
     /// Runs queries on `workers` worker threads (at least one).
     ///
     /// One worker runs every operator serially. The default is one worker
@@ -323,7 +404,28 @@ impl Engine {
     /// hold for any worker count.
     #[must_use]
     pub fn with_workers(mut self, workers: usize) -> Self {
-        self.config = ExecutionConfig::default().with_workers(workers);
+        self.config = self.config.with_workers(workers);
+        self
+    }
+
+    /// Limits wall-clock execution time for each query.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.config = self.config.with_timeout(timeout);
+        self
+    }
+
+    /// Caps the maximum number of output rows a query may emit.
+    #[must_use]
+    pub fn with_max_output_rows(mut self, max_rows: usize) -> Self {
+        self.config = self.config.with_max_output_rows(max_rows);
+        self
+    }
+
+    /// Caps estimated operator and materialization memory in bytes.
+    #[must_use]
+    pub fn with_max_memory_bytes(mut self, max_bytes: usize) -> Self {
+        self.config = self.config.with_max_memory_bytes(max_bytes);
         self
     }
 
@@ -432,78 +534,97 @@ impl Engine {
                 let plan = plan(&select, read_catalog.as_ref())?;
                 let schema = Arc::clone(plan.schema());
                 let executor = Executor::new(read_catalog).with_config(snapshot.config);
-                let mut stream = executor.execute(&plan)?;
-                let batches = collect_batches(stream.as_mut())?;
+                let batches = executor.execute_collect(&plan)?;
                 Ok(ExecutionResult::Query(QueryResult { schema, batches }))
             }
             other => {
-                let planned = plan_statement(&other, snapshot.catalog.as_ref())?;
-                match &planned {
-                    PlannedStatement::CopyTo { path, .. } => {
-                        self.copy_policy.check(Path::new(path), true)?;
-                    }
-                    PlannedStatement::CopyFrom { path, .. } => {
-                        self.copy_policy.check(Path::new(path), false)?;
-                    }
-                    _ => {}
-                }
-                match &planned {
-                    #[cfg(feature = "parquet")]
-                    PlannedStatement::CopyTo {
-                        plan,
-                        path,
-                        format: CopyFormat::Parquet,
-                        ..
-                    } => {
-                        let executor = Executor::new(snapshot.catalog).with_config(snapshot.config);
-                        let mut stream = executor.execute(plan)?;
-                        let rows_affected = sqlson_parquet::write_parquet_file(
-                            Path::new(path),
-                            plan.schema(),
-                            stream.as_mut(),
-                        )?;
-                        Ok(ExecutionResult::Write { rows_affected })
-                    }
-                    #[cfg(feature = "parquet")]
-                    PlannedStatement::CopyFrom {
-                        table,
-                        columns,
-                        path,
-                        format: CopyFormat::Parquet,
-                        ..
-                    } => {
-                        if self.catalog.is_read_only() {
-                            return Err(Error::unsupported(
-                                "this catalog does not support write statements".to_string(),
-                            ));
-                        }
-                        let write_catalog = self.catalog.as_dyn();
-                        let rows_affected = copy_from_parquet(
-                            write_catalog.as_ref(),
-                            table,
-                            columns.as_deref(),
-                            Path::new(path),
-                        )?;
-                        Ok(ExecutionResult::Write { rows_affected })
-                    }
-                    #[cfg(not(feature = "parquet"))]
-                    PlannedStatement::CopyTo {
-                        format: CopyFormat::Parquet,
-                        ..
-                    }
-                    | PlannedStatement::CopyFrom {
-                        format: CopyFormat::Parquet,
-                        ..
-                    } => Err(parquet_feature_disabled_error()),
-                    _ => {
-                        let read_catalog = snapshot.catalog;
-                        let write_catalog = self.catalog.as_dyn();
-                        let executor = Executor::with_write_catalog(read_catalog, write_catalog)
-                            .with_config(snapshot.config);
-                        let rows_affected = executor.execute_write(&planned)?;
-                        Ok(ExecutionResult::Write { rows_affected })
-                    }
-                }
+                let rows_affected = self.execute_write_statement(snapshot, &other)?;
+                Ok(ExecutionResult::Write { rows_affected })
+            }
+        }
+    }
+
+    /// Runs one statement in streaming mode so `SELECT` results can be
+    /// consumed batch-by-batch without buffering the entire result in memory.
+    pub fn execute_stream(&self, sql: &str) -> Result<StreamExecutionResult> {
+        let snapshot = self.snapshot()?;
+        let statement = parse_statement(sql)?;
+        match statement {
+            Statement::Select(select) => {
+                let read_catalog = Arc::clone(&snapshot.catalog);
+                let plan = plan(&select, read_catalog.as_ref())?;
+                let schema = Arc::clone(plan.schema());
+                let executor = Executor::new(read_catalog).with_config(snapshot.config);
+                let stream = executor.execute(&plan)?;
+                Ok(StreamExecutionResult::Query { schema, stream })
+            }
+            other => {
+                let rows_affected = self.execute_write_statement(snapshot, &other)?;
+                Ok(StreamExecutionResult::Write { rows_affected })
+            }
+        }
+    }
+
+    fn execute_write_statement(&self, snapshot: Snapshot, statement: &Statement) -> Result<usize> {
+        let planned = plan_statement(statement, snapshot.catalog.as_ref())?;
+        match &planned {
+            PlannedStatement::CopyTo { path, .. } => {
+                self.copy_policy.check(Path::new(path), true)?;
+            }
+            PlannedStatement::CopyFrom { path, .. } => {
+                self.copy_policy.check(Path::new(path), false)?;
+            }
+            _ => {}
+        }
+        let mutates_catalog = !matches!(planned, PlannedStatement::CopyTo { .. });
+        if mutates_catalog && self.is_read_only() {
+            return Err(Error::unsupported(
+                "engine is in read-only mode; write statements are disabled".to_string(),
+            ));
+        }
+        match &planned {
+            #[cfg(feature = "parquet")]
+            PlannedStatement::CopyTo {
+                plan,
+                path,
+                format: CopyFormat::Parquet,
+                ..
+            } => {
+                let executor = Executor::new(snapshot.catalog).with_config(snapshot.config);
+                let mut stream = executor.execute(plan)?;
+                sqlson_parquet::write_parquet_file(Path::new(path), plan.schema(), stream.as_mut())
+            }
+            #[cfg(feature = "parquet")]
+            PlannedStatement::CopyFrom {
+                table,
+                columns,
+                path,
+                format: CopyFormat::Parquet,
+                ..
+            } => {
+                let write_catalog = self.catalog.as_dyn();
+                copy_from_parquet(
+                    write_catalog.as_ref(),
+                    table,
+                    columns.as_deref(),
+                    Path::new(path),
+                )
+            }
+            #[cfg(not(feature = "parquet"))]
+            PlannedStatement::CopyTo {
+                format: CopyFormat::Parquet,
+                ..
+            }
+            | PlannedStatement::CopyFrom {
+                format: CopyFormat::Parquet,
+                ..
+            } => Err(parquet_feature_disabled_error()),
+            _ => {
+                let read_catalog = snapshot.catalog;
+                let write_catalog = self.catalog.as_dyn();
+                let executor = Executor::with_write_catalog(read_catalog, write_catalog)
+                    .with_config(snapshot.config);
+                executor.execute_write(&planned)
             }
         }
     }
@@ -674,8 +795,16 @@ impl Snapshot {
 
     /// Runs a `SELECT` query against this snapshot.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
-        let (schema, mut stream) = self.query_stream(sql)?;
-        let batches = collect_batches(stream.as_mut())?;
+        let statement = parse_statement(sql)?;
+        let Statement::Select(select) = statement else {
+            return Err(Error::semantic(
+                "snapshots are read-only; execute write statements on the engine".to_string(),
+            ));
+        };
+        let plan = plan(&select, self.catalog.as_ref())?;
+        let schema = Arc::clone(plan.schema());
+        let executor = Executor::new(Arc::clone(&self.catalog)).with_config(self.config);
+        let batches = executor.execute_collect(&plan)?;
         Ok(QueryResult { schema, batches })
     }
 
@@ -798,5 +927,48 @@ mod tests {
             ))
             .unwrap_err();
         assert!(matches!(copy_from_err, Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn read_only_and_budget_builders_compose_and_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sales.csv"),
+            "region,amount\nnorth,10\nsouth,20\neast,30\n",
+        )
+        .unwrap();
+
+        let engine = Engine::open_read_only(dir.path())
+            .unwrap()
+            .with_timeout(Duration::from_secs(5))
+            .with_max_output_rows(2)
+            .with_max_memory_bytes(1024 * 1024)
+            .with_workers(1);
+        assert!(engine.is_read_only());
+        assert_eq!(engine.execution_config().workers(), 1);
+        assert_eq!(engine.execution_config().max_output_rows(), Some(2));
+        assert_eq!(
+            engine.execution_config().timeout(),
+            Some(Duration::from_secs(5))
+        );
+
+        let write_err = engine
+            .execute("CREATE TABLE blocked AS SELECT * FROM sales")
+            .unwrap_err();
+        assert!(matches!(write_err, Error::Unsupported(_)));
+
+        let row_cap_err = engine.query("SELECT * FROM sales").unwrap_err();
+        assert!(matches!(row_cap_err, Error::ResourceLimit(_)));
+
+        let StreamExecutionResult::Query { schema, mut stream } = engine
+            .execute_stream("SELECT region FROM sales LIMIT 2")
+            .unwrap()
+        else {
+            panic!("expected query stream");
+        };
+        assert_eq!(schema.headers(), vec!["region"]);
+        let batch = stream.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert!(stream.next().is_none());
     }
 }

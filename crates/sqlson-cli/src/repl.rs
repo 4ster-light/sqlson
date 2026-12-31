@@ -3,10 +3,10 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::Result;
-use sqlson::{Engine, ExecutionResult};
+use sqlson::{Engine, ExecutionResult, StreamExecutionResult};
 
 use crate::history::History;
-use crate::output::{OutputFormat, OutputTarget};
+use crate::output::{ErrorFormat, OutputFormat, OutputTarget, write_error, write_sqlson_error};
 use crate::terminal::{self, ReadOutcome};
 
 enum Command {
@@ -18,6 +18,7 @@ enum Command {
 /// Initial state for one REPL session.
 pub(crate) struct ReplOptions {
     pub(crate) format: OutputFormat,
+    pub(crate) error_format: ErrorFormat,
     pub(crate) output: OutputTarget,
     pub(crate) history: History,
     pub(crate) interactive: bool,
@@ -33,6 +34,7 @@ pub(crate) fn run(
 ) -> Result<()> {
     let ReplOptions {
         mut format,
+        error_format,
         output: mut output_target,
         mut history,
         interactive,
@@ -73,7 +75,15 @@ pub(crate) fn run(
             ReadOutcome::Eof => {
                 if !buffer.trim().is_empty() {
                     let sql = buffer.trim().to_string();
-                    execute(engine, &sql, format, &mut output_target, out, err)?;
+                    execute(
+                        engine,
+                        &sql,
+                        format,
+                        error_format,
+                        &mut output_target,
+                        out,
+                        err,
+                    )?;
                     record_history(&mut history, &sql, &mut history_warned, err);
                 }
                 break;
@@ -88,6 +98,7 @@ pub(crate) fn run(
                         engine,
                         line.trim(),
                         &mut format,
+                        error_format,
                         &mut output_target,
                         out,
                         err,
@@ -104,7 +115,15 @@ pub(crate) fn run(
                 buffer.push_str(&line);
                 if has_statement_terminator(&buffer) {
                     let sql = buffer.trim().to_string();
-                    execute(engine, &sql, format, &mut output_target, out, err)?;
+                    execute(
+                        engine,
+                        &sql,
+                        format,
+                        error_format,
+                        &mut output_target,
+                        out,
+                        err,
+                    )?;
                     tables = engine.table_names().unwrap_or_default();
                     record_history(&mut history, &sql, &mut history_warned, err);
                     buffer.clear();
@@ -146,6 +165,7 @@ fn handle_command(
     engine: &Engine,
     command: &str,
     format: &mut OutputFormat,
+    error_format: ErrorFormat,
     output_target: &mut OutputTarget,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -164,23 +184,23 @@ fn handle_command(
                     writeln!(out, "{name}")?;
                 }
             }
-            Err(error) => writeln!(err, "error: {error}")?,
+            Err(error) => write_sqlson_error(err, &error, error_format)?,
         }
         return Ok(Command::Handled);
     }
     if let Some(argument) = command_argument(command, ".schema") {
-        show_schema(engine, argument, out, err)?;
+        show_schema(engine, argument, error_format, out, err)?;
         return Ok(Command::Handled);
     }
     if let Some(sql) = command_argument(command, ".explain") {
         match engine.explain(sql) {
             Ok(plan) => writeln!(out, "{plan}")?,
-            Err(error) => writeln!(err, "error: {error}")?,
+            Err(error) => write_sqlson_error(err, &error, error_format)?,
         }
         return Ok(Command::Handled);
     }
     if let Some(argument) = command_argument(command, ".mode") {
-        handle_mode(argument, format, out, err)?;
+        handle_mode(argument, format, error_format, out, err)?;
         return Ok(Command::Handled);
     }
     if let Some(argument) = command_argument(command, ".output") {
@@ -205,6 +225,7 @@ fn command_argument<'a>(command: &'a str, name: &str) -> Option<&'a str> {
 fn handle_mode(
     argument: &str,
     format: &mut OutputFormat,
+    error_format: ErrorFormat,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
@@ -214,10 +235,11 @@ fn handle_mode(
     }
     match OutputFormat::parse(argument) {
         Some(new_format) => *format = new_format,
-        None => writeln!(
-            err,
-            "error: unknown mode '{argument}' (expected table, csv or json)"
-        )?,
+        None => {
+            let error =
+                anyhow::anyhow!("unknown mode '{argument}' (expected table, csv, json or jsonl)");
+            write_error(err, &error, error_format)?;
+        }
     }
     Ok(())
 }
@@ -242,13 +264,14 @@ fn handle_output(
 fn show_schema(
     engine: &Engine,
     table: &str,
+    error_format: ErrorFormat,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
     if !table.is_empty() {
         match engine.table_schema(table) {
             Ok(schema) => writeln!(out, "{schema}")?,
-            Err(error) => writeln!(err, "error: {error}")?,
+            Err(error) => write_sqlson_error(err, &error, error_format)?,
         }
         return Ok(());
     }
@@ -262,11 +285,11 @@ fn show_schema(
                             writeln!(out, "  {line}")?;
                         }
                     }
-                    Err(error) => writeln!(err, "error: {error}")?,
+                    Err(error) => write_sqlson_error(err, &error, error_format)?,
                 }
             }
         }
-        Err(error) => writeln!(err, "error: {error}")?,
+        Err(error) => write_sqlson_error(err, &error, error_format)?,
     }
     Ok(())
 }
@@ -275,24 +298,49 @@ fn execute(
     engine: &Engine,
     sql: &str,
     format: OutputFormat,
+    error_format: ErrorFormat,
     output_target: &mut OutputTarget,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<()> {
+    if format == OutputFormat::Jsonl {
+        match engine.execute_stream(sql) {
+            Ok(StreamExecutionResult::Query { schema, mut stream }) => {
+                if let Err(error) =
+                    output_target.write_jsonl_stream(out, schema.as_ref(), stream.as_mut())
+                {
+                    write_error(
+                        err,
+                        &error.into_anyhow("failed to write output"),
+                        error_format,
+                    )?;
+                }
+            }
+            Ok(StreamExecutionResult::Write { rows_affected }) => {
+                if let Err(error) =
+                    output_target.write_text(out, &format!("{rows_affected} row(s) affected"))
+                {
+                    write_error(err, &anyhow::Error::new(error), error_format)?;
+                }
+            }
+            Err(error) => write_sqlson_error(err, &error, error_format)?,
+        }
+        return Ok(());
+    }
     match engine.execute(sql) {
         Ok(ExecutionResult::Query(result)) => {
             if let Err(error) = output_target.write_result(out, &result, format) {
-                writeln!(err, "error: {error}")?;
+                write_error(err, &anyhow::Error::new(error), error_format)?;
             }
         }
         Ok(ExecutionResult::Write { rows_affected }) => {
             if let Err(error) =
                 output_target.write_text(out, &format!("{rows_affected} row(s) affected"))
             {
-                writeln!(err, "error: {error}")?;
+                write_error(err, &anyhow::Error::new(error), error_format)?;
             }
         }
-        Err(error) => writeln!(err, "error: {error}")?,
+        Err(error) => write_sqlson_error(err, &error, error_format)?,
     }
     Ok(())
 }
@@ -301,12 +349,12 @@ fn write_help(out: &mut dyn Write) -> Result<()> {
     writeln!(
         out,
         "Commands:\n  \
-         .tables                list tables in the directory\n  \
-         .schema [table]        show one or all schemas\n  \
-         .explain SQL           print the physical plan\n  \
-         .mode [table|csv|json] show or set the result format\n  \
-         .output [FILE|stdout]  show, redirect or reset query output\n  \
-         .quit                  leave the shell\n\
+         .tables                      list tables in the directory\n  \
+         .schema [table]              show one or all schemas\n  \
+         .explain SQL                 print the physical plan\n  \
+         .mode [table|csv|json|jsonl] show or set the result format\n  \
+         .output [FILE|stdout]        show, redirect or reset query output\n  \
+         .quit                        leave the shell\n\
          \n\
          Interactive editing: Up/Down recall history, Tab completes SQL keywords,\n\
          table names and dot commands, Ctrl-C cancels the current line.\n\

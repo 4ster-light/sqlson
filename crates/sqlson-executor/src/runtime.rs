@@ -6,7 +6,6 @@ use std::sync::{Arc, OnceLock};
 use sqlson_planner::{PhysicalPlan, ScalarExpr};
 use sqlson_types::{BatchStream, Catalog, Result, ScanExpr, ScanPredicate, ScanRequest, Value};
 
-use crate::ExecutionConfig;
 use crate::aggregate::HashAggregateStream;
 use crate::join::HashJoinStream;
 use crate::operators::{
@@ -16,6 +15,7 @@ use crate::operators::{
 use crate::parallel::WorkerPool;
 use crate::pushdown;
 use crate::sort::SortStream;
+use crate::{ExecutionBudget, ExecutionConfig};
 
 /// Execution context for one query block: the catalog runtime plus the
 /// correlation parameter values supplied by the enclosing query.
@@ -40,6 +40,7 @@ impl fmt::Debug for EvalContext {
 pub(crate) struct Runtime {
     catalog: Arc<dyn Catalog>,
     config: ExecutionConfig,
+    budget: Arc<ExecutionBudget>,
     pool: OnceLock<Result<Arc<WorkerPool>, String>>,
 }
 
@@ -53,8 +54,14 @@ impl Runtime {
         Arc::new(Self {
             catalog,
             config,
+            budget: ExecutionBudget::from_config(config),
             pool: OnceLock::new(),
         })
+    }
+
+    /// Shared execution budget for this query.
+    pub(crate) fn budget(&self) -> &Arc<ExecutionBudget> {
+        &self.budget
     }
 
     /// Configured number of worker threads.
@@ -133,13 +140,14 @@ impl Runtime {
                 schema,
             } => {
                 let left_stream = self.build_with_limit(left, ctx.clone(), None)?;
-                let right_stream = self.build_with_limit(right, ctx, None)?;
+                let right_stream = self.build_with_limit(right, ctx.clone(), None)?;
                 let set_op: Box<dyn BatchStream> = Box::new(SetOpStream::new(
                     *op,
                     *all,
                     left_stream,
                     right_stream,
                     Arc::clone(schema),
+                    Arc::clone(&ctx.runtime.budget),
                 )?);
                 Ok(self.apply_limit(set_op, limit))
             }
@@ -296,8 +304,9 @@ impl Runtime {
                 Ok(self.apply_limit(sorted, limit))
             }
             PhysicalPlan::Distinct { input, .. } => {
-                let stream = self.build_with_limit(input, ctx, None)?;
-                let distinct: Box<dyn BatchStream> = Box::new(DistinctStream::new(stream));
+                let stream = self.build_with_limit(input, ctx.clone(), None)?;
+                let distinct: Box<dyn BatchStream> =
+                    Box::new(DistinctStream::new(stream, Arc::clone(&ctx.runtime.budget)));
                 Ok(self.apply_limit(distinct, limit))
             }
             PhysicalPlan::Limit {

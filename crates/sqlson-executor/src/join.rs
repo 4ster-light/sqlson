@@ -25,9 +25,9 @@ use sqlson_types::{
     StringDictionary, Value, ValueRef,
 };
 
-use crate::EvalContext;
 use crate::eval::{constant_array, evaluate};
 use crate::parallel::{BatchTaskStream, TaskOutput, TaskSource};
+use crate::{EvalContext, MemoryTracker};
 
 /// Probe batches evaluated on the calling thread before probing moves to
 /// workers.
@@ -316,6 +316,7 @@ struct JoinState {
     /// matches atomically; the unmatched tail is read after they all finish.
     matched_right: Option<Vec<AtomicBool>>,
     ctx: EvalContext,
+    _memory: MemoryTracker,
 }
 
 /// Joins its left input against a fully materialized right input.
@@ -373,10 +374,14 @@ impl HashJoinStream {
             .iter()
             .map(|data_type| ArrayBuilder::new(*data_type))
             .collect();
+        let mut memory = ctx.runtime.budget().tracker();
         let mut right_rows = 0usize;
 
         for batch in right_input {
+            memory.check()?;
             let batch = batch?;
+            let row_overhead = batch.num_rows().saturating_mul(24);
+            memory.grow(batch.estimated_memory_bytes().saturating_add(row_overhead))?;
             let mut key_arrays = Vec::with_capacity(right_keys.len());
             for expr in &right_keys {
                 key_arrays.push(evaluate(expr, &batch, &ctx)?);
@@ -429,16 +434,22 @@ impl HashJoinStream {
             right_width,
             matched_right,
             ctx,
+            _memory: memory,
         });
 
         let (input, probe) = if parallel {
             let task_state = Arc::clone(&state);
+            let budget = Arc::clone(runtime.budget());
             let source: TaskSource<Vec<Batch>> = {
                 let mut input = left_input;
                 let mut exhausted = false;
                 Box::new(move || {
                     if exhausted {
                         return None;
+                    }
+                    if let Err(error) = budget.check() {
+                        exhausted = true;
+                        return Some(Box::new(move || TaskOutput::failed(Vec::new(), error)));
                     }
                     match input.next() {
                         None => {
@@ -451,10 +462,16 @@ impl HashJoinStream {
                         }
                         Some(Ok(batch)) => {
                             let state = Arc::clone(&task_state);
+                            let budget = Arc::clone(&budget);
                             Some(Box::new(move || {
-                                TaskOutput::catching_panics(|| match probe_batch(&state, &batch) {
-                                    Ok(batches) => TaskOutput::ok(batches),
-                                    Err(error) => TaskOutput::failed(Vec::new(), error),
+                                TaskOutput::catching_panics(|| {
+                                    if let Err(error) = budget.check() {
+                                        return TaskOutput::failed(Vec::new(), error);
+                                    }
+                                    match probe_batch(&state, &batch) {
+                                        Ok(batches) => TaskOutput::ok(batches),
+                                        Err(error) => TaskOutput::failed(Vec::new(), error),
+                                    }
                                 })
                             }))
                         }
@@ -717,6 +734,13 @@ impl Iterator for HashJoinStream {
                     if self.probe.is_some() {
                         self.pending.push_back(batch);
                         continue;
+                    }
+                    match self.state.ctx.runtime.budget().check() {
+                        Ok(()) => {}
+                        Err(error) => {
+                            self.done = true;
+                            return Some(Err(error));
+                        }
                     }
                     match probe_batch(&self.state, &batch) {
                         Ok(batches) => self.pending.extend(batches),

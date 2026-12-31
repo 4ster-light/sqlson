@@ -183,7 +183,22 @@ Write one-shot query results or write confirmations to a file with `-o/--output`
 sqlson examples/sales -f csv -o results.csv -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
 ```
 
-In the REPL, `.mode table|csv|json` switches the result format and `.mode`
+For streaming CI and agent pipelines, use `-f jsonl` (alias `--mode ndjson`)
+to stream one compact JSON object per row without buffering the entire result,
+and `--error-format json` to emit structured JSON error objects on stderr (with
+`kind`, `message`, and coordinates such as `path`, `line`, and `column`):
+
+```console
+sqlson examples/sales -f jsonl --error-format json --read-only --no-copy \
+    --timeout 5s --max-rows 10000 --max-memory 64MiB \
+    -q "SELECT region, sum(amount) AS total FROM sales GROUP BY region"
+```
+
+Use `--lineage` to expose virtual `_file` (`utf8`) and `_line` (`int64`)
+columns on CSV tables (single-file, multi-part, and `.csv.gz`), and
+`--copy-dir DIR` to confine `COPY FROM`/`COPY TO` access to one directory.
+
+In the REPL, `.mode table|csv|json|jsonl` switches the result format and `.mode`
 on its own reports the current format. `.output FILE` redirects subsequent query
 results and write confirmations to a file (`.output stdout` or `.output -`
 resets it), and `.output` on its own reports the current destination. Multiple
@@ -245,19 +260,27 @@ for row in result.rows() {
 ### Sandboxed / AI-agent embedding
 
 When executing untrusted or agent-generated SQL over local CSV directories,
-disable or confine `COPY` filesystem access, use `ReadMode::Buffered` if files
-may be modified concurrently, and cap worker threads if needed (see
-[SECURITY.md](SECURITY.md) for the full threat model):
+open read-only (`Engine::open_read_only*` or `Engine::read_only`), disable or
+confine `COPY` filesystem access, use `ReadMode::Buffered` if files may be
+modified concurrently, and set execution budgets (timeout, output row cap, and
+operator memory cap) alongside worker limits (see [SECURITY.md](SECURITY.md)
+for the full threat model):
 
 ```rust
+use std::time::Duration;
 use sqlson::{CopyPolicy, CsvOptions, Engine, ReadMode};
 
-let options = CsvOptions::default().with_read_mode(ReadMode::Buffered);
-let engine = Engine::open_with("examples/sales", options)?
+let options = CsvOptions::default()
+    .with_read_mode(ReadMode::Buffered)
+    .with_lineage_columns(true);
+let engine = Engine::open_read_only_with("examples/sales", options)?
     .with_copy_policy(CopyPolicy::Disabled)
+    .with_timeout(Duration::from_secs(5))
+    .with_max_output_rows(10_000)
+    .with_max_memory_bytes(64 * 1024 * 1024)
     .with_workers(2);
 
-// Exact decimal aggregation with zero float rounding; COPY FROM/TO is rejected.
+// Exact decimal aggregation with zero float rounding; writes and COPY are rejected.
 let result = engine.query("SELECT region, sum(amount) FROM sales GROUP BY region")?;
 for row in result.rows() {
     println!("{row:?}");

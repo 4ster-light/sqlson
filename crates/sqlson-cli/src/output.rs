@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as JsonValue};
-use sqlson::{QueryResult, Value};
+use sqlson::{BatchStream, Error as SqlsonError, QueryResult, Schema, Value};
 
 /// Output formats supported by the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -16,6 +16,9 @@ pub enum OutputFormat {
     Csv,
     /// Array of JSON objects.
     Json,
+    /// Newline-delimited JSON objects (NDJSON), streamed row by row.
+    #[value(alias = "ndjson")]
+    Jsonl,
 }
 
 impl OutputFormat {
@@ -26,6 +29,7 @@ impl OutputFormat {
             Self::Table => "table",
             Self::Csv => "csv",
             Self::Json => "json",
+            Self::Jsonl => "jsonl",
         }
     }
 
@@ -36,7 +40,34 @@ impl OutputFormat {
             "table" => Some(Self::Table),
             "csv" => Some(Self::Csv),
             "json" => Some(Self::Json),
+            "jsonl" | "ndjson" => Some(Self::Jsonl),
             _ => None,
+        }
+    }
+}
+
+/// Error reporting format for CLI and REPL failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ErrorFormat {
+    /// Human-readable plain text errors.
+    #[default]
+    Text,
+    /// Structured JSON error object written on one line to stderr.
+    Json,
+}
+
+/// Error returned while streaming query results to an output writer.
+#[derive(Debug)]
+pub(crate) enum StreamOutputError {
+    Query(SqlsonError),
+    Io(io::Error),
+}
+
+impl StreamOutputError {
+    pub(crate) fn into_anyhow(self, write_context: &str) -> anyhow::Error {
+        match self {
+            Self::Query(error) => error.into(),
+            Self::Io(error) => anyhow::Error::new(error).context(write_context.to_string()),
         }
     }
 }
@@ -91,6 +122,25 @@ impl OutputTarget {
         }
     }
 
+    /// Streams a query result as JSONL (NDJSON) directly to the target.
+    pub(crate) fn write_jsonl_stream(
+        &mut self,
+        out: &mut dyn Write,
+        schema: &Schema,
+        stream: &mut dyn BatchStream,
+    ) -> Result<(), StreamOutputError> {
+        match self {
+            Self::Stdout => write_jsonl_stream(out, schema, stream),
+            Self::File { path, append } => {
+                let mut writer = open_file(path, *append).map_err(StreamOutputError::Io)?;
+                write_jsonl_stream(&mut writer, schema, stream)?;
+                writer.flush().map_err(StreamOutputError::Io)?;
+                *append = true;
+                Ok(())
+            }
+        }
+    }
+
     /// Writes a line of text to the target.
     pub(crate) fn write_text(&mut self, out: &mut dyn Write, text: &str) -> io::Result<()> {
         match self {
@@ -125,7 +175,138 @@ pub fn write_result(
         OutputFormat::Table => write_table(out, result),
         OutputFormat::Csv => write_csv(out, result),
         OutputFormat::Json => write_json(out, result),
+        OutputFormat::Jsonl => write_jsonl(out, result),
     }
+}
+
+/// Writes an `anyhow::Error` according to `format`.
+pub(crate) fn write_error(
+    err: &mut dyn Write,
+    error: &anyhow::Error,
+    format: ErrorFormat,
+) -> io::Result<()> {
+    match format {
+        ErrorFormat::Text => writeln!(err, "error: {error:#}"),
+        ErrorFormat::Json => {
+            let line = serde_json::to_string(&format_json_error(error))
+                .map_err(|serialize_err| io::Error::other(serialize_err.to_string()))?;
+            writeln!(err, "{line}")
+        }
+    }
+}
+
+/// Writes a [`sqlson::Error`] according to `format`.
+pub(crate) fn write_sqlson_error(
+    err: &mut dyn Write,
+    error: &SqlsonError,
+    format: ErrorFormat,
+) -> io::Result<()> {
+    match format {
+        ErrorFormat::Text => writeln!(err, "error: {error}"),
+        ErrorFormat::Json => {
+            let line = serde_json::to_string(&format_sqlson_error_json(error))
+                .map_err(|serialize_err| io::Error::other(serialize_err.to_string()))?;
+            writeln!(err, "{line}")
+        }
+    }
+}
+
+fn format_json_error(error: &anyhow::Error) -> JsonValue {
+    if let Some(sqlson_error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SqlsonError>())
+    {
+        return format_sqlson_error_json(sqlson_error);
+    }
+    let mut payload = Map::new();
+    payload.insert("kind".to_string(), JsonValue::String("cli".to_string()));
+    payload.insert(
+        "message".to_string(),
+        JsonValue::String(format!("{error:#}")),
+    );
+    let mut wrapper = Map::new();
+    wrapper.insert("error".to_string(), JsonValue::Object(payload));
+    JsonValue::Object(wrapper)
+}
+
+fn format_sqlson_error_json(error: &SqlsonError) -> JsonValue {
+    let mut payload = Map::new();
+    payload.insert("message".to_string(), JsonValue::String(error.to_string()));
+    match error {
+        SqlsonError::Io { path, .. } => {
+            payload.insert("kind".to_string(), JsonValue::String("io".to_string()));
+            payload.insert(
+                "path".to_string(),
+                JsonValue::String(path.to_string_lossy().into_owned()),
+            );
+        }
+        SqlsonError::Syntax { message, location } => {
+            payload.insert("kind".to_string(), JsonValue::String("syntax".to_string()));
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+            payload.insert("line".to_string(), JsonValue::from(location.line));
+            payload.insert("column".to_string(), JsonValue::from(location.column));
+        }
+        SqlsonError::Semantic(message) => {
+            payload.insert(
+                "kind".to_string(),
+                JsonValue::String("semantic".to_string()),
+            );
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+        }
+        SqlsonError::Unsupported(message) => {
+            payload.insert(
+                "kind".to_string(),
+                JsonValue::String("unsupported".to_string()),
+            );
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+        }
+        SqlsonError::Csv {
+            path,
+            line,
+            column,
+            message,
+        } => {
+            payload.insert("kind".to_string(), JsonValue::String("csv".to_string()));
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+            payload.insert(
+                "path".to_string(),
+                JsonValue::String(path.to_string_lossy().into_owned()),
+            );
+            payload.insert("line".to_string(), JsonValue::from(*line));
+            if let Some(column) = column {
+                payload.insert("column".to_string(), JsonValue::from(*column));
+            }
+        }
+        SqlsonError::Parquet { path, message } => {
+            payload.insert("kind".to_string(), JsonValue::String("parquet".to_string()));
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+            payload.insert(
+                "path".to_string(),
+                JsonValue::String(path.to_string_lossy().into_owned()),
+            );
+        }
+        SqlsonError::Type(message) => {
+            payload.insert("kind".to_string(), JsonValue::String("type".to_string()));
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+        }
+        SqlsonError::ResourceLimit(message) => {
+            payload.insert(
+                "kind".to_string(),
+                JsonValue::String("resource_limit".to_string()),
+            );
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+        }
+        SqlsonError::Internal(message) => {
+            payload.insert(
+                "kind".to_string(),
+                JsonValue::String("internal".to_string()),
+            );
+            payload.insert("detail".to_string(), JsonValue::String(message.clone()));
+        }
+    }
+    let mut wrapper = Map::new();
+    wrapper.insert("error".to_string(), JsonValue::Object(payload));
+    JsonValue::Object(wrapper)
 }
 
 /// Formats a value for text and CSV output.
@@ -252,6 +433,41 @@ fn write_json(out: &mut dyn Write, result: &QueryResult) -> io::Result<()> {
         })
         .collect();
     let text = serde_json::to_string_pretty(&JsonValue::Array(rows))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    writeln!(out, "{text}")
+}
+
+fn write_jsonl(out: &mut dyn Write, result: &QueryResult) -> io::Result<()> {
+    let headers = result.headers();
+    for row in result.rows() {
+        write_jsonl_row(out, &headers, &row)?;
+    }
+    Ok(())
+}
+
+fn write_jsonl_stream(
+    out: &mut dyn Write,
+    schema: &Schema,
+    stream: &mut dyn BatchStream,
+) -> Result<(), StreamOutputError> {
+    let headers = schema.headers();
+    for batch in stream {
+        let batch = batch.map_err(StreamOutputError::Query)?;
+        for row in batch.rows() {
+            write_jsonl_row(out, &headers, &row).map_err(StreamOutputError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_jsonl_row(out: &mut dyn Write, headers: &[String], row: &[Value]) -> io::Result<()> {
+    let mut object = Map::new();
+    for (index, value) in row.iter().enumerate() {
+        if let Some(header) = headers.get(index) {
+            object.insert(header.clone(), json_value(value));
+        }
+    }
+    let text = serde_json::to_string(&JsonValue::Object(object))
         .map_err(|error| io::Error::other(error.to_string()))?;
     writeln!(out, "{text}")
 }

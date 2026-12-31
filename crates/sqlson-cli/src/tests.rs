@@ -678,3 +678,272 @@ fn queries_mixed_csv_and_parquet_directory_without_flag() {
     assert!(err.is_empty(), "{err}");
     assert_eq!(out, "name,amount\nEast,\nNorth,10.5\nSouth,7.0\n");
 }
+
+#[test]
+fn read_only_and_copy_sandbox_flags_block_mutations_and_escapes() {
+    let dir = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("leak.csv");
+    let allowed = dir.path().join("out.csv");
+
+    let cli = Cli::parse_from([
+        "sqlson",
+        dir.path().to_str().unwrap(),
+        "--read-only",
+        "-q",
+        "CREATE TABLE t AS SELECT * FROM sales",
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    let error = run_with(cli, &mut out, &mut err, &mut input).unwrap_err();
+    assert!(error.to_string().contains("read-only"), "{error}");
+    assert!(!dir.path().join(".sqlson").exists());
+
+    // --read-only with --copy-dir still permits exporting into allowed dir
+    let (out_text, err_text) = run_cli(&[
+        dir.path().to_str().unwrap(),
+        "--read-only",
+        "--copy-dir",
+        dir.path().to_str().unwrap(),
+        "-q",
+        &format!("COPY sales TO '{}'", allowed.display()),
+    ]);
+    assert!(err_text.is_empty(), "{err_text}");
+    assert!(out_text.contains("3 row(s) affected"), "{out_text}");
+    assert!(allowed.exists());
+
+    // --copy-dir blocks paths outside allowed dir
+    let cli = Cli::parse_from([
+        "sqlson",
+        dir.path().to_str().unwrap(),
+        "--copy-dir",
+        dir.path().to_str().unwrap(),
+        "-q",
+        &format!("COPY sales TO '{}'", escaped.display()),
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    let error = run_with(cli, &mut out, &mut err, &mut input).unwrap_err();
+    assert!(error.to_string().contains("escapes"), "{error}");
+    assert!(!escaped.exists());
+
+    // --no-copy blocks COPY even for pathless FROM-less queries
+    let cli = Cli::parse_from([
+        "sqlson",
+        "--no-copy",
+        "-q",
+        &format!("COPY (SELECT 1) TO '{}'", escaped.display()),
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    let error = run_with(cli, &mut out, &mut err, &mut input).unwrap_err();
+    assert!(error.to_string().contains("COPY is disabled"), "{error}");
+}
+
+#[test]
+fn jsonl_and_ndjson_stream_rows_in_one_shot_file_and_repl() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("prices.csv"),
+        "region,v\nnorth,123456789012345678901234567890.123456\nsouth,7\n",
+    )
+    .unwrap();
+
+    let (out, err) = run_cli(&[
+        dir.path().to_str().unwrap(),
+        "-f",
+        "jsonl",
+        "-q",
+        "SELECT region, v FROM prices ORDER BY region",
+    ]);
+    assert!(err.is_empty(), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].contains("123456789012345678901234567890.123456"),
+        "{}",
+        lines[0]
+    );
+    let parsed: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(parsed["region"], "south");
+
+    // --mode ndjson alias + -o file
+    let out_file = dir.path().join("rows.ndjson");
+    let (_, err) = run_cli(&[
+        dir.path().to_str().unwrap(),
+        "--mode",
+        "ndjson",
+        "-o",
+        out_file.to_str().unwrap(),
+        "-q",
+        "SELECT region FROM prices ORDER BY region",
+    ]);
+    assert!(err.is_empty(), "{err}");
+    let file_text = std::fs::read_to_string(&out_file).unwrap();
+    assert_eq!(file_text.lines().count(), 2, "{file_text}");
+
+    // REPL .mode jsonl
+    let (repl_out, repl_err) = run_repl(
+        &dir,
+        &[],
+        ".mode jsonl\nSELECT region FROM prices ORDER BY region LIMIT 1;\n",
+    );
+    assert!(repl_err.is_empty(), "{repl_err}");
+    let row: serde_json::Value = serde_json::from_str(repl_out.trim()).unwrap();
+    assert_eq!(row["region"], "north");
+}
+
+#[test]
+fn structured_json_errors_cover_cli_sql_csv_policy_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_csv = dir.path().join("bad.csv");
+    std::fs::write(&bad_csv, "id,amount\n1,10\n2,oops\n").unwrap();
+
+    // CSV error includes path, line, and column
+    let cli = Cli::parse_from([
+        "sqlson",
+        dir.path().to_str().unwrap(),
+        "--sample-rows",
+        "1",
+        "--error-format",
+        "json",
+        "-q",
+        "SELECT amount FROM bad",
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    let json: serde_json::Value = serde_json::from_str(std::str::from_utf8(&err).unwrap()).unwrap();
+    assert_eq!(json["error"]["kind"], "csv");
+    assert_eq!(json["error"]["line"], 3);
+    assert_eq!(json["error"]["column"], 2);
+    assert!(
+        json["error"]["path"].as_str().unwrap().ends_with("bad.csv"),
+        "{json}"
+    );
+
+    // Syntax error includes line & column
+    let cli = Cli::parse_from(["sqlson", "--error-format", "json", "-q", "SELECT FROM"]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    let json: serde_json::Value = serde_json::from_str(std::str::from_utf8(&err).unwrap()).unwrap();
+    assert_eq!(json["error"]["kind"], "syntax");
+    assert!(json["error"]["line"].is_u64());
+
+    // Resource limit error from --max-rows
+    let dir2 = fixture();
+    let cli = Cli::parse_from([
+        "sqlson",
+        dir2.path().to_str().unwrap(),
+        "--max-rows",
+        "1",
+        "--error-format",
+        "json",
+        "-q",
+        "SELECT * FROM sales",
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    let json: serde_json::Value = serde_json::from_str(std::str::from_utf8(&err).unwrap()).unwrap();
+    assert_eq!(json["error"]["kind"], "resource_limit");
+
+    // Unsupported error from --read-only
+    let cli = Cli::parse_from([
+        "sqlson",
+        dir2.path().to_str().unwrap(),
+        "--read-only",
+        "--error-format",
+        "json",
+        "-q",
+        "DROP TABLE sales",
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    let json: serde_json::Value = serde_json::from_str(std::str::from_utf8(&err).unwrap()).unwrap();
+    assert_eq!(json["error"]["kind"], "unsupported");
+
+    // CLI error from invalid --timeout
+    let cli = Cli::parse_from([
+        "sqlson",
+        dir2.path().to_str().unwrap(),
+        "--timeout",
+        "0s",
+        "--error-format",
+        "json",
+        "-q",
+        "SELECT 1",
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    assert!(run_with(cli, &mut out, &mut err, &mut input).is_err());
+    let json: serde_json::Value = serde_json::from_str(std::str::from_utf8(&err).unwrap()).unwrap();
+    assert_eq!(json["error"]["kind"], "cli");
+}
+
+#[test]
+fn lineage_flag_exposes_file_and_line_and_rejects_parquet() {
+    let dir = fixture();
+    let (out, err) = run_cli(&[
+        dir.path().to_str().unwrap(),
+        "--lineage",
+        "-f",
+        "jsonl",
+        "-q",
+        "SELECT region, _file, _line FROM sales ORDER BY _line",
+    ]);
+    assert!(err.is_empty(), "{err}");
+    let rows: Vec<serde_json::Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["_line"], 2);
+    assert_eq!(rows[2]["_line"], 4);
+    assert!(
+        rows[0]["_file"].as_str().unwrap().ends_with("sales.csv"),
+        "{}",
+        rows[0]
+    );
+
+    let parquet_dir = parquet_fixture();
+    let cli = Cli::parse_from([
+        "sqlson",
+        parquet_dir.path().to_str().unwrap(),
+        "--parquet",
+        "--lineage",
+        "-q",
+        "SELECT count(*) FROM sales",
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = Cursor::new(Vec::new());
+    let error = run_with(cli, &mut out, &mut err, &mut input).unwrap_err();
+    assert!(error.to_string().contains("--lineage"), "{error}");
+}
+
+#[test]
+fn parses_duration_and_byte_size_flags() {
+    assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+    assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+    assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+    assert!(parse_duration("0s").is_err());
+    assert!(parse_duration("5h").is_err());
+
+    assert_eq!(parse_byte_size("1024").unwrap(), 1024);
+    assert_eq!(parse_byte_size("64KiB").unwrap(), 64 * 1024);
+    assert_eq!(parse_byte_size("10MB").unwrap(), 10_000_000);
+    assert_eq!(parse_byte_size("2MiB").unwrap(), 2 * 1024 * 1024);
+    assert!(parse_byte_size("0B").is_err());
+    assert!(parse_byte_size("5XB").is_err());
+}

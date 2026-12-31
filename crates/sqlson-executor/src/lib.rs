@@ -9,6 +9,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod aggregate;
+mod budget;
 mod eval;
 mod join;
 mod operators;
@@ -20,13 +21,15 @@ mod write;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlson_planner::PhysicalPlan;
 use sqlson_types::{Batch, BatchStream, Catalog, Result, Value};
 
+pub(crate) use budget::{BudgetStream, ExecutionBudget, MemoryTracker};
 pub(crate) use runtime::{EvalContext, Runtime};
 
-/// Worker configuration for query execution.
+/// Worker and resource-budget configuration for query execution.
 ///
 /// With more than one worker, operators that can split their work run it on
 /// a shared pool of threads while preserving serial semantics: results are
@@ -36,17 +39,28 @@ pub(crate) use runtime::{EvalContext, Runtime};
 /// and many workers only differ in how much work runs concurrently, never in
 /// the rows or errors produced.
 ///
-/// The default uses one worker per available CPU. Batch boundaries are not
-/// part of the contract and may differ between worker counts.
+/// Optional execution budgets (`timeout`, `max_output_rows`, and
+/// `max_memory_bytes`) bound wall-clock time, emitted rows, and
+/// operator/materialization memory across both serial and parallel execution.
+///
+/// The default uses one worker per available CPU with no execution budgets.
+/// Batch boundaries are not part of the contract and may differ between worker
+/// counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
     workers: usize,
+    timeout: Option<Duration>,
+    max_output_rows: Option<usize>,
+    max_memory_bytes: Option<usize>,
 }
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
             workers: std::thread::available_parallelism().map_or(1, |count| count.get()),
+            timeout: None,
+            max_output_rows: None,
+            max_memory_bytes: None,
         }
     }
 }
@@ -65,10 +79,49 @@ impl ExecutionConfig {
         self
     }
 
+    /// Limits wall-clock execution time for each query.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Caps the maximum number of output rows a query may emit.
+    #[must_use]
+    pub fn with_max_output_rows(mut self, max_rows: usize) -> Self {
+        self.max_output_rows = Some(max_rows);
+        self
+    }
+
+    /// Caps estimated operator and materialization memory in bytes.
+    #[must_use]
+    pub fn with_max_memory_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_memory_bytes = Some(max_bytes);
+        self
+    }
+
     /// Number of worker threads.
     #[must_use]
     pub fn workers(&self) -> usize {
         self.workers
+    }
+
+    /// Configured wall-clock query timeout, if any.
+    #[must_use]
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Configured maximum output row cap, if any.
+    #[must_use]
+    pub fn max_output_rows(&self) -> Option<usize> {
+        self.max_output_rows
+    }
+
+    /// Configured memory cap in bytes, if any.
+    #[must_use]
+    pub fn max_memory_bytes(&self) -> Option<usize> {
+        self.max_memory_bytes
     }
 }
 
@@ -110,7 +163,19 @@ impl Executor {
     /// Builds the operator tree for `plan` and returns its output stream.
     pub fn execute(&self, plan: &PhysicalPlan) -> Result<Box<dyn BatchStream>> {
         let runtime = Runtime::with_config(Arc::clone(&self.catalog), self.config);
-        runtime.build(plan, Arc::from(Vec::<Value>::new()))
+        let budget = Arc::clone(runtime.budget());
+        let stream = runtime.build(plan, Arc::from(Vec::<Value>::new()))?;
+        Ok(Box::new(BudgetStream::new(stream, budget, true)))
+    }
+
+    /// Executes `plan` and collects all output batches while enforcing the
+    /// configured timeout, output row cap, and memory budget.
+    pub fn execute_collect(&self, plan: &PhysicalPlan) -> Result<Vec<Batch>> {
+        let runtime = Runtime::with_config(Arc::clone(&self.catalog), self.config);
+        let budget = Arc::clone(runtime.budget());
+        let stream = runtime.build(plan, Arc::from(Vec::<Value>::new()))?;
+        let mut budgeted = BudgetStream::new(stream, Arc::clone(&budget), true);
+        collect_batches_budgeted(&mut budgeted, &budget)
     }
 }
 
@@ -128,6 +193,22 @@ pub fn collect_batches(stream: &mut dyn BatchStream) -> Result<Vec<Batch>> {
     let mut batches = Vec::new();
     for batch in stream {
         batches.push(batch?);
+    }
+    Ok(batches)
+}
+
+/// Drains a stream into memory while tracking batch bytes against `budget`.
+pub(crate) fn collect_batches_budgeted(
+    stream: &mut dyn BatchStream,
+    budget: &Arc<ExecutionBudget>,
+) -> Result<Vec<Batch>> {
+    let mut tracker = budget.tracker();
+    let mut batches = Vec::new();
+    for batch in stream {
+        tracker.check()?;
+        let batch = batch?;
+        tracker.grow(batch.estimated_memory_bytes())?;
+        batches.push(batch);
     }
     Ok(batches)
 }

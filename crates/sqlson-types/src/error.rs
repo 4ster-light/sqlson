@@ -57,12 +57,14 @@ pub enum Error {
     Unsupported(String),
 
     /// A CSV file is malformed or does not match its inferred schema.
-    #[error("{}: line {line}: {message}", path.display())]
+    #[error("{}", format_csv_error(path, *line, *column, message))]
     Csv {
         /// File being read.
         path: PathBuf,
         /// One-based line number of the offending record.
         line: usize,
+        /// One-based column (field) number within the record, when known.
+        column: Option<usize>,
         /// Human readable description of the problem.
         message: String,
     },
@@ -81,9 +83,26 @@ pub enum Error {
     #[error("type error: {0}")]
     Type(String),
 
+    /// A configured query execution budget (timeout, row cap, or memory cap)
+    /// was exceeded.
+    #[error("resource limit exceeded: {0}")]
+    ResourceLimit(String),
+
     /// An invariant of the engine itself was violated.
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+fn format_csv_error(
+    path: &std::path::Path,
+    line: usize,
+    column: Option<usize>,
+    msg: &str,
+) -> String {
+    match column {
+        Some(col) => format!("{}:{line}:{col}: {msg}", path.display()),
+        None => format!("{}:{line}: {msg}", path.display()),
+    }
 }
 
 impl Error {
@@ -118,11 +137,32 @@ impl Error {
         Self::Type(message.into())
     }
 
-    /// Builds a CSV error for `path` at `line`.
+    /// Builds a resource-limit error for execution budgets.
+    pub fn resource_limit(message: impl Into<String>) -> Self {
+        Self::ResourceLimit(message.into())
+    }
+
+    /// Builds a CSV error for `path` at `line` without a column coordinate.
     pub fn csv(path: impl Into<PathBuf>, line: usize, message: impl Into<String>) -> Self {
         Self::Csv {
             path: path.into(),
             line,
+            column: None,
+            message: message.into(),
+        }
+    }
+
+    /// Builds a CSV error for `path` at one-based `line` and `column`.
+    pub fn csv_at(
+        path: impl Into<PathBuf>,
+        line: usize,
+        column: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Csv {
+            path: path.into(),
+            line,
+            column: Some(column),
             message: message.into(),
         }
     }
@@ -138,3 +178,26 @@ impl Error {
 
 /// Convenience alias used across the workspace.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_csv_errors_with_and_without_column() {
+        let with_col = Error::csv_at("sales.csv", 12, 3, "bad int");
+        assert_eq!(with_col.to_string(), "sales.csv:12:3: bad int");
+
+        let without_col = Error::csv("sales.csv", 1, "file is empty");
+        assert_eq!(without_col.to_string(), "sales.csv:1: file is empty");
+    }
+
+    #[test]
+    fn formats_resource_limit_error() {
+        let error = Error::resource_limit("query exceeded timeout of 50ms");
+        assert_eq!(
+            error.to_string(),
+            "resource limit exceeded: query exceeded timeout of 50ms"
+        );
+    }
+}

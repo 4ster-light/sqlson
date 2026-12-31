@@ -206,6 +206,9 @@ pub struct CsvOptions {
     pub buffer_pool_pages: usize,
     /// Maximum decompressed byte size allowed when reading a `.csv.gz` file.
     pub max_decompressed_bytes: u64,
+    /// Expose virtual `_file` (`utf8`) and `_line` (`int64`) lineage columns
+    /// on every discovered CSV table (`false` by default).
+    pub include_lineage: bool,
 }
 
 impl Default for CsvOptions {
@@ -219,6 +222,7 @@ impl Default for CsvOptions {
             has_header: true,
             buffer_pool_pages: DEFAULT_BUFFER_POOL_PAGES,
             max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            include_lineage: false,
         }
     }
 }
@@ -295,6 +299,17 @@ impl CsvOptions {
     #[must_use]
     pub fn with_max_decompressed_bytes(mut self, bytes: u64) -> Self {
         self.max_decompressed_bytes = bytes.max(1);
+        self
+    }
+
+    /// Enables or disables trailing `_file` (`utf8`) and `_line` (`int64`)
+    /// lineage columns on discovered CSV tables.
+    ///
+    /// `_file` holds the backing file path matching CSV diagnostic errors, and
+    /// `_line` holds the one-based starting line number of the record.
+    #[must_use]
+    pub fn with_lineage_columns(mut self, include: bool) -> Self {
+        self.include_lineage = include;
         self
     }
 }
@@ -485,7 +500,23 @@ impl CsvCatalog {
     /// error. Written tables under `.sqlson` shadow root CSV tables with the
     /// same name.
     pub fn open(root: impl Into<PathBuf>, options: CsvOptions) -> Result<Self> {
-        let root = root.into();
+        Self::open_internal(root.into(), options, false)
+    }
+
+    /// Opens every CSV file and multi-file table directory directly inside
+    /// `root` in read-only mode, recovering committed `.sqlson` state in memory
+    /// without truncating or modifying any files on disk.
+    pub fn open_read_only(root: impl Into<PathBuf>, options: CsvOptions) -> Result<Self> {
+        Self::open_internal(root.into(), options, true)
+    }
+
+    /// True when this catalog rejects writes and avoids mutating `.sqlson`.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only
+    }
+
+    fn open_internal(root: PathBuf, options: CsvOptions, read_only: bool) -> Result<Self> {
         let metadata = fs::metadata(&root).map_err(|error| Error::io(&root, error))?;
         if !metadata.is_dir() {
             return Err(Error::semantic(format!(
@@ -548,11 +579,11 @@ impl CsvCatalog {
             dropped,
             version,
             next_table_id,
-        } = recover(&root, &base_tables)?;
+        } = recover(&root, &base_tables, read_only)?;
         let inner = Inner {
             root,
             base_tables: base_table_names,
-            read_only: false,
+            read_only,
             state: RwLock::new(Arc::new(CatalogState {
                 version,
                 tables,
@@ -1028,9 +1059,15 @@ impl Catalog for CsvCatalog {
             let mut types = vec![DataType::Null; width];
             for (line, fields) in &records {
                 if fields.len() != width {
-                    return Err(Error::csv(
+                    let column = if fields.len() < width {
+                        fields.len() + 1
+                    } else {
+                        width + 1
+                    };
+                    return Err(Error::csv_at(
                         path,
                         *line,
+                        column,
                         format!(
                             "expected {width} fields from header, found {}",
                             fields.len()
@@ -1068,7 +1105,12 @@ impl Catalog for CsvCatalog {
                         Error::Internal(format!("source column index {index} is out of bounds"))
                     })?;
                     let value = Value::parse_scalar(text, field.data_type).map_err(|error| {
-                        Error::csv(path, *line, format!("column '{}': {error}", field.name))
+                        Error::csv_at(
+                            path,
+                            *line,
+                            index + 1,
+                            format!("column '{}': {error}", field.name),
+                        )
                     })?;
                     row.push(value);
                 }
@@ -1300,9 +1342,15 @@ fn parse_csv_rows_for_schema(
     let mut rows = Vec::with_capacity(records.len());
     for (line, fields) in records {
         if fields.len() != mapping.len() {
-            return Err(Error::csv(
+            let column = if fields.len() < mapping.len() {
+                fields.len() + 1
+            } else {
+                mapping.len() + 1
+            };
+            return Err(Error::csv_at(
                 path,
                 *line,
+                column,
                 format!(
                     "expected {} fields from header, found {}",
                     mapping.len(),
@@ -1313,9 +1361,10 @@ fn parse_csv_rows_for_schema(
         let mut row = vec![Value::Null; schema.len()];
         for (source_index, target_index) in mapping.iter().enumerate() {
             let Some(text) = fields.get(source_index) else {
-                return Err(Error::csv(
+                return Err(Error::csv_at(
                     path,
                     *line,
+                    source_index + 1,
                     format!("missing source field {}", source_index + 1),
                 ));
             };
@@ -1325,7 +1374,12 @@ fn parse_csv_rows_for_schema(
                 ))
             })?;
             let value = Value::parse_scalar(text, field.data_type).map_err(|error| {
-                Error::csv(path, *line, format!("column '{}': {error}", field.name))
+                Error::csv_at(
+                    path,
+                    *line,
+                    source_index + 1,
+                    format!("column '{}': {error}", field.name),
+                )
             })?;
             if let Some(slot) = row.get_mut(*target_index) {
                 *slot = value;
@@ -1395,8 +1449,8 @@ fn read_csv_records(path: &Path, delimiter: u8, header: bool) -> Result<SourceRe
         let line = reader.record_line();
         let mut fields = Vec::with_capacity(raw.len());
         for (index, field) in raw.iter().enumerate() {
-            let text =
-                decode_field(&bytes, *field).map_err(|message| Error::csv(path, line, message))?;
+            let text = decode_field(&bytes, *field)
+                .map_err(|message| Error::csv_at(path, field.line, index + 1, message))?;
             if first && index == 0 {
                 fields.push(text.trim_start_matches('\u{feff}').to_string());
             } else {
@@ -1443,7 +1497,11 @@ struct RecoveredState {
     next_table_id: u64,
 }
 
-fn recover(root: &Path, base_tables: &BTreeMap<String, Arc<Table>>) -> Result<RecoveredState> {
+fn recover(
+    root: &Path,
+    base_tables: &BTreeMap<String, Arc<Table>>,
+    read_only: bool,
+) -> Result<RecoveredState> {
     let mut entries: BTreeMap<String, RecoveredEntry> = BTreeMap::new();
     let mut max_lsn = 0u64;
     for file in persist::read_table_files(root)? {
@@ -1471,7 +1529,7 @@ fn recover(root: &Path, base_tables: &BTreeMap<String, Arc<Table>>) -> Result<Re
     }
 
     let wal = persist::read_wal(root)?;
-    if wal.total_len > wal.valid_len {
+    if !read_only && wal.total_len > wal.valid_len {
         persist::truncate_wal(root, wal.valid_len)?;
     }
     for record in wal.records {

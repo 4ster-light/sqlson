@@ -15,9 +15,9 @@ use sqlson_types::{
     StringDictionary, Value,
 };
 
-use crate::EvalContext;
 use crate::eval::{evaluate, evaluate_selected};
 use crate::parallel::{BatchTaskStream, TaskOutput, TaskSource};
+use crate::{EvalContext, ExecutionBudget, MemoryTracker};
 
 /// Batches a stateless operator evaluates on the calling thread before it
 /// starts dispatching batches to workers. Small inputs never leave this
@@ -31,12 +31,17 @@ const MAP_INLINE_BATCHES: usize = 2;
 /// it surfaces in input order exactly as a serial operator would report it.
 fn map_source(
     mut input: Box<dyn BatchStream>,
+    budget: Arc<ExecutionBudget>,
     transform: Arc<dyn Fn(Batch) -> Result<Vec<Batch>> + Send + Sync>,
 ) -> TaskSource<Vec<Batch>> {
     let mut exhausted = false;
     Box::new(move || {
         if exhausted {
             return None;
+        }
+        if let Err(error) = budget.check() {
+            exhausted = true;
+            return Some(Box::new(move || TaskOutput::failed(Vec::new(), error)));
         }
         match input.next() {
             None => {
@@ -49,10 +54,16 @@ fn map_source(
             }
             Some(Ok(batch)) => {
                 let transform = Arc::clone(&transform);
+                let budget = Arc::clone(&budget);
                 Some(Box::new(move || {
-                    TaskOutput::catching_panics(|| match transform(batch) {
-                        Ok(value) => TaskOutput::ok(value),
-                        Err(error) => TaskOutput::failed(Vec::new(), error),
+                    TaskOutput::catching_panics(|| {
+                        if let Err(error) = budget.check() {
+                            return TaskOutput::failed(Vec::new(), error);
+                        }
+                        match transform(batch) {
+                            Ok(value) => TaskOutput::ok(value),
+                            Err(error) => TaskOutput::failed(Vec::new(), error),
+                        }
                     })
                 }))
             }
@@ -70,7 +81,7 @@ fn map_stream(
     BatchTaskStream::new(
         runtime,
         MAP_INLINE_BATCHES,
-        map_source(input, Arc::new(transform)),
+        map_source(input, Arc::clone(runtime.budget()), Arc::new(transform)),
     )
 }
 
@@ -396,6 +407,7 @@ enum SetOpState {
 pub(crate) struct SetOpStream {
     state: SetOpState,
     schema: Arc<Schema>,
+    memory: MemoryTracker,
 }
 
 impl SetOpStream {
@@ -405,7 +417,9 @@ impl SetOpStream {
         left: Box<dyn BatchStream>,
         right: Box<dyn BatchStream>,
         schema: Arc<Schema>,
+        budget: Arc<ExecutionBudget>,
     ) -> Result<Self> {
+        let mut memory = budget.tracker();
         let state = match (op, all) {
             (SetOperator::Union, true) => SetOpState::UnionAll {
                 left,
@@ -420,22 +434,26 @@ impl SetOpStream {
             },
             (SetOperator::Intersect, false) => SetOpState::IntersectDistinct {
                 left,
-                right_keys: collect_key_set(right, &schema)?,
+                right_keys: collect_key_set(right, &schema, &mut memory)?,
             },
             (SetOperator::Intersect, true) => SetOpState::IntersectAll {
                 left,
-                right_counts: collect_key_counts(right, &schema)?,
+                right_counts: collect_key_counts(right, &schema, &mut memory)?,
             },
             (SetOperator::Except, false) => SetOpState::ExceptDistinct {
                 left,
-                right_keys: collect_key_set(right, &schema)?,
+                right_keys: collect_key_set(right, &schema, &mut memory)?,
             },
             (SetOperator::Except, true) => SetOpState::ExceptAll {
                 left,
-                right_counts: collect_key_counts(right, &schema)?,
+                right_counts: collect_key_counts(right, &schema, &mut memory)?,
             },
         };
-        Ok(Self { state, schema })
+        Ok(Self {
+            state,
+            schema,
+            memory,
+        })
     }
 }
 
@@ -470,15 +488,31 @@ fn batch_row_key(batch: &Batch, row: usize) -> Result<Vec<Key>> {
     Ok(key)
 }
 
+fn key_row_bytes(key: &[Key]) -> usize {
+    std::mem::size_of::<Vec<Key>>()
+        .saturating_add(16)
+        .saturating_add(
+            key.iter()
+                .map(Key::estimated_memory_bytes)
+                .fold(0usize, usize::saturating_add),
+        )
+}
+
 fn collect_key_set(
     stream: Box<dyn BatchStream>,
     schema: &Arc<Schema>,
+    memory: &mut MemoryTracker,
 ) -> Result<HashSet<Vec<Key>>> {
     let mut keys = HashSet::new();
     for batch in stream {
+        memory.check()?;
         let batch = coerce_batch_to_schema(batch?, schema)?;
         for row in 0..batch.num_rows() {
-            keys.insert(batch_row_key(&batch, row)?);
+            let key = batch_row_key(&batch, row)?;
+            if !keys.contains(&key) {
+                memory.grow(key_row_bytes(&key))?;
+                keys.insert(key);
+            }
         }
     }
     Ok(keys)
@@ -487,13 +521,20 @@ fn collect_key_set(
 fn collect_key_counts(
     stream: Box<dyn BatchStream>,
     schema: &Arc<Schema>,
+    memory: &mut MemoryTracker,
 ) -> Result<HashMap<Vec<Key>, usize>> {
     let mut counts = HashMap::new();
     for batch in stream {
+        memory.check()?;
         let batch = coerce_batch_to_schema(batch?, schema)?;
         for row in 0..batch.num_rows() {
             let key = batch_row_key(&batch, row)?;
-            *counts.entry(key).or_insert(0) += 1;
+            if let Some(count) = counts.get_mut(&key) {
+                *count += 1;
+            } else {
+                memory.grow(key_row_bytes(&key))?;
+                counts.insert(key, 1);
+            }
         }
     }
     Ok(counts)
@@ -523,6 +564,10 @@ impl Iterator for SetOpStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Err(error) = self.memory.check() {
+                self.state = SetOpState::Done;
+                return Some(Err(error));
+            }
             match &mut self.state {
                 SetOpState::Done => return None,
                 SetOpState::UnionAll {
@@ -571,7 +616,12 @@ impl Iterator for SetOpStream {
                         for row in 0..batch.num_rows() {
                             match batch_row_key(&batch, row) {
                                 Ok(key) => {
-                                    if seen.insert(key) {
+                                    if !seen.contains(&key) {
+                                        if let Err(error) = self.memory.grow(key_row_bytes(&key)) {
+                                            self.state = SetOpState::Done;
+                                            return Some(Err(error));
+                                        }
+                                        seen.insert(key);
                                         selection.push(row);
                                     }
                                 }
@@ -685,7 +735,12 @@ impl Iterator for SetOpStream {
                         for row in 0..batch.num_rows() {
                             match batch_row_key(&batch, row) {
                                 Ok(key) => {
-                                    if right_keys.insert(key) {
+                                    if !right_keys.contains(&key) {
+                                        if let Err(error) = self.memory.grow(key_row_bytes(&key)) {
+                                            self.state = SetOpState::Done;
+                                            return Some(Err(error));
+                                        }
+                                        right_keys.insert(key);
                                         selection.push(row);
                                     }
                                 }
@@ -767,14 +822,16 @@ pub(crate) struct DistinctStream {
     input: Box<dyn BatchStream>,
     seen: HashSet<Vec<Key>>,
     dictionary: StringDictionary,
+    memory: MemoryTracker,
 }
 
 impl DistinctStream {
-    pub(crate) fn new(input: Box<dyn BatchStream>) -> Self {
+    pub(crate) fn new(input: Box<dyn BatchStream>, budget: Arc<ExecutionBudget>) -> Self {
         Self {
             input,
             seen: HashSet::new(),
             dictionary: StringDictionary::new(),
+            memory: budget.tracker(),
         }
     }
 }
@@ -784,6 +841,9 @@ impl Iterator for DistinctStream {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if let Err(error) = self.memory.check() {
+                return Some(Err(error));
+            }
             let batch = match self.input.next() {
                 None => return None,
                 Some(Err(error)) => return Some(Err(error)),
@@ -819,6 +879,9 @@ impl Iterator for DistinctStream {
                     key.push(part);
                 }
                 if !self.seen.contains(key.as_slice()) {
+                    if let Err(error) = self.memory.grow(key_row_bytes(&key)) {
+                        return Some(Err(error));
+                    }
                     self.seen.insert(key.clone());
                     selection.push(row);
                 }
@@ -957,7 +1020,10 @@ mod tests {
             let values = batch.column(1)?.clone();
             Batch::try_new(Arc::clone(&stream_schema), vec![values])
         }));
-        let mut distinct = DistinctStream::new(projected);
+        let mut distinct = DistinctStream::new(
+            projected,
+            ExecutionBudget::from_config(crate::ExecutionConfig::default()),
+        );
         let first = distinct.next().unwrap().unwrap();
         assert_eq!(
             first.column(0).unwrap(),
@@ -1075,7 +1141,11 @@ mod tests {
         );
         let transform: Arc<dyn Fn(Batch) -> Result<Vec<Batch>> + Send + Sync> =
             Arc::new(|batch| Ok(vec![batch]));
-        let mut source = map_source(failing, transform);
+        let mut source = map_source(
+            failing,
+            ExecutionBudget::from_config(crate::ExecutionConfig::default()),
+            transform,
+        );
         let first = source().unwrap()();
         assert_eq!(first.value.len(), 1);
         assert!(first.error.is_none());

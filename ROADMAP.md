@@ -281,26 +281,28 @@ pathless CLI invocations are covered by CLI tests.
 
 ## Planned Milestones (`v0.2.0`+)
 
-### Milestone 0.11 (`v0.2.0`) - Lean embedding, sandboxed CLI & CSV lineage
+### Milestone 0.11 (`v0.2.0`) - Lean embedding, sandboxed CLI & CSV lineage (completed)
 
 - [x] Optional `parquet` Cargo feature on `sqlson` (`default = ["parquet"]`):
       embedders using `default-features = false` compile the CSV engine with
       zero Apache Arrow or Parquet dependencies, enforced in `just check` and
       CI.
-- [ ] Sandboxed CLI and read-only engine controls: expose `--read-only`,
+- [x] Sandboxed CLI and read-only engine controls: expose `--read-only`,
       `--no-copy`, and `--copy-dir DIR` on `sqlson-cli` (and `Engine::read_only`
-      on the facade) so CI scripts and AI-agent tool runners get the same
-      write/filesystem boundaries as Rust embedders.
-- [ ] Query execution budgets: configurable wall-clock timeout, maximum output
+      / `Engine::open_read_only*` on the facade) so CI scripts and AI-agent tool
+      runners get the same write/filesystem boundaries as Rust embedders.
+- [x] Query execution budgets: configurable wall-clock timeout, maximum output
       row cap, and operator/materialization memory cap on `ExecutionConfig` and
-      CLI flags, cancelling worker-pool tasks cleanly on limit breach.
-- [ ] Machine-readable output and diagnostics: add `jsonl` (NDJSON) streaming
-      output format and structured JSON error reporting (`--error-format json`)
-      for CI pipelines and agent callers.
-- [ ] Row-level CSV lineage and precise diagnostics: expose opt-in or virtual
-      `_file` and `_line` lineage columns on CSV scans and include exact
-      `file:line:column` source coordinates in CSV parse, width, and type-cast
-      errors.
+      CLI flags (`--timeout`, `--max-rows`, `--max-memory`), cancelling
+      worker-pool tasks cleanly on limit breach.
+- [x] Machine-readable output and diagnostics: add `jsonl` (NDJSON) streaming
+      output format (`--format jsonl` / `--mode ndjson` / `.mode jsonl`) and
+      structured JSON error reporting (`--error-format json`) for CI pipelines
+      and agent callers.
+- [x] Row-level CSV lineage and precise diagnostics: expose opt-in `_file` and
+      `_line` lineage columns on CSV scans (`--lineage` /
+      `CsvOptions::with_lineage_columns`) and include exact `file:line:column`
+      source coordinates in CSV parse, width, and type-cast errors.
 
 Acceptance criteria: `cargo tree -p sqlson --no-default-features` contains no
 `arrow-*` or `parquet` crates; CLI sandboxing flags block catalog mutations and

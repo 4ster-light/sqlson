@@ -96,7 +96,7 @@ pub(crate) fn infer_schema_parts(
                                 text.into_owned()
                             }
                         })
-                        .map_err(|message| Error::csv(part.path, header_line, message))
+                        .map_err(|message| Error::csv_at(part.path, field.line, index + 1, message))
                 })
                 .collect::<Result<_>>()?;
             validate_header(part.path, header_line, &header)?;
@@ -173,9 +173,15 @@ pub(crate) fn infer_schema_parts(
                 } else {
                     "first record"
                 };
-                return Err(Error::csv(
+                let column = if fields.len() < names_ref.len() {
+                    fields.len() + 1
+                } else {
+                    names_ref.len() + 1
+                };
+                return Err(Error::csv_at(
                     part.path,
                     line,
+                    column,
                     format!(
                         "expected {} fields from {expected_from}, found {}",
                         names_ref.len(),
@@ -185,7 +191,7 @@ pub(crate) fn infer_schema_parts(
             }
             for (column, field) in fields.iter().enumerate() {
                 let text = decode_field(part.data, *field)
-                    .map_err(|message| Error::csv(part.path, line, message))?;
+                    .map_err(|message| Error::csv_at(part.path, field.line, column + 1, message))?;
                 if is_null_marker(&options.null_markers, text.as_ref()) {
                     continue;
                 }
@@ -249,14 +255,20 @@ pub(crate) fn infer_schema_parts(
 
 pub(crate) fn validate_header(path: &Path, line: usize, names: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
-    for name in names {
+    for (index, name) in names.iter().enumerate() {
         if name.is_empty() {
-            return Err(Error::csv(path, line, "column names must not be empty"));
-        }
-        if !seen.insert(name.as_str()) {
-            return Err(Error::csv(
+            return Err(Error::csv_at(
                 path,
                 line,
+                index + 1,
+                "column names must not be empty",
+            ));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(Error::csv_at(
+                path,
+                line,
+                index + 1,
                 format!("duplicate column name '{name}'"),
             ));
         }
@@ -364,7 +376,7 @@ mod tests {
             message.contains("expected 2 fields from header, found 1"),
             "{message}"
         );
-        assert!(message.contains("line 2"), "{message}");
+        assert!(message.contains("t.csv:2:2:"), "{message}");
     }
 
     #[test]
@@ -413,7 +425,7 @@ mod tests {
             message.contains("expected 2 fields from first record, found 1"),
             "{message}"
         );
-        assert!(message.contains("line 2"), "{message}");
+        assert!(message.contains("t.csv:2:2:"), "{message}");
     }
 
     #[test]
