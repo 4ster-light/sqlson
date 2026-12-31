@@ -1,6 +1,8 @@
 [package]
 name = "sqlson-cli"
-description = "Command line interface for sqlson"
+description = "Pure-Rust SQL CLI and REPL for querying CSV and Parquet directories with exact decimals and non-destructive overlays"
+keywords = ["sql", "csv", "parquet", "cli", "query"]
+categories = ["command-line-utilities", "database"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

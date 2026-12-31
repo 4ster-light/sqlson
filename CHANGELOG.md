@@ -10,6 +10,14 @@ with pre-1.0 release conventions documented in [CONTRIBUTING.md](CONTRIBUTING.md
 
 ### Added
 
+- Optional `parquet` Cargo feature on `sqlson` (`default = ["parquet"]`):
+  disabling default features (`default-features = false`) compiles the pure-Rust
+  CSV engine with zero Apache Arrow or Parquet dependencies, with CI and
+  `just check` coverage.
+- Design Pillars, Explicit Non-Goals, and `v0.2.0`–`v0.3.0` milestones in
+  `ROADMAP.md`, plus sharpened "Why sqlson?", zero-Arrow embedding, and
+  sandboxed/agent SQL documentation in `README.md`, `AGENTS.md`, crate
+  metadata, and CLI `--help`.
 - `CopyPolicy` (`AllowAll`, `Disabled`, `ConfinedTo`) on `Engine` to restrict
   `COPY FROM`/`COPY TO` filesystem access for embedded and agent workloads.
 - `CsvOptions::max_decompressed_bytes` (default 512 MiB) to bound `.csv.gz`

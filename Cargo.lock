@@ -803,6 +803,7 @@ dependencies = [
  "sqlson-planner",
  "sqlson-storage",
  "sqlson-types",
+ "tempfile",
 ]
 
 [[package]]

@@ -37,6 +37,7 @@ jobs:
           toolchain: "1.85.0"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
+      - run: cargo check -p sqlson --no-default-features --all-targets
 
   cross-platform:
     name: Cross-platform (${{ matrix.os }})

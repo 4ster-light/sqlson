@@ -1,19 +1,29 @@
 [package]
 name = "sqlson"
-description = "Embeddable SQL query engine over directories of CSV and Parquet files"
+description = "Pure-Rust embeddable SQL engine over directories of CSV (and optional Parquet) files with exact decimals and sandboxed execution"
+keywords = ["sql", "csv", "parquet", "embedded", "query-engine"]
+categories = ["database", "command-line-utilities"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+
+[features]
+default = ["parquet"]
+parquet = ["dep:sqlson-parquet"]
 
 [dependencies]
 sqlson-types.workspace = true
 sqlson-storage.workspace = true
-sqlson-parquet.workspace = true
+sqlson-parquet = { workspace = true, optional = true }
 sqlson-parser.workspace = true
 sqlson-planner.workspace = true
 sqlson-executor.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

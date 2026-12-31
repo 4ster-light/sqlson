@@ -1,9 +1,11 @@
 //! Composite mixed-format directory catalog and empty catalog.
 
+#[cfg(feature = "parquet")]
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(feature = "parquet")]
 use sqlson_parquet::ParquetCatalog;
 use sqlson_storage::{CatalogSnapshot, CsvCatalog, CsvOptions};
 use sqlson_types::{
@@ -27,7 +29,9 @@ use sqlson_types::{
 pub struct DirectoryCatalog {
     root: PathBuf,
     csv: Arc<CsvCatalog>,
+    #[cfg(feature = "parquet")]
     parquet: Arc<ParquetCatalog>,
+    #[cfg(feature = "parquet")]
     parquet_names: BTreeSet<String>,
     write_lock: Arc<Mutex<()>>,
 }
@@ -37,7 +41,9 @@ pub struct DirectoryCatalog {
 #[derive(Debug, Clone)]
 pub struct DirectorySnapshot {
     csv: CatalogSnapshot,
+    #[cfg(feature = "parquet")]
     parquet: Arc<ParquetCatalog>,
+    #[cfg(feature = "parquet")]
     parquet_names: BTreeSet<String>,
 }
 
@@ -48,6 +54,7 @@ impl DirectorySnapshot {
         self.csv.version()
     }
 
+    #[cfg(feature = "parquet")]
     fn visible_names(&self) -> Result<Vec<String>> {
         let mut names: BTreeSet<String> = self.csv.table_names()?.into_iter().collect();
         for name in &self.parquet_names {
@@ -58,11 +65,13 @@ impl DirectorySnapshot {
         Ok(names.into_iter().collect())
     }
 
+    #[cfg(feature = "parquet")]
     fn unknown_table(&self, table: &str) -> Result<Error> {
         let names = self.visible_names()?;
         Ok(format_unknown_table(table, &names))
     }
 
+    #[cfg(feature = "parquet")]
     fn route(&self, table: &str) -> Result<Source> {
         if self.csv.has_table(table) {
             Ok(Source::Csv)
@@ -74,6 +83,7 @@ impl DirectorySnapshot {
     }
 }
 
+#[cfg(feature = "parquet")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Csv,
@@ -82,8 +92,8 @@ enum Source {
 
 impl DirectoryCatalog {
     /// Opens `root`, discovering CSV (`.csv`, `.csv.gz`, multi-file CSV
-    /// directories), Parquet (`.parquet`, multi-file Parquet directories) and
-    /// `.sqlson` written tables together.
+    /// directories), Parquet (`.parquet`, multi-file Parquet directories when
+    /// the `parquet` feature is enabled) and `.sqlson` written tables together.
     ///
     /// Rejects directories where the same root table name appears as both a
     /// CSV source and a Parquet source (including a subdirectory containing
@@ -91,24 +101,35 @@ impl DirectoryCatalog {
     pub fn open(root: impl Into<PathBuf>, options: CsvOptions) -> Result<Self> {
         let root = root.into();
         let csv = Arc::new(CsvCatalog::open(&root, options)?);
-        let parquet = Arc::new(ParquetCatalog::open(&root)?);
 
-        let csv_bases: HashSet<String> = csv.base_table_names().into_iter().collect();
-        let parquet_names: BTreeSet<String> = parquet.table_names()?.into_iter().collect();
-        for name in &parquet_names {
-            if csv_bases.contains(name) {
-                return Err(Error::semantic(format!(
-                    "duplicate table name '{name}' across CSV and Parquet sources in '{}'",
-                    root.display()
-                )));
+        #[cfg(feature = "parquet")]
+        {
+            let parquet = Arc::new(ParquetCatalog::open(&root)?);
+
+            let csv_bases: HashSet<String> = csv.base_table_names().into_iter().collect();
+            let parquet_names: BTreeSet<String> = parquet.table_names()?.into_iter().collect();
+            for name in &parquet_names {
+                if csv_bases.contains(name) {
+                    return Err(Error::semantic(format!(
+                        "duplicate table name '{name}' across CSV and Parquet sources in '{}'",
+                        root.display()
+                    )));
+                }
             }
+
+            Ok(Self {
+                root,
+                csv,
+                parquet,
+                parquet_names,
+                write_lock: Arc::new(Mutex::new(())),
+            })
         }
 
+        #[cfg(not(feature = "parquet"))]
         Ok(Self {
             root,
             csv,
-            parquet,
-            parquet_names,
             write_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -129,11 +150,14 @@ impl DirectoryCatalog {
     pub fn snapshot(&self) -> Result<DirectorySnapshot> {
         Ok(DirectorySnapshot {
             csv: self.csv.snapshot()?,
+            #[cfg(feature = "parquet")]
             parquet: Arc::clone(&self.parquet),
+            #[cfg(feature = "parquet")]
             parquet_names: self.parquet_names.clone(),
         })
     }
 
+    #[cfg(feature = "parquet")]
     fn visible_names(&self) -> Result<Vec<String>> {
         let mut names: BTreeSet<String> = self.csv.table_names()?.into_iter().collect();
         for name in &self.parquet_names {
@@ -144,11 +168,13 @@ impl DirectoryCatalog {
         Ok(names.into_iter().collect())
     }
 
+    #[cfg(feature = "parquet")]
     fn unknown_table(&self, table: &str) -> Result<Error> {
         let names = self.visible_names()?;
         Ok(format_unknown_table(table, &names))
     }
 
+    #[cfg(feature = "parquet")]
     fn route(&self, table: &str) -> Result<Source> {
         if self.csv.has_table(table)? {
             Ok(Source::Csv)
@@ -159,11 +185,13 @@ impl DirectoryCatalog {
         }
     }
 
+    #[cfg(feature = "parquet")]
     fn has_active_table(&self, table: &str) -> Result<bool> {
         Ok(self.csv.has_table(table)?
             || (!self.csv.is_dropped(table)? && self.parquet_names.contains(table)))
     }
 
+    #[cfg(feature = "parquet")]
     fn materialize_parquet(&self, table: &str) -> Result<(Arc<Schema>, Vec<Vec<Value>>)> {
         let schema = self.parquet.table_schema(table)?;
         let projection: Vec<usize> = (0..schema.len()).collect();
@@ -177,6 +205,7 @@ impl DirectoryCatalog {
     }
 }
 
+#[cfg(feature = "parquet")]
 impl Catalog for DirectorySnapshot {
     fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
         match self.route(table)? {
@@ -226,6 +255,42 @@ impl Catalog for DirectorySnapshot {
     }
 }
 
+#[cfg(not(feature = "parquet"))]
+impl Catalog for DirectorySnapshot {
+    fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
+        self.csv.table_schema(table)
+    }
+
+    fn table_names(&self) -> Result<Vec<String>> {
+        self.csv.table_names()
+    }
+
+    fn scan(&self, table: &str, projection: &[usize]) -> Result<Box<dyn BatchStream>> {
+        self.csv.scan(table, projection)
+    }
+
+    fn scan_with(&self, table: &str, request: &ScanRequest) -> Result<Box<dyn BatchStream>> {
+        self.csv.scan_with(table, request)
+    }
+
+    fn scan_morsels(
+        &self,
+        table: &str,
+        request: &ScanRequest,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        self.csv.scan_morsels(table, request)
+    }
+
+    fn supports_scan_pushdown(&self) -> bool {
+        true
+    }
+
+    fn table_statistics(&self, table: &str) -> Result<Option<TableStatistics>> {
+        self.csv.table_statistics(table)
+    }
+}
+
+#[cfg(feature = "parquet")]
 impl Catalog for DirectoryCatalog {
     fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
         match self.route(table)? {
@@ -341,6 +406,75 @@ impl Catalog for DirectoryCatalog {
         } else {
             Err(self.unknown_table(table)?)
         }
+    }
+}
+
+#[cfg(not(feature = "parquet"))]
+impl Catalog for DirectoryCatalog {
+    fn table_schema(&self, table: &str) -> Result<Arc<Schema>> {
+        self.csv.table_schema(table)
+    }
+
+    fn table_names(&self) -> Result<Vec<String>> {
+        self.csv.table_names()
+    }
+
+    fn scan(&self, table: &str, projection: &[usize]) -> Result<Box<dyn BatchStream>> {
+        self.csv.scan(table, projection)
+    }
+
+    fn scan_with(&self, table: &str, request: &ScanRequest) -> Result<Box<dyn BatchStream>> {
+        self.csv.scan_with(table, request)
+    }
+
+    fn scan_morsels(
+        &self,
+        table: &str,
+        request: &ScanRequest,
+    ) -> Result<Option<Box<dyn ScanMorselSource>>> {
+        self.csv.scan_morsels(table, request)
+    }
+
+    fn supports_scan_pushdown(&self) -> bool {
+        true
+    }
+
+    fn table_statistics(&self, table: &str) -> Result<Option<TableStatistics>> {
+        self.csv.table_statistics(table)
+    }
+
+    fn create_table(
+        &self,
+        name: &str,
+        schema: &Schema,
+        rows: Vec<Vec<Value>>,
+        if_not_exists: bool,
+    ) -> Result<usize> {
+        let _guard = self.lock_write()?;
+        self.csv.create_table(name, schema, rows, if_not_exists)
+    }
+
+    fn insert_rows(&self, table: &str, rows: Vec<Vec<Value>>) -> Result<usize> {
+        let _guard = self.lock_write()?;
+        self.csv.insert_rows(table, rows)
+    }
+
+    fn copy_from_csv(
+        &self,
+        table: &str,
+        columns: Option<&[String]>,
+        path: &Path,
+        delimiter: u8,
+        header: bool,
+    ) -> Result<usize> {
+        let _guard = self.lock_write()?;
+        self.csv
+            .copy_from_csv(table, columns, path, delimiter, header)
+    }
+
+    fn drop_table(&self, table: &str, if_exists: bool) -> Result<()> {
+        let _guard = self.lock_write()?;
+        self.csv.drop_table(table, if_exists)
     }
 }
 
